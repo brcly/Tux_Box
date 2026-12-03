@@ -17,13 +17,21 @@ pub(super) struct Images {
 }
 
 impl Images {
+    /// Take `images` exclusively when `hold` is set. A batch whose copies are
+    /// all fresh (nothing to copy) skips the exclusivity entirely: no one is
+    /// copying the images, so nobody needs to hold them, and two queues never
+    /// wait on each other.
     fn at_head(
         &self,
         images: &[usize],
+        hold: bool,
         arrive: impl FnOnce() -> Result<()>,
         run: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         arrive()?;
+        if !hold {
+            return run();
+        }
         let mut busy = self
             .released
             .wait_while(lock(&self.busy), |busy| images.iter().any(|image| busy.contains(image)))
@@ -43,6 +51,9 @@ impl Images {
 struct Job {
     fence: ID3D12Fence,
     images: Vec<usize>,
+    /// Whether this job copies anything. A batch whose reads are all fresh may
+    /// skip the exclusivity, but it still holds the images alive.
+    hold: bool,
     writes: bool,
     // Keep the recording, scratch, mapped buffers and tile heaps alive until completion.
     _copies: Arc<Vec<QueuedCopies>>,
@@ -92,6 +103,7 @@ impl Worker {
                 for job in jobs {
                     let done = images.at_head(
                         &job.images,
+                        job.hold,
                         || wait(&waiter, &job.fence, 1),
                         || {
                             // SAFETY: this private fence releases only this recording on its native queue.
@@ -181,10 +193,17 @@ impl Batch {
         // end: the queue signals 1 on arrival and waits for 2, which the
         // worker gives once no other queue holds them; the segment ends at 3,
         // and the worker gives 4 once it has let them go.
-        let open = |fence: &ID3D12Fence| -> Result<()> {
+        // Nothing to copy means nobody needs the image exclusivity: no one is
+        // copying the images, so two queues never wait on each other. The
+        // copies are still recorded and held the same way, so the images stay
+        // alive through the fence.
+        let nothing_to_copy =
+            !ordered && copies[0].before.is_empty() && copies[0].after.is_empty() && self.writes.is_empty();
+        let open = |fence: &ID3D12Fence, hold: bool| -> Result<()> {
             let job = Job {
                 fence: fence.clone(),
                 images: keys.clone(),
+                hold,
                 writes: !self.writes.is_empty(),
                 _copies: copies.clone(),
                 _regathers: regathers.clone(),
@@ -208,7 +227,7 @@ impl Batch {
                 queue.Wait(fence, 4)
             }
         };
-        open(&fence)?;
+        open(&fence, !nothing_to_copy)?;
         if !ordered {
             for list in &copies[0].before {
                 // SAFETY: each closed list matches this queue; the worker retains its backing through fence 3.
@@ -240,7 +259,7 @@ impl Batch {
                 super::WaitPoint::After => {
                     // SAFETY: `device` is live, and the call takes values only.
                     let next: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? };
-                    open(&next)?;
+                    open(&next, true)?;
                     current = next;
                     // The wait let the title write the pages after this was
                     // submitted, so this gather cannot be skipped.
