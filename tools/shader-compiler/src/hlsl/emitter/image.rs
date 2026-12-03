@@ -243,7 +243,15 @@ impl<'a> Emitter<'a> {
             let coord_expr = if ncoord == 1 { c[0].clone() } else { format!("uint{ncoord}({})", c.join(", ")) };
             let Opnd::Vgpr(vd) = ins.dst[0] else { return Err("bad vdata".into()) };
             let tex = self.bind_heap(view, src);
-            return self.emit_uint_image_atomic(ins, &format!("{tex}[{coord_expr}]"), vd);
+            self.emit_uint_image_atomic(ins, &format!("{tex}[{coord_expr}]"), vd)?;
+            if self.heap_writes {
+                // Every heap image atomic can write its texel, so its slot is
+                // noted as a store's is, for the lanes that ran it.
+                self.heap_slot_regs.insert(src);
+                self.heap_writes_used = true;
+                self.line(&format!("if (exec_lo & 1u) tb_note_heap_write(tb_gslot_{src});"));
+            }
+            return Ok(());
         }
         if let Some((src, dim)) = heap_load {
             let seen = self.heap_load_ty.get(&idx).copied();

@@ -57,6 +57,29 @@ fn without_the_bitmap_a_heap_image_store_is_unchanged() {
     assert!(!hlsl.contains("tb_gslot"), "{hlsl}");
 }
 
+/// s4 = s4 << 5; s[8:15] = heap[s4]; image_atomic_add v0, v[1:2], s[8:15] dmask:0x1 dim:2D.
+const ATOMIC: [u32; 5] = [0x8f04_8504, 0xf40c_0205, 0x0800_0000, 0xf044_1108, 0x0002_0001];
+
+#[test]
+fn a_heap_image_atomic_marks_the_guest_slot_it_writes_through() {
+    // The runtime binds the bitmap for an atomic it cannot trace to a table
+    // slot and publishes only the slots named, so an image only atomics write
+    // must be named as a store's is.
+    let hlsl = lower(&ATOMIC, true);
+    assert!(hlsl.contains("tb_gslot_8 = s4 >> 5;"), "{hlsl}");
+    assert!(hlsl.contains("uint tb_gslot_8 = 0xffffffffu;"), "{hlsl}");
+    let atomic = hlsl.find("InterlockedAdd(tb_heap_rwt2su_8[uint2(v1, v2)], v0, ").expect("the atomic");
+    let note = hlsl.find("if (exec_lo & 1u) tb_note_heap_write(tb_gslot_8);").expect("the atomic's slot is noted");
+    assert!(note > atomic, "{hlsl}");
+}
+
+#[test]
+fn without_the_bitmap_a_heap_image_atomic_is_unchanged() {
+    let hlsl = lower(&ATOMIC, false);
+    assert!(hlsl.contains("InterlockedAdd(tb_heap_rwt2su_8[uint2(v1, v2)], v0, "), "{hlsl}");
+    assert!(!hlsl.contains("tb_heap_writes") && !hlsl.contains("tb_gslot"), "{hlsl}");
+}
+
 /// s4 = s4 << 5; s[8:15] = heap[s4]; image_load v0, v[1:2], s[8:15] dmask:0x1 dim:2D.
 const LOAD: [u32; 5] = [0x8f04_8504, 0xf40c_0205, 0x0800_0000, 0xf000_1108, 0x0002_0001];
 
