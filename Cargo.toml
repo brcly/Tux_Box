@@ -1,0 +1,65 @@
+[workspace]
+members = [
+    "runtime/acphal", "runtime/bvh", "runtime/bvh-layout", "runtime/d3d12", "runtime/dxbc", "runtime/dxc", "runtime/gameinput",
+    "runtime/xapu", "runtime/xg", "runtime/xcrdapi", "runtime/xcrdapi/codec", "runtime/xg-layout", "runtime/xgameruntime", "runtime/xmem", "runtime/xmem/http", "tools/pipeline-prep",
+    "tools/dxil", "tools/shader-compiler", "tools/xg-layout-oracle",
+]
+# The translator builds for the host while the providers build for Windows, so a
+# bare `cargo build` keeps building only the providers: `-p tuxbox-xshader` names
+# it explicitly, with the host target, which is what `build.py all` does.
+default-members = [
+    "runtime/acphal", "runtime/bvh", "runtime/bvh-layout", "runtime/d3d12", "runtime/dxbc", "runtime/dxc", "runtime/gameinput",
+    "runtime/xapu", "runtime/xg", "runtime/xcrdapi", "runtime/xcrdapi/codec", "runtime/xg-layout",
+    "runtime/xgameruntime", "runtime/xmem", "runtime/xmem/http", "tools/pipeline-prep",
+]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+# LazyLock::get (1.94) and the atomic try_update methods (1.95) are used by the providers.
+rust-version = "1.95"
+publish = false
+license = "Apache-2.0"
+
+[workspace.lints.clippy]
+# Every crate inherits these (`[lints] workspace = true`); CI denies the rest of
+# clippy's default groups. Each allowance says why.
+# FFI entry points and emitter helpers mirror the parameter lists of the APIs they implement.
+too_many_arguments = "allow"
+type_complexity = "allow"
+# `&[0..n]` is a list holding one range, which several APIs take.
+single_range_in_vec_init = "allow"
+# Decoders and emitters index several arrays in step, where an index loop reads clearer.
+needless_range_loop = "allow"
+# Separate branches with the same result name separate hardware cases.
+if_same_then_else = "allow"
+# To do: `chunks_exact(N)` to `as_chunks::<N>()` needs each of its 35 sites changed by hand.
+chunks_exact_to_as_chunks = "allow"
+# Beyond the default groups, the rust-skills rules clippy can check:
+# a public function returning `Result` says when it fails (`err-doc-errors`)
+# and one that can panic says when (`doc-panics-section`); a match on one of
+# our enums names its variants (`pat-exhaustive-enum`); a pure function's
+# result must be used (`api-must-use`); `let ... else` over a match that
+# only unwraps (`pat-let-else`); no clone of a value used once (`own-borrow-over-clone`).
+missing_errors_doc = "warn"
+missing_panics_doc = "warn"
+wildcard_enum_match_arm = "warn"
+match_wildcard_for_single_variants = "warn"
+must_use_candidate = "warn"
+manual_let_else = "warn"
+redundant_clone = "warn"
+
+[workspace.lints.rust]
+# Every public item has a doc comment (rust-skills `doc-all-public`).
+missing_docs = "warn"
+
+[workspace.dependencies]
+windows = "0.61.3"
+windows-sys = "0.61.2"
+
+[profile.release]
+panic = "abort"
+# `lto = "fat"` with `codegen-units = 1` was measured with the Lanes benchmark
+# (3 alternating runs each, 10 samples): every reading moved by under 5%, in
+# both directions, within run-to-run noise. Provider time there is mostly GPU,
+# driver and Wine round trips, so builds keep the defaults.

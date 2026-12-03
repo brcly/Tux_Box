@@ -1,0 +1,341 @@
+//! Track only descriptors with additional guest state, such as placed SRVs and stencil DSVs.
+use super::lock;
+use std::{
+    collections::{BTreeMap, VecDeque},
+    ops::Range,
+    sync::{Arc, Mutex, Weak},
+    time::{Duration, Instant},
+};
+use windows::Win32::Graphics::Direct3D12::*;
+
+pub(crate) type Views<T> = DescriptorMap<Weak<T>>;
+pub(crate) type HeapViews<T> = DescriptorRange<Weak<T>>;
+
+/// The second field keeps values replaced in a descriptor slot alive for
+/// [`RETIRE_GRACE`]. A descriptor write is immediate on the CPU timeline, but
+/// command lists that already reference the old descriptor may still be
+/// running on the GPU. On the console the old view names guest memory that
+/// stays mapped; here its backing (an imported buffer or placed texture) would
+/// be released under the running dispatch, an SM MMU fault (Xid 13).
+pub(crate) struct DescriptorMap<V>(Mutex<BTreeMap<usize, V>>, Mutex<VecDeque<(Instant, V)>>);
+
+const RETIRE_GRACE: Duration = Duration::from_secs(3);
+
+impl<V> Default for DescriptorMap<V> {
+    fn default() -> Self {
+        Self(Default::default(), Default::default())
+    }
+}
+
+impl<V> DescriptorMap<V> {
+    /// Hold replaced values until in-flight GPU work has finished with them.
+    fn retire(&self, replaced: impl IntoIterator<Item = V>) {
+        // Dropped outside the lock: a backing's Drop takes other registries' locks.
+        drop(self.retire_deferred(replaced));
+    }
+
+    fn retire_deferred(&self, replaced: impl IntoIterator<Item = V>) -> Vec<V> {
+        let now = Instant::now();
+        let mut queue = lock(&self.1);
+        queue.extend(replaced.into_iter().map(|v| (now, v)));
+        let keep = queue.partition_point(|(at, _)| now.duration_since(*at) >= RETIRE_GRACE);
+        queue.drain(..keep).map(|(_, v)| v).collect()
+    }
+
+    /// Remove host view tracking for an evicted visible descriptor span,
+    /// returning any expired retired entries for the caller to drop outside external locks.
+    pub(crate) fn clear_deferred(&self, stride: usize, dst: usize, count: u32) -> Vec<V> {
+        if count == 0 || stride == 0 {
+            return Vec::new();
+        }
+        let Some(end) = (count as usize).checked_mul(stride).and_then(|span| dst.checked_add(span)) else {
+            return Vec::new();
+        };
+        let removed: Vec<V> = {
+            let mut views = lock(&self.0);
+            if views.is_empty() {
+                return Vec::new();
+            }
+            views.extract_if(dst..end, |_, _| true).map(|(_, v)| v).collect()
+        };
+        if removed.is_empty() { Vec::new() } else { self.retire_deferred(removed) }
+    }
+}
+
+pub(crate) struct DescriptorRange<V> {
+    views: Arc<DescriptorMap<V>>,
+    pub(crate) range: Range<usize>,
+}
+
+impl<V> DescriptorRange<V> {
+    #[allow(dead_code)]
+    pub(crate) fn clear(&self, stride: usize, dst: usize, count: u32) {
+        drop(self.clear_deferred(stride, dst, count));
+    }
+
+    pub(crate) fn clear_deferred(&self, stride: usize, dst: usize, count: u32) -> Vec<V> {
+        self.views.clear_deferred(stride, dst, count)
+    }
+}
+
+impl<V: Clone> DescriptorRange<V> {
+    pub(crate) fn copy_to_deferred(&self, stride: usize, dst: usize, src: usize, count: u32) -> Vec<V> {
+        self.views.copy_deferred(stride, std::iter::once((dst, count)), std::iter::once((src, count)))
+    }
+}
+
+impl<V> Drop for DescriptorRange<V> {
+    fn drop(&mut self) {
+        lock(&self.views.0).extract_if(self.range.clone(), |_, _| true).for_each(drop);
+    }
+}
+
+impl<T> Views<T> {
+    pub(crate) fn get(&self, handle: usize) -> Option<Arc<T>> {
+        lock(&self.0).get(&handle)?.upgrade()
+    }
+
+    pub(crate) fn set(&self, handle: usize, value: Option<&Arc<T>>) {
+        self.store(handle, value.map(Arc::downgrade));
+    }
+
+    pub(crate) fn preceding(&self, address: usize) -> Option<Arc<T>> {
+        lock(&self.0).range(..=address).next_back()?.1.upgrade()
+    }
+
+    /// Up to `limit` live entries at or below `address`, nearest first.
+    pub(crate) fn preceding_entries(&self, address: usize, limit: usize) -> Vec<Arc<T>> {
+        lock(&self.0).range(..=address).rev().filter_map(|(_, entry)| entry.upgrade()).take(limit).collect()
+    }
+
+    pub(crate) fn remove_if(&self, handle: usize, value: *const T) {
+        let mut entries = lock(&self.0);
+        if entries.get(&handle).is_some_and(|entry| entry.as_ptr() == value) {
+            entries.remove(&handle);
+        }
+    }
+}
+
+pub(crate) struct PlacedView<T = super::Texture> {
+    texture: Weak<T>,
+    writable: bool,
+}
+
+impl<T> PlacedView<T> {
+    pub(crate) fn texture(&self) -> Option<Arc<T>> {
+        self.texture.upgrade()
+    }
+}
+
+impl<T> Clone for PlacedView<T> {
+    fn clone(&self) -> Self {
+        Self { texture: self.texture.clone(), writable: self.writable }
+    }
+}
+
+/// Sort `ranges` and join those that overlap or touch.
+fn coalesce(ranges: &[Range<usize>]) -> Vec<Range<usize>> {
+    let mut sorted: Vec<_> = ranges.iter().filter(|r| r.start < r.end).cloned().collect();
+    sorted.sort_unstable_by_key(|r| r.start);
+    let mut joined: Vec<Range<usize>> = Vec::with_capacity(sorted.len());
+    for range in sorted {
+        match joined.last_mut() {
+            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+            _ => joined.push(range),
+        }
+    }
+    joined
+}
+
+/// The parts of `ranges` outside `covered`. Both are coalesced.
+fn outside(ranges: &[Range<usize>], covered: &[Range<usize>]) -> Vec<Range<usize>> {
+    let mut parts = Vec::new();
+    for range in ranges {
+        let mut start = range.start;
+        let first = covered.partition_point(|c| c.end <= start);
+        for c in covered[first..].iter().take_while(|c| c.start < range.end) {
+            if start < c.start {
+                parts.push(start..c.start);
+            }
+            start = start.max(c.end);
+        }
+        if start < range.end {
+            parts.push(start..range.end);
+        }
+    }
+    parts
+}
+
+impl<T> DescriptorMap<PlacedView<T>> {
+    /// The placed textures with a writable view in `read` outside `sampled`:
+    /// what `gather` takes as only read where a view could write it.
+    pub(crate) fn doubted(&self, sampled: &[Range<usize>], read: &[Range<usize>]) -> Vec<Arc<T>> {
+        let read = outside(&coalesce(read), &coalesce(sampled));
+        let views = lock(&self.0);
+        read.iter()
+            .flat_map(|heap| views.range(heap.clone()))
+            .filter(|(_, view)| view.writable)
+            .filter_map(|(_, view)| view.texture.upgrade())
+            .collect()
+    }
+
+    pub(crate) fn set(&self, handle: usize, texture: Option<&Arc<T>>, writable: bool) {
+        self.store(handle, texture.map(|t| PlacedView { texture: Arc::downgrade(t), writable }));
+    }
+
+    /// The writable views in `ranges`, by handle in ascending order: the
+    /// textures a batch's heap write bitmaps can name (`heap_writes`).
+    pub(crate) fn writable(&self, ranges: &[Range<usize>], out: &mut Vec<(usize, Arc<T>)>) {
+        let views = lock(&self.0);
+        for heap in &coalesce(ranges) {
+            out.extend(
+                views
+                    .range(heap.clone())
+                    .filter(|(_, view)| view.writable)
+                    .filter_map(|(&handle, view)| Some((handle, view.texture.upgrade()?))),
+            );
+        }
+    }
+
+    /// The placed textures viewed in the participating heaps of a batch.
+    /// A writable view in `sampled` is a write. Every view in `read` is a
+    /// read: the batch cannot write through those ranges.
+    ///
+    /// Every list of a batch that indexes a heap directly names the whole
+    /// heap, so the ranges repeat. Each descriptor is visited once.
+    /// `fed` is reach only programs that note their reads have (`read_residency`):
+    /// with `narrow`, a view there joins the batch only where `keep` says its
+    /// texture was read lately. Otherwise it is a read reach like `read`.
+    pub(crate) fn gather(
+        &self,
+        sampled: &[Range<usize>],
+        read: &[Range<usize>],
+        fed: &[Range<usize>],
+        narrow: Option<&dyn Fn(&T) -> bool>,
+        reads: &mut Vec<Arc<T>>,
+        writes: &mut Vec<Arc<T>>,
+    ) {
+        if sampled.is_empty() && read.is_empty() && fed.is_empty() {
+            return;
+        }
+        let sampled = coalesce(sampled);
+        // A view in a sampled range already joins the batch, as a read or a write.
+        let read = outside(&coalesce(read), &sampled);
+        // Reach another program also had is not narrowed.
+        let mut reached = sampled.clone();
+        reached.extend(read.iter().cloned());
+        let fed = outside(&coalesce(fed), &coalesce(&reached));
+        let views = lock(&self.0);
+        for heap in &sampled {
+            for (_, view) in views.range(heap.clone()) {
+                if let Some(texture) = view.texture.upgrade() {
+                    if view.writable {
+                        writes.push(texture);
+                    } else {
+                        reads.push(texture);
+                    }
+                }
+            }
+        }
+        for heap in &read {
+            reads.extend(views.range(heap.clone()).filter_map(|(_, view)| view.texture.upgrade()));
+        }
+        // A writable view stays: a program that stores through the heap may
+        // write it without reading it, and the store needs the image backed.
+        for heap in &fed {
+            let found =
+                views.range(heap.clone()).filter_map(|(_, view)| Some((view.writable, view.texture.upgrade()?)));
+            match narrow {
+                Some(keep) => {
+                    reads.extend(found.filter(|(writable, texture)| *writable || keep(texture)).map(|(_, t)| t))
+                }
+                None => reads.extend(found.map(|(_, texture)| texture)),
+            }
+        }
+    }
+}
+impl<V: Clone> DescriptorMap<V> {
+    pub(in crate::device) fn visit(&self, ranges: &[Range<usize>], mut f: impl FnMut(&V)) {
+        let views = lock(&self.0);
+        for range in coalesce(ranges) {
+            for (_, view) in views.range(range) {
+                f(view);
+            }
+        }
+    }
+
+    pub(crate) fn lookup(&self, handle: usize) -> Option<V> {
+        lock(&self.0).get(&handle).cloned()
+    }
+
+    pub(crate) fn store(&self, handle: usize, value: Option<V>) {
+        let old = {
+            let mut views = lock(&self.0);
+            if let Some(value) = value { views.insert(handle, value) } else { views.remove(&handle) }
+        };
+        if old.is_some() {
+            self.retire(old);
+        }
+    }
+
+    pub(crate) fn heap(
+        self: &Arc<Self>,
+        device: &ID3D12Device,
+        native: &ID3D12DescriptorHeap,
+        desc: &D3D12_DESCRIPTOR_HEAP_DESC,
+        kind: D3D12_DESCRIPTOR_HEAP_TYPE,
+    ) -> Option<DescriptorRange<V>> {
+        if desc.Type != kind {
+            return None;
+        }
+        // SAFETY: the heap is live; the call only reads its start.
+        let start = unsafe { native.GetCPUDescriptorHandleForHeapStart() }.ptr;
+        // SAFETY: the device is live; the call only reads a constant.
+        let stride = unsafe { device.GetDescriptorHandleIncrementSize(desc.Type) } as usize;
+        Some(DescriptorRange { views: self.clone(), range: start..start + stride * desc.NumDescriptors as usize })
+    }
+
+    pub(crate) fn copy(
+        &self,
+        stride: usize,
+        destinations: impl Iterator<Item = (usize, u32)>,
+        sources: impl Iterator<Item = (usize, u32)>,
+    ) {
+        drop(self.copy_deferred(stride, destinations, sources));
+    }
+
+    pub(crate) fn copy_deferred(
+        &self,
+        stride: usize,
+        destinations: impl Iterator<Item = (usize, u32)>,
+        sources: impl Iterator<Item = (usize, u32)>,
+    ) -> Vec<V> {
+        let mut replaced = Vec::new();
+        let mut views = lock(&self.0);
+        if views.is_empty() {
+            return Vec::new();
+        }
+        // The source and destination descriptor counts match, but their range
+        // boundaries need not. Null size arrays default to one slot per range.
+        let mut dst = destinations.filter(|(_, count)| *count > 0);
+        let mut src = sources.filter(|(_, count)| *count > 0);
+        let mut d = dst.next();
+        let mut s = src.next();
+        let mut copied = Vec::new();
+        while let (Some((to, left)), Some((from, available))) = (d, s) {
+            let count = left.min(available);
+            let span = count as usize * stride;
+            copied.extend(views.range(from..from + span).map(|(&key, value)| (to + (key - from), value.clone())));
+            replaced.extend(views.extract_if(to..to + span, |_, _| true).map(|(_, v)| v));
+            views.extend(copied.drain(..));
+            d = if count == left { dst.next() } else { Some((to + span, left - count)) };
+            s = if count == available { src.next() } else { Some((from + span, available - count)) };
+        }
+        drop(views);
+        if replaced.is_empty() { Vec::new() } else { self.retire_deferred(replaced) }
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/device/placement/descriptors.rs"]
+mod tests;

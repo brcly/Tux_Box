@@ -1,0 +1,4 @@
+# stage: CS
+# compare: registers
+s_bfe_u32 s3, s3, 0x00040018
+s_endpgm

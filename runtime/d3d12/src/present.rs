@@ -1,0 +1,588 @@
+//! Present one RGBA8 or RGB10A2 guest texture through a double-buffered DXGI swap chain.
+
+mod async_present;
+mod compose;
+pub(crate) mod overlay;
+mod splash;
+mod window;
+use crate::performance::Monitor;
+use async_present::PresentThread;
+use compose::Composer;
+pub(crate) use compose::MAX_LAYERS;
+use overlay::{Overlay, PerformancePanel};
+use window::OutputWindow;
+
+#[cfg(not(test))]
+pub(crate) use splash::install as install_splash;
+
+use std::mem::{ManuallyDrop, swap};
+use std::sync::Mutex;
+use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, E_NOTIMPL, HANDLE, RECT, S_OK};
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::*;
+use windows::core::{HRESULT, Interface, Result};
+
+/// One plane of a present: a texture, the part of it that is shown and where on the screen.
+pub(crate) struct Layer<'a> {
+    pub(crate) source: &'a ID3D12Resource,
+    pub(crate) from: Option<RECT>,
+    pub(crate) to: Option<[f32; 4]>,
+}
+
+impl Layer<'_> {
+    /// Whether this layer is its whole texture on the whole screen.
+    fn is_plain(&self, desc: &D3D12_RESOURCE_DESC) -> bool {
+        self.from.is_none_or(|r| {
+            (r.left, r.top, u64::try_from(r.right).unwrap_or(u64::MAX), r.bottom.cast_unsigned())
+                == (0, 0, desc.Width, desc.Height)
+        }) && self.to.is_none_or(|r| r == [0.0, 0.0, 1.0, 1.0])
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Presentation {
+    session: Mutex<Option<SwapChain>>,
+}
+
+impl Presentation {
+    pub(crate) fn present(
+        &self,
+        queue: &ID3D12CommandQueue,
+        layers: &[Layer],
+        submit: impl FnOnce(ID3D12CommandList) -> Result<()>,
+    ) -> HRESULT {
+        self.present_layers(queue, layers, submit).unwrap_or_else(|error| error.code())
+    }
+
+    fn present_layers(
+        &self,
+        queue: &ID3D12CommandQueue,
+        layers: &[Layer],
+        submit: impl FnOnce(ID3D12CommandList) -> Result<()>,
+    ) -> Result<HRESULT> {
+        if layers.is_empty() || layers.len() > MAX_LAYERS {
+            return Err(E_INVALIDARG.into());
+        }
+        let device = device_of(queue)?;
+        // the swap chain takes the size of the widest plane.
+        let mut largest: Option<D3D12_RESOURCE_DESC> = None;
+        for layer in layers {
+            // SAFETY: the source is a live native resource held by the caller.
+            let desc = unsafe { layer.source.GetDesc() };
+            if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                || !matches!(desc.Format, DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R10G10B10A2_UNORM)
+                || desc.DepthOrArraySize != 1
+                || desc.MipLevels != 1
+                || desc.SampleDesc.Count != 1
+                || desc.SampleDesc.Quality != 0
+                || desc.Width > u64::from(u32::MAX)
+            {
+                return Err(E_NOTIMPL.into());
+            }
+            if device_of(layer.source)?.as_raw() != device.as_raw() {
+                return Err(E_INVALIDARG.into());
+            }
+            if largest.is_none_or(|l| desc.Width > l.Width) {
+                largest = Some(desc);
+            }
+        }
+        let desc = largest.ok_or(E_FAIL)?;
+
+        let mut session = self.session.lock().map_err(|_| E_FAIL)?;
+        let chain = match session.as_mut() {
+            Some(chain) => chain,
+            // The package splash stays up until the title presents steadily.
+            // Frames until then complete without reaching the screen.
+            None if splash::hold() => {
+                crate::diagnostics::presented(desc.Width, desc.Height);
+                return Ok(S_OK);
+            }
+            None => session.insert(SwapChain::new(queue, &device, &desc)?),
+        };
+        let status = chain.present(queue, &device, layers, &desc, submit)?;
+        if status == S_OK {
+            crate::diagnostics::presented(desc.Width, desc.Height);
+        }
+        Ok(status)
+    }
+}
+
+fn device_of(child: &ID3D12DeviceChild) -> Result<ID3D12Device> {
+    let mut device = None;
+    // SAFETY: COM writes an owned device reference into the empty output slot.
+    unsafe { child.GetDevice(&mut device) }.map_err(|_| E_INVALIDARG)?;
+    device.ok_or_else(|| E_INVALIDARG.into())
+}
+
+struct Frame {
+    allocator: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+    // ExecuteCommandLists does not retain resource references until GPU completion.
+    sources: Vec<ID3D12Resource>,
+    retire: u64,
+}
+
+impl Frame {
+    fn new(device: &ID3D12Device) -> Result<Self> {
+        // SAFETY: the fresh list and its allocator have the same device and type.
+        unsafe {
+            let allocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+            list.Close()?;
+            Ok(Self { allocator, list, sources: Vec::new(), retire: 0 })
+        }
+    }
+}
+
+struct SwapChain {
+    /// `TUXBOX_ASYNC_PRESENT=1` only. Declared first, so it finishes its
+    /// present and releases its chain reference before the rest is dropped.
+    worker: Option<PresentThread>,
+    chain: IDXGISwapChain3,
+    fence: ID3D12Fence,
+    frames: [Frame; 2],
+    device: ID3D12Device,
+    overlay: Overlay,
+    /// Present only when `TUXBOX_OVERLAY` or `TUXBOX_FRAME_LOG` is set.
+    monitor: Option<Monitor>,
+    performance: PerformancePanel,
+    // made when a present first needs more than a copy.
+    composer: Option<Composer>,
+    window: OutputWindow,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+    next: u64,
+    // Once execution has begun, a failed signal leaves the work without a
+    // retirement point. Keep its queue for a final synchronization attempt.
+    failed_signal: Option<(HRESULT, ID3D12CommandQueue)>,
+}
+
+impl SwapChain {
+    fn new(queue: &ID3D12CommandQueue, device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> Result<Self> {
+        let width = u32::try_from(desc.Width).map_err(|_| E_INVALIDARG)?;
+        let window = OutputWindow::acquire(width, desc.Height)?;
+        // SAFETY: DXGI copies the descriptor and retains the queue. The output
+        // outlives the swap chain and its submitted frames.
+        unsafe {
+            let params = DXGI_SWAP_CHAIN_DESC1 {
+                Width: width,
+                Height: desc.Height,
+                Format: desc.Format,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                Scaling: DXGI_SCALING_STRETCH,
+                AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+                ..Default::default()
+            };
+            let factory: IDXGIFactory2 = CreateDXGIFactory1()?;
+            let base = factory.CreateSwapChainForHwnd(queue, window.hwnd(), &params, None, None)?;
+            let chain: IDXGISwapChain3 = base.cast()?;
+            Ok(Self {
+                worker: async_present::enabled().then(|| PresentThread::for_chain(&chain)).transpose()?,
+                chain,
+                fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
+                frames: [Frame::new(device)?, Frame::new(device)?],
+                device: device.clone(),
+                overlay: Overlay::new(params.Format, params.Width, params.Height),
+                monitor: Monitor::from_env(device),
+                performance: PerformancePanel::new(params.Format, params.Width, params.Height),
+                composer: None,
+                window,
+                width: params.Width,
+                height: params.Height,
+                format: params.Format,
+                next: 1,
+                failed_signal: None,
+            })
+        }
+    }
+
+    fn present(
+        &mut self,
+        queue: &ID3D12CommandQueue,
+        device: &ID3D12Device,
+        layers: &[Layer],
+        desc: &D3D12_RESOURCE_DESC,
+        submit: impl FnOnce(ID3D12CommandList) -> Result<()>,
+    ) -> Result<HRESULT> {
+        if let Some((failure, _)) = &self.failed_signal {
+            return Err((*failure).into());
+        }
+        // SAFETY: IsWindow accepts an opaque previously returned HWND. The caller
+        // holds the session lock for the entire copy, signal and present sequence.
+        unsafe {
+            if !self.window.is_open() {
+                return Err(DXGI_ERROR_ACCESS_LOST.into());
+            }
+            // A single whole-surface plane of the swap chain's size is copied, as upstream does.
+            let copy = matches!(layers, [only] if only.is_plain(desc))
+                && u64::from(self.width) == desc.Width
+                && self.height == desc.Height
+                && self.format == desc.Format;
+            if !copy && self.composer.is_none() {
+                self.composer = Some(Composer::new(device, self.format)?);
+            }
+            // The maximum fence value reports device removal and must stay reserved.
+            let next_value = self.next.checked_add(1).ok_or(E_FAIL)?;
+            // The previous frame's present has to return before the chain is
+            // asked for its next buffer. Its failure ends this frame.
+            let waiting = std::time::Instant::now();
+            if let Some(worker) = &self.worker {
+                worker.wait()?;
+            }
+            let index = self.chain.GetCurrentBackBufferIndex();
+            let frame = self.frames.get_mut(index as usize).ok_or(DXGI_ERROR_INVALID_CALL)?;
+            wait_for(&self.fence, frame.retire)?;
+            crate::diagnostics::frame_breakdown::present_wait(
+                u64::try_from(waiting.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            );
+            let buffer = self.chain.GetBuffer(index)?;
+            if let Some(monitor) = &mut self.monitor {
+                monitor.frame();
+            }
+            // This frame's previous use has retired, so its panel upload
+            // buffers are free to rewrite.
+            let panels = [
+                self.overlay.prepare(&self.device, index as usize),
+                self.monitor
+                    .as_ref()
+                    .and_then(|monitor| self.performance.prepare(&self.device, index as usize, monitor)),
+            ];
+            frame.allocator.Reset()?;
+            frame.list.Reset(&frame.allocator, None)?;
+            let source = layers[0].source;
+            match &self.composer {
+                // composed frames draw the panels over the layers.
+                Some(composer) if !copy => {
+                    composer.record(device, &frame.list, index as usize, &buffer, (self.width, self.height), layers);
+                    record_panels(&frame.list, &buffer, &panels);
+                }
+                _ => record_copy(&frame.list, source, &buffer, &panels),
+            }
+            let sample =
+                sampler::due().then(|| sampler::record(&frame.list, source, D3D12_RESOURCE_STATE_COMMON)).flatten();
+            frame.list.Close()?;
+            frame.sources = layers.iter().map(|layer| layer.source.clone()).collect();
+            let submitted = submit(ID3D12CommandList::clone(&frame.list));
+            // A later failure in placement tracking can follow a native
+            // ExecuteCommandLists. Retire the frame even on that error.
+            if let Err(error) = queue.Signal(&self.fence, self.next) {
+                self.failed_signal = Some((error.code(), queue.clone()));
+                return Err(error);
+            }
+            frame.retire = self.next;
+            self.next = next_value;
+            submitted?;
+            if let Some(sample) = sample {
+                wait_for(&self.fence, frame.retire)?;
+                sample.report("present");
+            }
+            if let Some(worker) = &self.worker {
+                worker.submit();
+                return Ok(S_OK);
+            }
+            // Return DXGI status codes such as DXGI_STATUS_OCCLUDED to the guest.
+            Ok(self.chain.Present(1, DXGI_PRESENT(0)))
+        }
+    }
+    fn drain(&self) -> Result<()> {
+        if let Some((_, queue)) = &self.failed_signal {
+            // SAFETY: this marker follows the unfenced copy on its original queue.
+            unsafe { queue.Signal(&self.fence, self.next)? };
+            wait_for(&self.fence, self.next)?;
+        }
+        for frame in &self.frames {
+            wait_for(&self.fence, frame.retire)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Presentation {
+    fn drop(&mut self) {
+        let session = self.session.get_mut().unwrap_or_else(|poison| poison.into_inner());
+        let Some(chain) = session.take() else { return };
+        if chain.drain().is_err() {
+            // SAFETY: the fence retains its device. Following device removal no
+            // queued GPU work can continue accessing these allocations.
+            let removed =
+                device_of(&chain.fence).is_ok_and(|device| unsafe { device.GetDeviceRemovedReason() }.is_err());
+            if !removed {
+                // No completion marker and a possibly running GPU: releasing the
+                // source, swap buffers or allocator could free memory mid-copy.
+                std::mem::forget(chain);
+            }
+        }
+    }
+}
+
+fn wait_for(fence: &ID3D12Fence, value: u64) -> Result<()> {
+    if value == 0 {
+        return Ok(());
+    }
+    // SAFETY: a null event handle requests a synchronous wait on a live fence.
+    unsafe {
+        let completed = fence.GetCompletedValue();
+        if completed == u64::MAX {
+            return Err(DXGI_ERROR_DEVICE_REMOVED.into());
+        }
+        if completed < value {
+            fence.SetEventOnCompletion(value, HANDLE::default())?;
+        }
+    }
+    Ok(())
+}
+
+/// copy the panels onto a back buffer the compositor left in PRESENT.
+fn record_panels(list: &ID3D12GraphicsCommandList, buffer: &ID3D12Resource, panels: &[Option<overlay::Placement>]) {
+    if panels.iter().all(Option::is_none) {
+        return;
+    }
+    let mut barrier = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                pResource: ManuallyDrop::new(Some(buffer.clone())),
+                Subresource: 0,
+                StateBefore: D3D12_RESOURCE_STATE_PRESENT,
+                StateAfter: D3D12_RESOURCE_STATE_COPY_DEST,
+            }),
+        },
+    };
+    // SAFETY: the union arm is Transition; D3D12 copies the descriptor, and the
+    // owned pointer is released after both transitions.
+    unsafe {
+        list.ResourceBarrier(core::slice::from_ref(&barrier));
+        for panel in panels.iter().flatten() {
+            overlay::record(list, buffer, panel);
+        }
+        let transition = &mut *barrier.Anonymous.Transition;
+        swap(&mut transition.StateBefore, &mut transition.StateAfter);
+        list.ResourceBarrier(core::slice::from_ref(&barrier));
+        ManuallyDrop::drop(&mut (*barrier.Anonymous.Transition).pResource);
+    }
+}
+
+fn record_copy(
+    list: &ID3D12GraphicsCommandList,
+    source: &ID3D12Resource,
+    buffer: &ID3D12Resource,
+    panels: &[Option<overlay::Placement>],
+) {
+    let transition = |resource: &ID3D12Resource, before, after| D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                pResource: ManuallyDrop::new(Some(resource.clone())),
+                Subresource: 0,
+                StateBefore: before,
+                StateAfter: after,
+            }),
+        },
+    };
+    let mut barriers = [
+        transition(source, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE),
+        transition(buffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST),
+    ];
+    // SAFETY: both union arms are Transition. The list is open and its resources
+    // belong to the same device. Release the two owned pointers in the union
+    // after recording both transitions; D3D12 copies the barrier descriptors.
+    unsafe {
+        list.ResourceBarrier(&barriers);
+        list.CopyResource(buffer, source);
+        for panel in panels.iter().flatten() {
+            overlay::record(list, buffer, panel);
+        }
+        for barrier in &mut barriers {
+            let transition = &mut *barrier.Anonymous.Transition;
+            swap(&mut transition.StateBefore, &mut transition.StateAfter);
+        }
+        list.ResourceBarrier(&barriers);
+        for barrier in &mut barriers {
+            let transition = &mut *barrier.Anonymous.Transition;
+            ManuallyDrop::drop(&mut transition.pResource);
+        }
+    }
+}
+
+/// `TUXBOX_TRACE_PRESENT=<n>`: every n-th presented source is read back and
+/// summarized (share of non-black pixels, mean, coarse 4x4 brightness grid).
+pub(crate) mod sampler {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+
+    pub(super) fn due() -> bool {
+        static EVERY: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+            std::env::var("TUXBOX_TRACE_PRESENT").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
+        });
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        let n = COUNT.fetch_add(1, Ordering::Relaxed);
+        *EVERY != 0 && n.is_multiple_of(*EVERY)
+    }
+
+    #[derive(Clone)]
+    pub(crate) struct Sample {
+        buffer: ID3D12Resource,
+        layout: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+        index: u64,
+        source: usize,
+    }
+
+    /// Record a copy of subresource 0 into a readback buffer, after
+    /// record_copy has returned `source` to COMMON.
+    pub(crate) fn record(
+        list: &ID3D12GraphicsCommandList,
+        source: &ID3D12Resource,
+        previous: D3D12_RESOURCE_STATES,
+    ) -> Option<Sample> {
+        static INDEX: AtomicU64 = AtomicU64::new(0);
+        // SAFETY: `list` is a live command list, and `device` a local `Option` the call fills.
+        let device: ID3D12Device = unsafe {
+            let mut device = None;
+            list.GetDevice(&mut device).ok()?;
+            device?
+        };
+        // SAFETY: `source` is a live resource, and `GetDesc` only reads it.
+        let desc = unsafe { source.GetDesc() };
+        let mut layout = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut total = 0;
+        // SAFETY: the description and outputs are locals that outlive the call.
+        unsafe { device.GetCopyableFootprints(&desc, 0, 1, 0, Some(&mut layout), None, None, Some(&mut total)) };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+        let buffer_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: total,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: the descriptions are locals, and `buffer` a local `Option` the call fills.
+        unsafe {
+            device
+                .CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &buffer_desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut buffer,
+                )
+                .ok()?;
+        }
+        let buffer = buffer?;
+        crate::device::charges::committed(&device, &buffer, &heap, crate::device::charges::Category::Present);
+        let barrier = |before, after| D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(Some(source.clone())),
+                    Subresource: 0,
+                    StateBefore: before,
+                    StateAfter: after,
+                }),
+            },
+        };
+        // SAFETY: `list` is recording, and every resource the barriers and copy name is held by a clone in
+        // its descriptor until the `ManuallyDrop` fields are dropped, once each, after the calls.
+        unsafe {
+            let mut to = [barrier(previous, D3D12_RESOURCE_STATE_COPY_SOURCE)];
+            list.ResourceBarrier(&to);
+            let dst = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(buffer.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: layout },
+            };
+            let src = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(source.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+            let mut back = [barrier(D3D12_RESOURCE_STATE_COPY_SOURCE, previous)];
+            list.ResourceBarrier(&back);
+            for b in to.iter_mut().chain(back.iter_mut()) {
+                std::mem::ManuallyDrop::drop(&mut (*b.Anonymous.Transition).pResource);
+            }
+            let (mut dst, mut src) = (dst, src);
+            std::mem::ManuallyDrop::drop(&mut dst.pResource);
+            std::mem::ManuallyDrop::drop(&mut src.pResource);
+        }
+        Some(Sample {
+            buffer,
+            layout,
+            index: INDEX.fetch_add(1, Ordering::Relaxed),
+            source: windows::core::Interface::as_raw(source) as usize,
+        })
+    }
+
+    impl Sample {
+        /// Called after the GPU has finished this frame's commands.
+        pub(crate) fn report(&self, name: &str) {
+            let f = self.layout.Footprint;
+            let mut mapped = std::ptr::null_mut();
+            // SAFETY: `buffer` is this sample's live readback buffer, and `mapped` a local the call fills.
+            if unsafe { self.buffer.Map(0, None, Some(&mut mapped)) }.is_err() || mapped.is_null() {
+                return;
+            }
+            let (w, h, pitch) = (f.Width as usize, f.Height as usize, f.RowPitch as usize);
+            // SAFETY: the mapped buffer holds the footprint's `pitch * h` bytes (its size came from
+            // `GetCopyableFootprints`), which the GPU has finished writing (the caller's contract).
+            let data = unsafe { std::slice::from_raw_parts(mapped.cast::<u8>(), pitch * h) };
+            let (mut lit, mut sum, mut grid) = (0u64, [0u64; 3], [[0u64; 4]; 4]);
+            for y in (0..h).step_by(4) {
+                for x in (0..w).step_by(4) {
+                    let p = &data[y * pitch + x * 4..y * pitch + x * 4 + 4];
+                    let luma = u64::from(p[0]) + u64::from(p[1]) + u64::from(p[2]);
+                    if luma > 6 {
+                        lit += 1;
+                    }
+                    for c in 0..3 {
+                        sum[c] += u64::from(p[c]);
+                    }
+                    grid[y * 4 / h][x * 4 / w] += luma;
+                }
+            }
+            let n = ((w / 4) * (h / 4)).max(1) as u64;
+            let cells: Vec<String> = grid
+                .iter()
+                .map(|row| row.iter().map(|&v| format!("{:3}", v / (n / 16).max(1) / 3)).collect::<Vec<_>>().join(" "))
+                .collect();
+            // SAFETY: `buffer` was mapped above, and `data` is not used after.
+            unsafe { self.buffer.Unmap(0, None) };
+            let line = format!(
+                "{name} sample #{} res={:#x} {}x{} format={} lit={:.3} mean=({},{},{}) grid=[{}]",
+                self.index,
+                self.source,
+                w,
+                h,
+                f.Format.0,
+                lit as f64 / n as f64,
+                sum[0] / n,
+                sum[1] / n,
+                sum[2] / n,
+                cells.join(" | ")
+            );
+            crate::diagnostics::log_once(&std::sync::Once::new(), || line);
+            if name == "present" {
+                let summary = crate::diagnostics::display::summary();
+                crate::diagnostics::log_once(&std::sync::Once::new(), || summary);
+                crate::diagnostics::display::report_null_usage();
+            }
+        }
+    }
+}

@@ -1,0 +1,45 @@
+{
+  "description": "The surface this provider declares: every entry point it exports with the ordinal the linker assigns, the interface identities its traits answer, and the request fields whose offsets src/abi.rs asserts at compile time.",
+  "exports": {
+    "DStorageGetFactory": 1,
+    "DStorageGetMappedControlPage": 2,
+    "XCrdBuildPath": 3,
+    "XCrdCloseAdapter": 4,
+    "XCrdFindStorageDevice": 5,
+    "XCrdFreeDevicePathBuffer": 6,
+    "XCrdHasInternalDeviceId": 7,
+    "XCrdIsInternalStorageDevice": 8,
+    "XCrdMount": 9,
+    "XCrdMountContentType": 10,
+    "XCrdOpenAdapter": 11,
+    "XCrdParsePath": 12,
+    "XCrdQueryCrdInformation": 13,
+    "XCrdQueryDevicePath": 14,
+    "XCrdQueryWriteStats": 15,
+    "XCrdQueryXvdInformation": 16,
+    "XCrdStreamingQueryInformationByPath": 17,
+    "XCrdStreamingQueryRegionInformationByPath": 18,
+    "XCrdStreamingQueryRegionSpecifiersByPath": 19,
+    "XCrdStreamingQueueQueryRegionListByPath": 20,
+    "XCrdUnmount": 21,
+    "XCrdUnmountByPath": 22
+  },
+  "interfaces": {
+    "IFactory1": "c74c2a5b-1e43-46a5-a224-9116358e1118",
+    "IFactory2": "62959d11-d45f-4884-a0a3-f7862ea243ae",
+    "IQueue1": "3c02cb0c-c050-4195-99a1-a1ce94ba33c5",
+    "IQueue2": "3af5c948-6297-426c-bffc-8f18959fb87b"
+  },
+  "request_layout": {
+    "bytes": 72,
+    "offsets": {
+      "destination_size": 24,
+      "source": 32,
+      "offset": 40,
+      "size": 48,
+      "intermediate_size": 52,
+      "tag": 56,
+      "name": 64
+    }
+  }
+}

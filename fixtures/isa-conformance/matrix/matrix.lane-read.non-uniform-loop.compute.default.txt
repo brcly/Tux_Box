@@ -1,0 +1,9 @@
+# stage: CS
+# compare: mnemonic
+s_mov_b32 s0, 0
+Lloop:
+v_readlane_b32 s0, v1, s2
+s_add_u32 s0, s0, 1
+s_cmp_lt_u32 s0, 4
+s_cbranch_scc1 Lloop
+s_endpgm

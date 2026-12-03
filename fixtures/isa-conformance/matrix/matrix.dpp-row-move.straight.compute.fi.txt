@@ -1,0 +1,4 @@
+# stage: CS
+# compare: mnemonic
+v_add_f32 v1, v2, v3 row_shr:2 fi:1
+s_endpgm

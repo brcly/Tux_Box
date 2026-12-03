@@ -1,0 +1,11 @@
+# stage: VS
+# compare: registers
+s_mov_b32 s0, 0
+Lloop:
+image_load v1, v[2:3], s[0:7] dmask:0x1 dim:2d
+image_gather4_lz v[1:4], v[5:6], s[0:7], s[8:11] dmask:0x1 dim:2d
+s_add_u32 s0, s0, 1
+s_cmp_lt_u32 s0, 4
+s_cbranch_scc1 Lloop
+exp pos0, v1, v2, v3, v4 done
+s_endpgm

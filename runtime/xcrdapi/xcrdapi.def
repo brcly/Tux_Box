@@ -1,0 +1,24 @@
+LIBRARY xcrdapi
+EXPORTS
+    DStorageGetFactory @1
+    DStorageGetMappedControlPage @2
+    XCrdBuildPath @3
+    XCrdCloseAdapter @4
+    XCrdFindStorageDevice @5
+    XCrdFreeDevicePathBuffer @6
+    XCrdHasInternalDeviceId @7
+    XCrdIsInternalStorageDevice @8
+    XCrdMount @9
+    XCrdMountContentType @10
+    XCrdOpenAdapter @11
+    XCrdParsePath @12
+    XCrdQueryCrdInformation @13
+    XCrdQueryDevicePath @14
+    XCrdQueryWriteStats @15
+    XCrdQueryXvdInformation @16
+    XCrdStreamingQueryInformationByPath @17
+    XCrdStreamingQueryRegionInformationByPath @18
+    XCrdStreamingQueryRegionSpecifiersByPath @19
+    XCrdStreamingQueueQueryRegionListByPath @20
+    XCrdUnmount @21
+    XCrdUnmountByPath @22

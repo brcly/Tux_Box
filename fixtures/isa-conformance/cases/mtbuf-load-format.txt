@@ -1,0 +1,4 @@
+# stage: CS
+# compare: registers
+tbuffer_load_format_xyzw v[1:4], v5, s[0:3], 0 format:[BUF_DATA_FORMAT_32,BUF_NUM_FORMAT_UINT] offen
+s_endpgm

@@ -1,0 +1,10 @@
+# stage: PS
+# compare: mnemonic
+s_mov_b32 s0, 0
+Lloop:
+v_add_f32 v1, v2, v3 row_shr:2 fi:1
+s_add_u32 s0, s0, 1
+s_cmp_lt_u32 s0, 4
+s_cbranch_scc1 Lloop
+exp mrt0, v1, v2, v3, v4 done
+s_endpgm

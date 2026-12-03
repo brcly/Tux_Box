@@ -1,0 +1,11 @@
+# stage: VS
+# compare: registers
+s_mov_b64 exec, 0x0000000f
+s_cbranch_execz Ldivide
+s_and_saveexec_b64 s[0:1], s[2:3]
+s_add_u32 s0, s0, s2
+s_or_b64 exec, exec, s[0:1]
+Ldivide:
+s_mov_b64 exec, -1
+exp pos0, v1, v2, v3, v4 done
+s_endpgm

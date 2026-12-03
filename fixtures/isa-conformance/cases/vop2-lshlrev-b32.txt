@@ -1,0 +1,4 @@
+# stage: CS
+# compare: registers
+v_lshlrev_b32 v1, 2, v2
+s_endpgm

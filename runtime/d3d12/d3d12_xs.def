@@ -1,0 +1,57 @@
+LIBRARY d3d12_xs
+EXPORTS
+    D3D12ZeroMemoryX @1
+    GetFrameBufferPreserveMemorySizeBytes @2
+    PixGetPixieEntryPoints @3
+    D3D12ConfigureVirtualMemoryX @5
+    D3D10CreateBlob=d3dcompiler_47.D3DCreateBlob @4
+    D3D12CreateRootSignatureDeserializer=d3d12.D3D12CreateRootSignatureDeserializer @7
+    D3D12CreateVersionedRootSignatureDeserializer=d3d12.D3D12CreateVersionedRootSignatureDeserializer @8
+    D3D12CreateDevice=tuxbox_create_device @6
+    D3D12GetDebugInterface @9
+    D3D12SerializeRootSignature=d3d12.D3D12SerializeRootSignature @10
+    D3D12SerializeVersionedRootSignature=d3d12.D3D12SerializeVersionedRootSignature @11
+    D3D12UploadCustomMicrocodeX @12
+    D3D12XboxEnableMemoryProfiling @14
+    D3D12XboxGetProcessDebugFlags @15
+    D3D12XboxSetProcessDebugFlags @16
+    D3D12XboxCreateDevice @13
+    D3DFlushEntireCpuCache @17
+    DXGIXGetFrameStatistics=tuxbox_dxgix_unsupported @18
+    DXGIXPresentArray=tuxbox_dxgix_unsupported @19
+    DXGIXSetFrameNotification=tuxbox_dxgix_unsupported @20
+    DXGIXSetVLineNotification=tuxbox_dxgix_unsupported @21
+    IID_ID3D12CommandAllocator @22 DATA
+    IID_ID3D12CommandList @23 DATA
+    IID_ID3D12CommandQueue @24 DATA
+    IID_ID3D12Debug @25 DATA
+    IID_ID3D12DescriptorHeap @26 DATA
+    IID_ID3D12Device @27 DATA
+    IID_ID3D12DeviceChild @28 DATA
+    IID_ID3D12Fence @29 DATA
+    IID_ID3D12GraphicsCommandList @30 DATA
+    IID_ID3D12Heap @31 DATA
+    IID_ID3D12Object @32 DATA
+    IID_ID3D12Pageable @33 DATA
+    IID_ID3D12PipelineState @34 DATA
+    IID_ID3D12Resource @35 DATA
+    IID_ID3D12RootSignature @36 DATA
+    IID_ID3D12RootSignatureDeserializer @37 DATA
+    IID_ID3D12XboxDmaCommandList @38 DATA
+    IID_IDXGIAdapter @39 DATA
+    IID_IDXGIAdapter1 @40 DATA
+    IID_IDXGIAdapter2 @41 DATA
+    IID_IDXGIDevice @42 DATA
+    IID_IDXGIDevice1 @43 DATA
+    IID_IDXGIDevice2 @44 DATA
+    IID_IDXGIDeviceSubObject @45 DATA
+    IID_IDXGIFactory @46 DATA
+    IID_IDXGIFactory1 @47 DATA
+    IID_IDXGIFactory2 @48 DATA
+    IID_IDXGIObject @49 DATA
+    IID_IDXGISwapChain @50 DATA
+    IID_IDXGISwapChain1 @51 DATA
+    IID_IGraphicsUnknown @52 DATA
+    InternalDriverCallX @53
+    WKPDID_D3DDebugObjectNameW @54 DATA
+    TuxBoxRehydrateAccelerationStructures PRIVATE

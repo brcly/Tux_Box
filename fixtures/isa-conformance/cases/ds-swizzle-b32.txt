@@ -1,0 +1,4 @@
+# stage: CS
+# compare: mnemonic
+ds_swizzle_b32 v1, v2 offset:0x0101
+s_endpgm

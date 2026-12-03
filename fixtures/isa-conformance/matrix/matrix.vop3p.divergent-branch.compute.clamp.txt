@@ -1,0 +1,8 @@
+# stage: CS
+# compare: registers
+s_mov_b64 exec, 0x0000000f
+s_cbranch_execz Ldivide
+v_pk_add_f16 v1, v2, v3 clamp
+Ldivide:
+s_mov_b64 exec, -1
+s_endpgm

@@ -1,0 +1,5 @@
+# stage: CS
+# cpu: gfx1010
+# compare: registers
+v_mad_f32 v4, v7, 2.0, v5
+s_endpgm

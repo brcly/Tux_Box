@@ -1,0 +1,4 @@
+# stage: CS
+# compare: registers
+v_min_f32 v1, v2, v3 clamp
+s_endpgm

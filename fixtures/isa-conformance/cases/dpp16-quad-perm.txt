@@ -1,0 +1,4 @@
+# stage: CS
+# compare: registers
+v_mov_b32 v1, v2 quad_perm:[1,0,3,2]
+s_endpgm

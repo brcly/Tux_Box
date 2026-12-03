@@ -1,0 +1,134 @@
+{
+  "scope": "XGCreateTextureComputer (ordinal 11) with default layout 0: the 4 KiB swizzle a UAV-only 2D color texture uses when mip 0 fits in one 64 KiB bank. The same xg-library guest ran with the supplied 26100 Xbox XG DLL and with the TuxBox provider in separate directories of one GE-Proton prefix; complete layouts and sampled element addresses were compared byte for byte.",
+  "subset": "A temporary --sweepx mode of runtime/xg/library_control.cpp sampled every tile of 4 KiB UAV layouts for formats 61 (one byte), 28 (four bytes), 56 (two bytes), 1 (sixteen bytes) and 71 (BC1), including shapes with 17 and 20 tiles and multi-mip chains with a microtile tail. The streamed loop's block-compressed rows at 257 x 129 supplied the block-compressed tile shapes.",
+  "rule": "A 4 KiB UAV-only layout is the X variant: every active mip, including a 256-byte-aligned tail mip, reports swizzle 21 instead of 5. The element address is the linear tile index times 4096 plus the 4 KiB tile offset with the tile coordinates and the array slice XORed into bank bits: x tile bit 0 into address bit 10, x tile bit 1 into bit 8, y tile bit 0 into bit 11, y tile bit 1 into bit 8, slice bit 1 into bit 11 and slice bit 2 into bit 10. Slice bit 0 does not participate. The bank term is ((tx & 1) << 10) | ((tx & 2) << 7) | ((ty & 1) << 11) | ((ty & 2) << 8) | ((slice & 2) << 10) | ((slice & 4) << 8), and the mapping is the same for every element and block size. The non-UAV 4 KiB layout keeps swizzle 5 and has no bank term.",
+  "host": "1795427215 GE-Proton11-14",
+  "guest_sha256": "fd23c293cb7c73d503766558a18cd9d338517ec56a4509f69d397a050e0da29a",
+  "guest_source_sha256": "17b9e84218f09a73fd07e4960eb327ee125a2bc11feeedcfadaafa437d056b42",
+  "xmem_sha256": "e428c47ebf57ebba130fd40f6ba1603eb5007ca45e38ab29e078fe9c3bc75dc6",
+  "reference_sha256": "0fe518ba8db31340770dde5079978a98da0ca410112a06b06262cbb44532345f",
+  "provider_sha256": "50939fce0b1b2eb5a4c13bca2590968a4bad461aeb4247aae157f0dec9a678dc",
+  "bank_bits": {
+    "tile_x": [
+      {
+        "bits": "0x1",
+        "bank": "0x400"
+      },
+      {
+        "bits": "0x2",
+        "bank": "0x100"
+      },
+      {
+        "bits": "0x3",
+        "bank": "0x500"
+      }
+    ],
+    "tile_y": [
+      {
+        "bits": "0x1",
+        "bank": "0x800"
+      },
+      {
+        "bits": "0x2",
+        "bank": "0x200"
+      },
+      {
+        "bits": "0x3",
+        "bank": "0xa00"
+      }
+    ],
+    "slice": [
+      {
+        "bits": "0x1",
+        "bank": "0x0"
+      },
+      {
+        "bits": "0x2",
+        "bank": "0x800"
+      },
+      {
+        "bits": "0x4",
+        "bank": "0x400"
+      },
+      {
+        "bits": "0x6",
+        "bank": "0xc00"
+      }
+    ]
+  },
+  "measured_tiles": [
+    {
+      "format": 1,
+      "width": 64,
+      "height": 64,
+      "tiles_per_row": 4,
+      "tile": 1,
+      "bank": "0x400"
+    },
+    {
+      "format": 1,
+      "width": 64,
+      "height": 64,
+      "tiles_per_row": 4,
+      "tile": 2,
+      "bank": "0x100"
+    },
+    {
+      "format": 1,
+      "width": 64,
+      "height": 64,
+      "tiles_per_row": 4,
+      "tile": 4,
+      "bank": "0x800"
+    },
+    {
+      "format": 1,
+      "width": 64,
+      "height": 64,
+      "tiles_per_row": 4,
+      "tile": 8,
+      "bank": "0x200"
+    },
+    {
+      "format": 28,
+      "width": 120,
+      "height": 136,
+      "tiles_per_row": 4,
+      "tile": 15,
+      "bank": "0xf00"
+    },
+    {
+      "format": 61,
+      "width": 1088,
+      "height": 32,
+      "tiles_per_row": 17,
+      "tile": 16,
+      "bank": "0x0"
+    },
+    {
+      "format": 77,
+      "width": 257,
+      "height": 129,
+      "tiles_per_row": 5,
+      "tile": 13,
+      "bank": "0x700"
+    },
+    {
+      "format": 71,
+      "width": 257,
+      "height": 129,
+      "tiles_per_row": 3,
+      "tile": 7,
+      "bank": "0x600"
+    }
+  ],
+  "receipt": {
+    "guest_receipt": "xg-library PASS depth=516 descriptors=375 lock=recursive+factory copies=bidirectional depth_surfaces=16 typed_images=880 map_targets=1474 msaa_depth=384",
+    "differing_bytes_before": 742,
+    "differing_bytes_after": 0,
+    "provider_hash_before": "46b29e94d2aa89fc",
+    "provider_hash_after": "0x91c28273c3161610",
+    "target_hash": "0x91c28273c3161610",
+    "remaining": "The library dump and the xg-texture-uav2d differential now both match the supplied 26100 DLL byte for byte, including the microtile-tail mips of a three-slice array."
+  }
+}

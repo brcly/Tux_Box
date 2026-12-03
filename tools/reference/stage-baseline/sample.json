@@ -1,0 +1,921 @@
+{
+ "scope": "Request keys of a title's recorded shader requests, the stratum each was drawn from, and the longest driver compile logged for it in game runs. No shader bytes.",
+ "seed": "t14-stage-baseline-v1",
+ "sized_by": "9a19c767",
+ "strata": [
+  "<32K",
+  "32K-128K",
+  "128K-512K",
+  "512K-1.8M",
+  ">1.8M"
+ ],
+ "requests": [
+  {
+   "request": "9475f0b9fc075b2531d069c48132a4f25c40e5f25ca19e27660f6351bb48fdd5.dxbc",
+   "kind": "cs",
+   "bucket": "128K-512K",
+   "hlsl_bytes_at_sampling": 269391,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "d46d2fe2f5bb30f0c8d020b5e90d72657a690863236e1fa85445b81817b47264.dxbc",
+   "kind": "cs",
+   "bucket": "128K-512K",
+   "hlsl_bytes_at_sampling": 172452,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "f34f64ed25048daf6ef5d3a13908cf1b167f0d5788c782ef6a3caead72e666e7.dxbc",
+   "kind": "cs",
+   "bucket": "128K-512K",
+   "hlsl_bytes_at_sampling": 245672,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "24644ab5c5339d771686a0d80338f599eff5e5dee05af1f5ba6e0d0334edc1f7.dxbc",
+   "kind": "cs",
+   "bucket": "32K-128K",
+   "hlsl_bytes_at_sampling": 117599,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "3538fe6cd09a81148b8e9a20e78ca1bb11ab84fac3e617e711983fde19f11bc9.dxbc",
+   "kind": "cs",
+   "bucket": "32K-128K",
+   "hlsl_bytes_at_sampling": 44248,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "cecd8624c509262b17d112dcb8a8ac441d2d5631d83ac1c0601164c8c2c7bb64.dxbc",
+   "kind": "cs",
+   "bucket": "32K-128K",
+   "hlsl_bytes_at_sampling": 92763,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "004b05ca890bdb66b3f46b0b538f30b7b86c5c7f9a9100fb0e7baa6895d09902.dxbc",
+   "kind": "cs",
+   "bucket": "512K-1.8M",
+   "hlsl_bytes_at_sampling": 1434473,
+   "why": [
+    "logged slow driver compile"
+   ],
+   "logged_seconds": 122
+  },
+  {
+   "request": "0d3d402aa5ca007ff9ea066c85652e0964bd14ba3aa9a58124beb52dbf5b843a.dxbc",
+   "kind": "cs",
+   "bucket": "512K-1.8M",
+   "hlsl_bytes_at_sampling": 1742985,
+   "why": [
+    "logged slow driver compile"
+   ],
+   "logged_seconds": 245
+  },
+  {
+   "request": "177e25268428b84ad30896101b8d6e03f10cee2caaf51f5d8ed44a8903bfc6df.dxbc",
+   "kind": "cs",
+   "bucket": "512K-1.8M",
+   "hlsl_bytes_at_sampling": 1655305,
+   "why": [
+    "logged slow driver compile"
+   ],
+   "logged_seconds": 248
+  },
+  {
+   "request": "19a9d97c6fa1a9d6843842507076a7c424c0dbedb50a78afd85d13d232522904.dxbc",
+   "kind": "cs",
+   "bucket": "512K-1.8M",
+   "hlsl_bytes_at_sampling": 1522093,
+   "why": [
+    "logged slow driver compile"
+   ],
+   "logged_seconds": 116
+  },
+  {
+   "request": "283d8c2a16151537e96054a94817a3f684b7a4e5f6ac1e658a2a7fb810f806c9.dxbc",
+   "kind": "cs",
+   "bucket": "512K-1.8M",
+   "hlsl_bytes_at_sampling": 1693371,
+   "why": [
+    "logged slow driver compile"
+   ],
+   "logged_seconds": 104
+  },
+  {
+   "request": "4c0c8a04c8293417d7d9bc3a85ae89616d8470c2d8a7c2c096b025587976bbcb.dxbc",
+   "kind": "cs",
+   "bucket": "512K-1.8M",
+   "hlsl_bytes_at_sampling": 577555,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "64aa4a894de1ee1519a83c9f0552773ab0543ad30f5d586454ed110c735df61e.dxbc",
+   "kind": "cs",
+   "bucket": "512K-1.8M",
+   "hlsl_bytes_at_sampling": 1196890,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "7185145fcbfedf6a9b54e1a511e835611b2c155725285c54465025bd6bf2679b.dxbc",
+   "kind": "cs",
+   "bucket": "512K-1.8M",
+   "hlsl_bytes_at_sampling": 1302876,
+   "why": [
+    "logged slow driver compile"
+   ],
+   "logged_seconds": 263
+  },
+  {
+   "request": "72594cf3009a95630c249d64bde1836735f6639da83cfef000482d2f2df0846b.dxbc",
+   "kind": "cs",
+   "bucket": "512K-1.8M",
+   "hlsl_bytes_at_sampling": 1770748,
+   "why": [
+    "logged slow driver compile"
+   ],
+   "logged_seconds": 131
+  },
+  {
+   "request": "8270c0c0c5fc8025ef84ee792e56f98586f716edbd306d8931d0752673290891.dxbc",
+   "kind": "cs",
+   "bucket": "512K-1.8M",
+   "hlsl_bytes_at_sampling": 932782,
+   "why": [
+    "logged slow driver compile"
+   ],
+   "logged_seconds": 241
+  },
+  {
+   "request": "9df21837227b21abec42e6e0c1778654d3a4e665bb531a2a5dde26d0ec174ce5.dxbc",
+   "kind": "cs",
+   "bucket": "512K-1.8M",
+   "hlsl_bytes_at_sampling": 1036236,
+   "why": [
+    "logged slow driver compile"
+   ],
+   "logged_seconds": 270
+  },
+  {
+   "request": "c12420dba6dc28c940ebf3d0f6192c3aa65038c880ccaf9055ead4b904d91bc6.dxbc",
+   "kind": "cs",
+   "bucket": "512K-1.8M",
+   "hlsl_bytes_at_sampling": 1781136,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "c56d519f4bb3c71249d16bfa74f0f7795158c09090fdf1184c860c8efd80a65a.dxbc",
+   "kind": "cs",
+   "bucket": "512K-1.8M",
+   "hlsl_bytes_at_sampling": 1186693,
+   "why": [
+    "logged slow driver compile"
+   ],
+   "logged_seconds": 242
+  },
+  {
+   "request": "cfc125eb836063235b6d93c113f74410e63f714704ce3e79fa4b02fe2de430ef.dxbc",
+   "kind": "cs",
+   "bucket": "512K-1.8M",
+   "hlsl_bytes_at_sampling": 1054989,
+   "why": [
+    "logged slow driver compile"
+   ],
+   "logged_seconds": 156
+  },
+  {
+   "request": "eb731dc605f82111ec06549d97ed1795131b9094a70d3a8c6f224a434cd4ecde.dxbc",
+   "kind": "cs",
+   "bucket": "512K-1.8M",
+   "hlsl_bytes_at_sampling": 1191235,
+   "why": [
+    "logged slow driver compile"
+   ],
+   "logged_seconds": 274
+  },
+  {
+   "request": "ee568cccd2c5576c8b50fe80231a1d0b50f7e5176d000620c57ca68a8d8635f9.dxbc",
+   "kind": "cs",
+   "bucket": "512K-1.8M",
+   "hlsl_bytes_at_sampling": 1367215,
+   "why": [
+    "logged slow driver compile"
+   ],
+   "logged_seconds": 260
+  },
+  {
+   "request": "f80fad2eaa90c5159f40f0c6f1cbc5b11003385de2afd042c300a71c5557fcae.dxbc",
+   "kind": "cs",
+   "bucket": "512K-1.8M",
+   "hlsl_bytes_at_sampling": 1235841,
+   "why": [
+    "logged slow driver compile"
+   ],
+   "logged_seconds": 154
+  },
+  {
+   "request": "2ceee06b417efb5c03fe8a6fb4be9013375cff17c1622e4d887b6c41d2b29657.dxbc",
+   "kind": "cs",
+   "bucket": "<32K",
+   "hlsl_bytes_at_sampling": 25744,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "8f396d6d9b6f7943bad45d448ab70198b3846585532fbb0ce898f33582857495.dxbc",
+   "kind": "cs",
+   "bucket": "<32K",
+   "hlsl_bytes_at_sampling": 12201,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "9af0622103167ba5d0c70057994713a5e55943b22c92246d29ed33abf9b190d4.dxbc",
+   "kind": "cs",
+   "bucket": "<32K",
+   "hlsl_bytes_at_sampling": 14884,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "27d2c57c9ef78377cf922c270a5043fa23b0551a5002a422b10dd6c028d6600c.dxbc",
+   "kind": "cs",
+   "bucket": ">1.8M",
+   "hlsl_bytes_at_sampling": 1833069,
+   "why": [
+    "tail"
+   ]
+  },
+  {
+   "request": "2a70f92d5434ad0df90836d707a2f148b31b728f5d2005af3fbca68219b2911d.dxbc",
+   "kind": "cs",
+   "bucket": ">1.8M",
+   "hlsl_bytes_at_sampling": 1814567,
+   "why": [
+    "tail"
+   ]
+  },
+  {
+   "request": "2b9b703fe4ebd92453e24d920fe835be38dba45adeb0eab73d32f77f215d079d.dxbc",
+   "kind": "cs",
+   "bucket": ">1.8M",
+   "hlsl_bytes_at_sampling": 2203067,
+   "why": [
+    "tail"
+   ]
+  },
+  {
+   "request": "3149924417edb4e6d1ed7ca5dd4ee890ed722fe81a69cd186795ade8cae3054c.dxbc",
+   "kind": "cs",
+   "bucket": ">1.8M",
+   "hlsl_bytes_at_sampling": 5123778,
+   "why": [
+    "tail"
+   ]
+  },
+  {
+   "request": "486f5dd0f3d5f64624d1b294051ad9fed9d645b125618a6d046991e98fde8225.dxbc",
+   "kind": "cs",
+   "bucket": ">1.8M",
+   "hlsl_bytes_at_sampling": 1825291,
+   "why": [
+    "tail"
+   ]
+  },
+  {
+   "request": "886dd317b3f04542356ea00e8d6b5bc02b8f3a4d40114f14efcd2b8e713da59e.dxbc",
+   "kind": "cs",
+   "bucket": ">1.8M",
+   "hlsl_bytes_at_sampling": 2213465,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "9ec0b92487458d30656de16d0757773db30ca5bad5f85e9ab38de48a60be4a3b.dxbc",
+   "kind": "cs",
+   "bucket": ">1.8M",
+   "hlsl_bytes_at_sampling": 2213804,
+   "why": [
+    "logged slow driver compile"
+   ],
+   "logged_seconds": 106
+  },
+  {
+   "request": "a22caddec22718269e643df7dd4903daa8decc2fa07b3e42b7b063f9ec2d08a0.dxbc",
+   "kind": "cs",
+   "bucket": ">1.8M",
+   "hlsl_bytes_at_sampling": 1825274,
+   "why": [
+    "tail"
+   ]
+  },
+  {
+   "request": "b413657f5e5c9135471c8e6fdb0a1161eed82c242c9b5be0cac92bf7ac729ecf.dxbc",
+   "kind": "cs",
+   "bucket": ">1.8M",
+   "hlsl_bytes_at_sampling": 3198993,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "bf0f50b75613441b3569452635f66579f69e53399d0e39b5d8c38368e8905b94.dxbc",
+   "kind": "cs",
+   "bucket": ">1.8M",
+   "hlsl_bytes_at_sampling": 1834754,
+   "why": [
+    "tail"
+   ]
+  },
+  {
+   "request": "c272b9f9d489ec07e89fc95fd9b46775146cd0e02cf5678c637d5166e9af55e0.dxbc",
+   "kind": "cs",
+   "bucket": ">1.8M",
+   "hlsl_bytes_at_sampling": 2147086,
+   "why": [
+    "logged slow driver compile"
+   ],
+   "logged_seconds": 142
+  },
+  {
+   "request": "e5fbc63254077848fd10d12065765371e0094ae07e5f84db90926d37908140a0.dxbc",
+   "kind": "cs",
+   "bucket": ">1.8M",
+   "hlsl_bytes_at_sampling": 7866583,
+   "why": [
+    "tail"
+   ]
+  },
+  {
+   "request": "eac29e7ffd0440f12940e3ca950f93109598fe4b874c58cd4804219a6ad4ec14.dxbc",
+   "kind": "cs",
+   "bucket": ">1.8M",
+   "hlsl_bytes_at_sampling": 1897968,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "06c45c023c3a9179d571a3d1fb3c06cc8225a55e6412d0019fc6ec1c9af10906.dxbc",
+   "kind": "gs",
+   "bucket": "<32K",
+   "hlsl_bytes_at_sampling": 29366,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "bbca27bc44bc6f5de7e178cd6bf962527bc5f60dcd5466cbe90cd46b7550ac3f.dxbc",
+   "kind": "gs",
+   "bucket": "<32K",
+   "hlsl_bytes_at_sampling": 29374,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "e622189e89a8c999bae622204f8e9f109341fea1b982ecfcad4f5276160cd7db.dxbc",
+   "kind": "gs",
+   "bucket": "<32K",
+   "hlsl_bytes_at_sampling": 29367,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "3264d489d27eca55842a177fe5f5b2621bde54ed13c4020523a203d8ebee6ee6_ad6b8af055600618f36c8bd07eb2e98f25ea150cc6c22cc239ff00417e181579_edcbe7ba40ce0a0af91698fc364bef7616ade0c2d3c44f9d557d8b441656fe79.link",
+   "kind": "link-ms",
+   "bucket": "128K-512K",
+   "hlsl_bytes_at_sampling": 173408,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "bb8805ed22c6538e74b4c2a2f232e103764d3bc9858356a5e14195c2ec436c34_bdbc362885e408cdd716ca17349f47841c05ca1a1cec851be3bf12a79de04b9c_6d3d616e2cf041ab7d1287cfc6f016ac58c1641a05872ae643807aa83d0a2447.link",
+   "kind": "link-ms",
+   "bucket": "128K-512K",
+   "hlsl_bytes_at_sampling": 198862,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "d1cf9ed0240bd84a0bae87c5a775a11be7debb458420674d2bebe707e272d37f_7ec89634f1fc2cdb26f5593a9acaa98d9662be70138b489ddcdc05557446f372_f6e729fe75ba9674216cf467cf4073981c2ce3290d8417b86625ff5e43a8472c.link",
+   "kind": "link-ms",
+   "bucket": "128K-512K",
+   "hlsl_bytes_at_sampling": 184600,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "740fba44d2cef08e84344b9d3399fea375efcef3ccfcc38f4061cfe0596e5318_46f05dd5b727e5326760074bbf7572b009ae76a360c2ba67bc3e0a40daecc537_7b2d468063e60073db05225641ec33dfb7a485b4439a27621931001d8d858900.link",
+   "kind": "link-ms",
+   "bucket": "32K-128K",
+   "hlsl_bytes_at_sampling": 81271,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "c8bdffe5d70e4408eda546e187d0da6551f8aba8f7f689ef8c452f7ca15baa37_e888dcdad1e33fcda866c31fd3b7e206afe8172813b12e84561c99b6be11c84c_5c05e31a795bab169223a22a74a945fb34e283c798d75e17db925d9c96fe58de.link",
+   "kind": "link-ms",
+   "bucket": "32K-128K",
+   "hlsl_bytes_at_sampling": 109836,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "de570ed9ca3728fb5e2ebb0d78c188075bcc28a3851cef067d165088b7489f5a_9f1e3ea7f207be30d062575ea613e9a4c19b91c8e58936d2ee1de23aa445c7d2_8fca33bc202fce728a9c7bbcf6a6c74f4af147b24da507b68efeae51479d0a9e.link",
+   "kind": "link-ms",
+   "bucket": "32K-128K",
+   "hlsl_bytes_at_sampling": 44691,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "da5f670510652e8d844fd70baa57891d182594fbc4dffc806794173bd67eff3c_d0d0f17e0edfb7d2836eac26944127818d4fc30da49578918cc6a9cd770b6c15_56b6e01c6c35e6f5e610f07128256f2d3f8f11892cf9955c4dcef0e0f6db8283.link",
+   "kind": "link-ms",
+   "bucket": "512K-1.8M",
+   "hlsl_bytes_at_sampling": 574549,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "fb06005aa2d633016e385f4921319ef6c1b95ee21ea0f2aba34d01b46fa16c8c_ba4af1e5c217b8b234c65553550b0e8f1271bc9578bf9d91024aa1377c017a7f_56b6e01c6c35e6f5e610f07128256f2d3f8f11892cf9955c4dcef0e0f6db8283.link",
+   "kind": "link-ms",
+   "bucket": "512K-1.8M",
+   "hlsl_bytes_at_sampling": 543373,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "ffe149fbd02beb313cfc673f3ff3b9a0ca0fd2b3e1d45dca77d540fcec7b382b_576bf7b64fd57ec962c598088d641e59c617a486ebf125d52d317968b978766c_2a10ad107a83d748918e49abf067dc3896f0c56c00cae3e744dc2459d386eb52.link",
+   "kind": "link-ms",
+   "bucket": "512K-1.8M",
+   "hlsl_bytes_at_sampling": 544215,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "246400ee8ddca612eb4ed0d996c48d7065f2c14267564fed9d9e373840e09d71_b5a7db8a9a118fcda5db67690b325c01c05971cc404cc3deee83b0536ba54d30_14629b741f66804989d4b7a0b6656667a78fb052d7ca58719915f679bd04ea4b.link",
+   "kind": "link-ms",
+   "bucket": "<32K",
+   "hlsl_bytes_at_sampling": 30263,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "55850b7a2121e7a5e9834972bfbf4b62b9228d46c454552d3a1918d90230cb16_58fc621202fd8c37d0604b593927c2a795f4ebaad871d4395a349c3025c48790_cd899e6024a7bda1e7502900454e8528a639e690251f77e2b2796bfc324248a9.link",
+   "kind": "link-ms",
+   "bucket": "<32K",
+   "hlsl_bytes_at_sampling": 25863,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "d28d9076aa818aa703e440170a4c288196ab3a7084932dca3d856ffebddb67c0_503cbbe7fdc69743617271de53d39092fc1574fbb7a88f0d373fbea38672343d_a519ec8f09842c76b1ad4b79349c7448ea075cf6ee616ada67cde5412e74292d.link",
+   "kind": "link-ms",
+   "bucket": "<32K",
+   "hlsl_bytes_at_sampling": 31336,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "3278fb98c38d020f81a5ba3071b27dfefb7d9f9798350c48c5c00f06f970adfc_28f695af01a804168d8ad469bfb4705b5971f5677e6e4642e0ab8f335e299dd8_ca516a6572e909ad0c8ad82c2717bd939d07d55466ab7597f309a5fc8a317985.link",
+   "kind": "link-vs",
+   "bucket": "128K-512K",
+   "hlsl_bytes_at_sampling": 199651,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "8448cf345dca0daf18df31b11261205b25eeadeca2b8ff1c839728b6e2c2a104_2954246c6387c4b81ea74f9c995be446801be2663d936fd46f3c5a7dae14c7cf_b3b92bcd4abcf1382d08061468440bb3c5a1539d6aafa53d32acac3c1e530927.link",
+   "kind": "link-vs",
+   "bucket": "128K-512K",
+   "hlsl_bytes_at_sampling": 506269,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "b86acbefd4476917b66365b01ad6cfcb600cb1d26db8533762930dacea2f9b32_2954246c6387c4b81ea74f9c995be446801be2663d936fd46f3c5a7dae14c7cf_d40dd9b8622333e2d380310c1ff1fcc48b974d1b70bf6435cbd36eec9be68114.link",
+   "kind": "link-vs",
+   "bucket": "128K-512K",
+   "hlsl_bytes_at_sampling": 512026,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "4b5ecd8c759667b025471d9732e02b5d84dbe4d1c34a38d6eca4f9ff7cb57874_dadc8b798d3e58508989e701f88059fa3589a1400df89a610d38ab662469202b_4a7398772f5f26c330638a92dae5fadff9dc0682ea0982c868a0bc9579f005d9.link",
+   "kind": "link-vs",
+   "bucket": "32K-128K",
+   "hlsl_bytes_at_sampling": 83043,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "c107942c0e159baee5e0161c3db6cc31c77e08a4097bad14831c14f3ee345ae7_216a0835dccd9a3ed72bc72c60a62ac8a5f299f98f1c5fa93ddbc6681e8043f0_d7d33da18b5e9a42350b1499aef63a6c1475c4d48edbd4b6336c828654bd47ee.link",
+   "kind": "link-vs",
+   "bucket": "32K-128K",
+   "hlsl_bytes_at_sampling": 66189,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "f041509d7679517cc31eac68cf75277e9e7f758d54459a28cfb75bd727d3ae8f_0efa27a2ff5e6d5777310ce676fe9df4f64cb174441ee0a170437961b2ac7435_40192ea177c0fe51508e9aff307b18a388ee331df8111940758350e22df769c9.link",
+   "kind": "link-vs",
+   "bucket": "32K-128K",
+   "hlsl_bytes_at_sampling": 43041,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "1e9d6d64e55fd5390476462a3a446ce7751cc7233de3657a209824099b315bc5_fb783a0c63a574037de5d95540498ee4398bd3bd773d7aa09b849fb79af56fdb_f304a9d6aecc0c740b4687e0911c9be336d33fa9040863e274bb912a561e5494.link",
+   "kind": "link-vs",
+   "bucket": "<32K",
+   "hlsl_bytes_at_sampling": 21059,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "47f7ca66b6ac85ca5c965cf076228cbc1d47024ca5abfd54891308f4f0d2c1bf_0f6b1657830d6bced844ea5943663c97bb8f4ff19226458c3bb8b18c2e79c7ba_36cf8b9b6f8e76fdf275a73b1108dbb1b85a74b4c15baba5d73c284983560906.link",
+   "kind": "link-vs",
+   "bucket": "<32K",
+   "hlsl_bytes_at_sampling": 16490,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "597186e534381a4e9b7a33b5c5a3719b6ebd192b588f079884a1fab5c5a7d310_5bf97247c61c32499af8016326b735ca15edea7fd150bccbe11f16e3704c3ce3_096bc12be31ea519ce2ec934ec796e12b3668a3b54ec4170baaae16175e76123.link",
+   "kind": "link-vs",
+   "bucket": "<32K",
+   "hlsl_bytes_at_sampling": 16434,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "153603cbc9728b135f01e17079a544278e6ce96507911883cb70d753eddf461b.dxbc",
+   "kind": "ms",
+   "bucket": "128K-512K",
+   "hlsl_bytes_at_sampling": 159553,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "4807a7cbfb7c193863d117baef5d023134ba7351f40fbfb79af824b3a02cec1f.dxbc",
+   "kind": "ms",
+   "bucket": "128K-512K",
+   "hlsl_bytes_at_sampling": 405322,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "6f372ced2a23067151cec88078fed9c58a2176332bba63c96f15e1b084f88aba.dxbc",
+   "kind": "ms",
+   "bucket": "128K-512K",
+   "hlsl_bytes_at_sampling": 194643,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "4737c80a20d91494e243dfdb4344bd5111af8588eb3927f1cd8a7b454600fa90.dxbc",
+   "kind": "ms",
+   "bucket": "32K-128K",
+   "hlsl_bytes_at_sampling": 94484,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "6dfd9a1beb093c9d5b5316fbe2643ebeaccd75ee80c15a21d125949065f68580.dxbc",
+   "kind": "ms",
+   "bucket": "32K-128K",
+   "hlsl_bytes_at_sampling": 91728,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "976fdf4f9171227fbff5e26ed455c5be3a71875d16440f1c11222779e9389d7f.dxbc",
+   "kind": "ms",
+   "bucket": "32K-128K",
+   "hlsl_bytes_at_sampling": 120285,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "b12cbc48dfd72ea2e9a80aedf86ac01e385ca85e55fa18db689dcfba487f7a97.dxbc",
+   "kind": "ms",
+   "bucket": "512K-1.8M",
+   "hlsl_bytes_at_sampling": 606692,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "d05edd0706fedf3b1ffb66114b40daac7de6770256f0e588a15077ec2f3e3d69.dxbc",
+   "kind": "ms",
+   "bucket": "512K-1.8M",
+   "hlsl_bytes_at_sampling": 579616,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "ec08ca7d502a48023b950fd093129bc557ab89e5e7438748918a08278cb46d09.dxbc",
+   "kind": "ms",
+   "bucket": "512K-1.8M",
+   "hlsl_bytes_at_sampling": 547552,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "864a51f0a423e81d25c86fd9e23849bb4ef9620dd998a699a140666e06243625.dxbc",
+   "kind": "ms",
+   "bucket": "<32K",
+   "hlsl_bytes_at_sampling": 26314,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "92fe03a379721b94dd9d149d5f71228ed1ec7e9c8a591c09e0c2af50a5148404.dxbc",
+   "kind": "ms",
+   "bucket": "<32K",
+   "hlsl_bytes_at_sampling": 30360,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "e66e8a17a139458cb53ad0aa6a2e9daf5c01633fc1ca2d867ae68dbd0a8cac0f.dxbc",
+   "kind": "ms",
+   "bucket": "<32K",
+   "hlsl_bytes_at_sampling": 31306,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "0db1d2d7278cddf77c1309846da16d42a65b94ea51ca2b8eaf25abd0387d5856.dxbc",
+   "kind": "ps",
+   "bucket": "128K-512K",
+   "hlsl_bytes_at_sampling": 195751,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "1fcc0630793b40e9de1d15a08b52db9ed189e143f83575bac47ba53e86f69d02.dxbc",
+   "kind": "ps",
+   "bucket": "128K-512K",
+   "hlsl_bytes_at_sampling": 479235,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "aa080dbcce01fcb9748b88c1990a433fde68c58b09ef7a400d89db3e4dfdce3e.dxbc",
+   "kind": "ps",
+   "bucket": "128K-512K",
+   "hlsl_bytes_at_sampling": 352291,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "279afc9fe3b21242f88971bb60b03855bbcaee8a4dbb4f9944f458c0054a640a.dxbc",
+   "kind": "ps",
+   "bucket": "32K-128K",
+   "hlsl_bytes_at_sampling": 110583,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "4022a799c4f94dcca7844f5b42dfb7812433c2815d3b46f60d3b76a11d80acf7.dxbc",
+   "kind": "ps",
+   "bucket": "32K-128K",
+   "hlsl_bytes_at_sampling": 37338,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "f7a939eb5fa109b49d331b7bf5fbfb1231d8b0cb11dbfd518c3d3df0c5f54b2c.dxbc",
+   "kind": "ps",
+   "bucket": "32K-128K",
+   "hlsl_bytes_at_sampling": 109749,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "7a4fa500b617ecad3c6e24436a48ef738547baba78a56a4974e33a52518eb21e.dxbc",
+   "kind": "ps",
+   "bucket": "512K-1.8M",
+   "hlsl_bytes_at_sampling": 532593,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "c4123783febe856af286ade8319b844e61c7ace2285fd65ee28e992b999fd268.dxbc",
+   "kind": "ps",
+   "bucket": "512K-1.8M",
+   "hlsl_bytes_at_sampling": 788501,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "caa58735cfee85d85f3673979880fd9cf44103c96d6095560e2cba68c4545c05.dxbc",
+   "kind": "ps",
+   "bucket": "512K-1.8M",
+   "hlsl_bytes_at_sampling": 566572,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "b4b75dc45962c1d660906e97c9fcd8c6188a6e4a1fdb5525e954210caaa83381.dxbc",
+   "kind": "ps",
+   "bucket": "<32K",
+   "hlsl_bytes_at_sampling": 15728,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "cf5cdffbd4a0ace5dcb398eb93d2a22def4b7a427e58824227ed425042d5843d.dxbc",
+   "kind": "ps",
+   "bucket": "<32K",
+   "hlsl_bytes_at_sampling": 16806,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "f8517f078057088d863caae8f268f95e389b091dd0c77084f16d9d451bfb5250.dxbc",
+   "kind": "ps",
+   "bucket": "<32K",
+   "hlsl_bytes_at_sampling": 17201,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "41837113bf558ab530ad1b381cbc2e2f49f1be27783bfa6c8f05bfdf42714e30.dxbc",
+   "kind": "vs",
+   "bucket": "128K-512K",
+   "hlsl_bytes_at_sampling": 162492,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "ca5fad5b1dd252857e121c7a2379c563c70d44640820723800875e8a72e3e842.dxbc",
+   "kind": "vs",
+   "bucket": "128K-512K",
+   "hlsl_bytes_at_sampling": 362425,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "d180150ba6d486047fafb36f7e33c4b6f7af87d2766f65afe065a40ee4d738cb.dxbc",
+   "kind": "vs",
+   "bucket": "128K-512K",
+   "hlsl_bytes_at_sampling": 336039,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "412c672b5da631931b5fce65bf88dd5dab21106349d86508223fd74b2240caa8.dxbc",
+   "kind": "vs",
+   "bucket": "32K-128K",
+   "hlsl_bytes_at_sampling": 60480,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "7a466c49f680fdf53624bac08606973cb3662ff40ae585b2dd741eb8d3c09aa5.dxbc",
+   "kind": "vs",
+   "bucket": "32K-128K",
+   "hlsl_bytes_at_sampling": 45870,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "b6682226a0dd7ec3e438841026f665600afa3ac959d4731423ab7e897de27e89.dxbc",
+   "kind": "vs",
+   "bucket": "32K-128K",
+   "hlsl_bytes_at_sampling": 67102,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "81ab306a4730a0e7cbcbf10752c19e6cf3c43f259bd8d5d03bcfeddd74a8ec92.dxbc",
+   "kind": "vs",
+   "bucket": "512K-1.8M",
+   "hlsl_bytes_at_sampling": 531216,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "87666df927c24ce1f4ca1610565be5d2fd5c80bf738e4bd1a63e167581859ec0.dxbc",
+   "kind": "vs",
+   "bucket": "512K-1.8M",
+   "hlsl_bytes_at_sampling": 530908,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "e31bbdd2c4476c9451b8c7e41a0f79547ac6867fe909ed26944e5545be00b774.dxbc",
+   "kind": "vs",
+   "bucket": "512K-1.8M",
+   "hlsl_bytes_at_sampling": 531049,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "1270c295a222f94164e0acf249a04650f498b8f13f86233e77de4628dd4a6311.dxbc",
+   "kind": "vs",
+   "bucket": "<32K",
+   "hlsl_bytes_at_sampling": 29128,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "77bb6c5a9add5ec3800704fb589fe9434d8f8e175986b79f9ad95e7f24ad0847.dxbc",
+   "kind": "vs",
+   "bucket": "<32K",
+   "hlsl_bytes_at_sampling": 29126,
+   "why": [
+    "stratum"
+   ]
+  },
+  {
+   "request": "995634fa5737714e26312351c886be638d65b313374d3822147a51a7b1021171.dxbc",
+   "kind": "vs",
+   "bucket": "<32K",
+   "hlsl_bytes_at_sampling": 8133,
+   "why": [
+    "stratum"
+   ]
+  }
+ ]
+}

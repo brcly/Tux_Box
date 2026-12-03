@@ -1,0 +1,28 @@
+{
+  "scope": "XGCreateTextureComputer (ordinal 11) with default layout 0 for a bounded subset. Identical guest and XMem dependency; complete layouts and sampled element addresses compared against the supplied Xbox XG DLL.",
+  "subset": "78 color/block formats; ten square and rectangular shapes including Frosty 38x1 RGBA32, 1x1 and one-pixel edges; one or three mips and slices; one sample; default layout 0; flags 4, zero alignment and sample quality. Other combinations are unsupported.",
+  "host": "1795427215 GE-Proton11-14",
+  "guest_sha256": "360ee48fb97ef459b256ce512f1ec5a071e696b7d4f20c0cec52113655195100",
+  "guest_source_sha256": "da344bcc3d150d25aaaa1bd7ea42f61370789722ecec03527df3dded02215a81",
+  "xmem_sha256": "e428c47ebf57ebba130fd40f6ba1603eb5007ca45e38ab29e078fe9c3bc75dc6",
+  "layouts": 2964,
+  "sampled_element_addresses": 34632,
+  "checks": [
+    "complete layouts",
+    "sampled mip and array-slice addresses",
+    "output guards",
+    "unverified flags rejected by provider"
+  ],
+  "runs": {
+    "original": {
+      "dll_sha256": "0fe518ba8db31340770dde5079978a98da0ca410112a06b06262cbb44532345f",
+      "guest_receipt": "xg-uav2d PASS 2964 layouts 34632 element addresses",
+      "result_sha256": "5d54d219b7b3cac004b583fb0a263b9072374243732fc4523f96e6d7888c10c9"
+    },
+    "tuxbox": {
+      "dll_sha256": "50939fce0b1b2eb5a4c13bca2590968a4bad461aeb4247aae157f0dec9a678dc",
+      "guest_receipt": "xg-uav2d PASS 2964 layouts 34632 element addresses",
+      "result_sha256": "5d54d219b7b3cac004b583fb0a263b9072374243732fc4523f96e6d7888c10c9"
+    }
+  }
+}

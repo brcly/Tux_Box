@@ -1,0 +1,814 @@
+# Console ISA conformance record.
+# Words come from llvm-mc for the case's target and the decode from
+# llvm-objdump on the object it assembled; see the README for commands.
+format 1
+case dpp16-quad-perm stage CS compare registers
+bytes 7e0202fa ff00b102 bf810000
+line v_mov_b32_dpp v1, v2 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf
+line s_endpgm
+end
+case dpp16-row-shr-bound-ctrl stage CS compare registers
+bytes 060206fa ff091202 bf810000
+line v_add_f32_dpp v1, v2, v3 row_shr:2 row_mask:0xf bank_mask:0xf bound_ctrl:1
+line s_endpgm
+end
+case dpp16-row-shr-fi stage CS compare registers
+bytes 060206fa ff051202 bf810000
+line v_add_f32_dpp v1, v2, v3 row_shr:2 row_mask:0xf bank_mask:0xf fi:1
+line s_endpgm
+end
+case dpp16-row-shr stage CS compare registers
+bytes 060206fa ff011202 bf810000
+line v_add_f32_dpp v1, v2, v3 row_shr:2 row_mask:0xf bank_mask:0xf
+line s_endpgm
+end
+case dpp8-mov stage CS compare registers
+bytes 7e0202e9 fac68802 bf810000
+line v_mov_b32_dpp v1, v2 dpp8:[0,1,2,3,4,5,6,7]
+line s_endpgm
+end
+case ds-read-b32 stage CS compare mnemonic
+bytes d8d80004 01000002 bf810000
+line ds_read_b32 v1, v2 offset:4
+line s_endpgm
+end
+case ds-swizzle-b32 stage CS compare mnemonic
+bytes d8d40101 01000002 bf810000
+line ds_swizzle_b32 v1, v2 offset:swizzle(BITMASK_PERM,"0100p")
+line s_endpgm
+end
+case ds-write2-b32 stage CS compare mnemonic
+bytes d8380400 00030201 bf810000
+line ds_write2_b32 v1, v2, v3 offset1:4
+line s_endpgm
+end
+case exp-mrt0 stage PS compare mnemonic
+bytes f800080f 04030201 bf810000
+line exp mrt0 v1, v2, v3, v4 done
+line s_endpgm
+end
+case exp-pos0 stage VS compare mnemonic
+bytes f80008cf 04030201 bf810000
+line exp pos0 v1, v2, v3, v4 done
+line s_endpgm
+end
+case flat-load-dword stage CS compare mnemonic
+bytes dc300000 017d0002 dc310000 017d0002 bf810000
+line flat_load_dword v1, v[2:3]
+line flat_load_dword v1, v[2:3] glc
+line s_endpgm
+end
+case flat-store-dword stage CS compare mnemonic
+bytes dc700000 007d0102 bf810000
+line flat_store_dword v[2:3], v1
+line s_endpgm
+end
+case mesh-lane-accum stage CS compare registers
+bytes d7660005 000100c1 d7460005 04050d05 bf810000
+line v_mbcnt_hi_u32_b32 v5, -1, 0
+line v_lshl_add_u32 v5, v5, 6, v1
+line s_endpgm
+end
+case mesh-lane-bits-bfe stage CS compare registers
+bytes 9383ff03 00040018 bf810000
+line s_bfe_u32 s3, s3, 0x40018
+line s_endpgm
+end
+case mimg-gather4-lz stage CS compare mnemonic
+bytes f11c0108 00400105 bf810000
+line image_gather4_lz v[1:4], v[5:6], s[0:7], s[8:11] dmask:0x1 dim:SQ_RSRC_IMG_2D
+line s_endpgm
+end
+case mimg-load stage CS compare mnemonic
+bytes f0000108 00000102 bf810000
+line image_load v1, v[2:3], s[0:7] dmask:0x1 dim:SQ_RSRC_IMG_2D
+line s_endpgm
+end
+case mtbuf-load-format stage CS compare registers
+bytes e8a31000 80000105 bf810000
+line tbuffer_load_format_xyzw v[1:4], v5, s[0:3], 0 format:[BUF_FMT_32_UINT] offen
+line s_endpgm
+end
+case mubuf-load-offen stage CS compare registers
+bytes e0301000 80000102 bf810000
+line buffer_load_dword v1, v2, s[0:3], 0 offen
+line s_endpgm
+end
+case sdwa-byte-select stage CS compare registers
+bytes 7e0202f9 00001102 bf810000
+line v_mov_b32_sdwa v1, v2 dst_sel:BYTE_1 dst_unused:UNUSED_PRESERVE src0_sel:BYTE_0
+line s_endpgm
+end
+case smem-load-dword stage CS compare mnemonic
+bytes f4000002 fa000010 bf810000
+line s_load_dword s0, s[4:5], 0x10
+line s_endpgm
+end
+case smem-load-dwordx4 stage CS compare mnemonic
+bytes f4080002 fa000000 bf810000
+line s_load_dwordx4 s[0:3], s[4:5], null
+line s_endpgm
+end
+case sop1-mov-literal stage CS compare registers
+bytes be8203ff abcd0123 bf810000
+line s_mov_b32 s2, 0xabcd0123
+line s_endpgm
+end
+case sop1-swappc stage CS compare registers
+bytes be8c2104 bf810000
+line s_swappc_b64 s[12:13], s[4:5]
+line s_endpgm
+end
+case sop2-add-u32 stage CS compare registers
+bytes 80009001 bf810000
+line s_add_u32 s0, s1, 16
+line s_endpgm
+end
+case sop2-ashr-i32 stage CS compare registers
+bytes 91008301 bf810000
+line s_ashr_i32 s0, s1, 3
+line s_endpgm
+end
+case sop2-lshr-b64 stage CS compare registers
+bytes 90808402 bf810000
+line s_lshr_b64 s[0:1], s[2:3], 4
+line s_endpgm
+end
+case sopc-cmp-lt-i32 stage CS compare registers
+bytes bf040100 bf810000
+line s_cmp_lt_i32 s0, s1
+line s_endpgm
+end
+case sopk-cmpk-eq stage CS compare registers
+bytes b4800005 bf810000
+line s_cmpk_eq_u32 s0, 0x5
+line s_endpgm
+end
+case sopp-branch-execz stage CS compare registers
+bytes bf880001 be800381 bf810000
+line s_cbranch_execz Lskip
+line s_mov_b32 s0, 1
+line s_endpgm
+end
+case sopp-endpgm stage CS compare registers
+bytes bf810000
+line s_endpgm
+end
+case vinterp-p2-f32 stage CS compare mnemonic
+bytes c8050d02 bf810000
+line v_interp_p2_f32_e32 v1, v2, attr3.y
+line s_endpgm
+end
+case vop1-mov-inline-const stage CS compare registers
+bytes 7e0202f4 bf810000
+line v_mov_b32_e32 v1, 2.0
+line s_endpgm
+end
+case vop1-mov-literal stage CS compare registers
+bytes 7e0202ff 12345678 bf810000
+line v_mov_b32_e32 v1, 0x12345678
+line s_endpgm
+end
+case vop1-readfirstlane stage CS compare registers
+bytes 7e000501 bf810000
+line v_readfirstlane_b32 s0, v1
+line s_endpgm
+end
+case vop2-add-f32-clamp stage CS compare registers
+bytes d5038001 00020702 bf810000
+line v_add_f32_e64 v1, v2, v3 clamp
+line s_endpgm
+end
+case vop2-add-nc-u32 stage CS compare registers
+bytes 4a020702 bf810000
+line v_add_nc_u32_e32 v1, v2, v3
+line s_endpgm
+end
+case vop2-lshlrev-b32 stage CS compare registers
+bytes 34020482 bf810000
+line v_lshlrev_b32_e32 v1, 2, v2
+line s_endpgm
+end
+case vop2-madak-f32 stage CS compare registers
+bytes 42020702 3f800000 bf810000
+line v_madak_f32 v1, v2, v3, 0x3f800000
+line s_endpgm
+end
+case vop3-add-co-u32 stage CS compare registers
+bytes d70f0001 00020702 bf810000
+line v_add_co_u32 v1, s0, v2, v3
+line s_endpgm
+end
+case vop3-mad-f32 stage CS compare registers
+bytes d5410004 0415e907 bf810000
+line v_mad_f32 v4, v7, 2.0, v5
+line s_endpgm
+end
+case vop3-min-f32-clamp stage CS compare registers
+bytes d50f8001 00020702 bf810000
+line v_min_f32_e64 v1, v2, v3 clamp
+line s_endpgm
+end
+case vop3p-pk-add-f16 stage CS compare registers
+bytes cc0f4001 18020702 bf810000
+line v_pk_add_f16 v1, v2, v3
+line s_endpgm
+end
+case vop3p-pk-fma-f16 stage CS compare registers
+bytes cc0e4001 1c120702 bf810000
+line v_pk_fma_f16 v1, v2, v3, v4
+line s_endpgm
+end
+case vopc-cmp-eq-u32 stage CS compare registers
+bytes 7d840501 bf810000
+line v_cmp_eq_u32_e32 vcc_lo, v1, v2
+line s_endpgm
+end
+case wave-mbcnt-hi stage CS compare registers
+bytes d7660001 000100c1 bf810000
+line v_mbcnt_hi_u32_b32 v1, -1, 0
+line s_endpgm
+end
+case wave-mbcnt-lo stage CS compare registers
+bytes d7650001 000100c1 bf810000
+line v_mbcnt_lo_u32_b32 v1, -1, 0
+line s_endpgm
+end
+case wave-readlane-const stage CS compare registers
+bytes d7600000 00010b01 bf810000
+line v_readlane_b32 s0, v1, 5
+line s_endpgm
+end
+case wave-saveexec-b64 stage CS compare registers
+bytes be802402 88fe007e bf810000
+line s_and_saveexec_b64 s[0:1], s[2:3]
+line s_or_b64 exec, exec, s[0:1]
+line s_endpgm
+end
+case wave-writelane-sgpr stage CS compare registers
+bytes d7610001 00000400 bf810000
+line v_writelane_b32 v1, s0, s2
+line s_endpgm
+end
+case matrix.buffer-descriptor.divergent-branch.compute.sgpr-source stage CS compare registers
+bytes befe048f bf880004 f4080002 fa000008 e0301000 06000102 befe04c1 bf810000
+line s_mov_b64 exec, 15
+line s_cbranch_execz Ldivide
+line s_load_dwordx4 s[0:3], s[4:5], 0x8
+line buffer_load_dword v1, v2, s[0:3], s6 offen
+line s_mov_b64 exec, -1
+line s_endpgm
+end
+case matrix.buffer-descriptor.helper-lanes.compute.default stage CS compare registers
+bytes befe04ff ffff0000 f4080002 fa000008 e0301000 80000102 befe04c1 bf810000
+line s_mov_b64 exec, 0xffff0000
+line s_load_dwordx4 s[0:3], s[4:5], 0x8
+line buffer_load_dword v1, v2, s[0:3], 0 offen
+line s_mov_b64 exec, -1
+line s_endpgm
+end
+case matrix.buffer-descriptor.helper-lanes.compute.sgpr-source stage CS compare registers
+bytes befe04ff ffff0000 f4080002 fa000008 e0301000 06000102 befe04c1 bf810000
+line s_mov_b64 exec, 0xffff0000
+line s_load_dwordx4 s[0:3], s[4:5], 0x8
+line buffer_load_dword v1, v2, s[0:3], s6 offen
+line s_mov_b64 exec, -1
+line s_endpgm
+end
+case matrix.buffer-descriptor.non-uniform-loop.compute.sgpr-source stage CS compare registers
+bytes be800380 f4080002 fa000008 e0301000 06000102 80008100 bf0a8400 bf85fff9 bf810000
+line s_mov_b32 s0, 0
+line s_load_dwordx4 s[0:3], s[4:5], 0x8
+line buffer_load_dword v1, v2, s[0:3], s6 offen
+line s_add_u32 s0, s0, 1
+line s_cmp_lt_u32 s0, 4
+line s_cbranch_scc1 Lloop
+line s_endpgm
+end
+case matrix.buffer-descriptor.non-uniform-loop.pixel.literal-operand stage PS compare registers
+bytes be800380 f4080002 fa000008 e0301000 c0000102 80008100 bf0a8400 bf85fff9 f800080f 04030201 bf810000
+line s_mov_b32 s0, 0
+line s_load_dwordx4 s[0:3], s[4:5], 0x8
+line buffer_load_dword v1, v2, s[0:3], 64 offen
+line s_add_u32 s0, s0, 1
+line s_cmp_lt_u32 s0, 4
+line s_cbranch_scc1 Lloop
+line exp mrt0 v1, v2, v3, v4 done
+line s_endpgm
+end
+case matrix.buffer-descriptor.partial-wave.pixel.sgpr-source stage PS compare registers
+bytes befe048f f4080002 fa000008 e0301000 06000102 befe04c1 f800080f 04030201 bf810000
+line s_mov_b64 exec, 15
+line s_load_dwordx4 s[0:3], s[4:5], 0x8
+line buffer_load_dword v1, v2, s[0:3], s6 offen
+line s_mov_b64 exec, -1
+line exp mrt0 v1, v2, v3, v4 done
+line s_endpgm
+end
+case matrix.buffer-descriptor.straight.vertex.sgpr-source stage VS compare registers
+bytes f4080002 fa000008 e0301000 06000102 f80008cf 04030201 bf810000
+line s_load_dwordx4 s[0:3], s[4:5], 0x8
+line buffer_load_dword v1, v2, s[0:3], s6 offen
+line exp pos0 v1, v2, v3, v4 done
+line s_endpgm
+end
+case matrix.dpp-quad-perm.divergent-branch.compute.bound-ctrl stage CS compare mnemonic
+bytes befe048f bf880002 7e0202fa ff08b102 befe04c1 bf810000
+line s_mov_b64 exec, 15
+line s_cbranch_execz Ldivide
+line v_mov_b32_dpp v1, v2 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:1
+line s_mov_b64 exec, -1
+line s_endpgm
+end
+case matrix.dpp-quad-perm.helper-lanes.compute.bound-ctrl stage CS compare mnemonic
+bytes befe04ff ffff0000 7e0202fa ff08b102 befe04c1 bf810000
+line s_mov_b64 exec, 0xffff0000
+line v_mov_b32_dpp v1, v2 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:1
+line s_mov_b64 exec, -1
+line s_endpgm
+end
+case matrix.dpp-quad-perm.non-uniform-loop.compute.bound-ctrl stage CS compare mnemonic
+bytes be800380 7e0202fa ff08b102 80008100 bf0a8400 bf85fffb bf810000
+line s_mov_b32 s0, 0
+line v_mov_b32_dpp v1, v2 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:1
+line s_add_u32 s0, s0, 1
+line s_cmp_lt_u32 s0, 4
+line s_cbranch_scc1 Lloop
+line s_endpgm
+end
+case matrix.dpp-quad-perm.partial-wave.pixel.default stage PS compare mnemonic
+bytes befe048f 7e0202fa ff00b102 befe04c1 f800080f 04030201 bf810000
+line s_mov_b64 exec, 15
+line v_mov_b32_dpp v1, v2 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf
+line s_mov_b64 exec, -1
+line exp mrt0 v1, v2, v3, v4 done
+line s_endpgm
+end
+case matrix.dpp-quad-perm.straight.vertex.bound-ctrl stage VS compare mnemonic
+bytes 7e0202fa ff08b102 f80008cf 04030201 bf810000
+line v_mov_b32_dpp v1, v2 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:1
+line exp pos0 v1, v2, v3, v4 done
+line s_endpgm
+end
+case matrix.dpp-row-move.divergent-branch.vertex.fi stage VS compare mnemonic
+bytes befe048f bf880002 060206fa ff051202 befe04c1 f80008cf 04030201 bf810000
+line s_mov_b64 exec, 15
+line s_cbranch_execz Ldivide
+line v_add_f32_dpp v1, v2, v3 row_shr:2 row_mask:0xf bank_mask:0xf fi:1
+line s_mov_b64 exec, -1
+line exp pos0 v1, v2, v3, v4 done
+line s_endpgm
+end
+case matrix.dpp-row-move.helper-lanes.compute.fi stage CS compare mnemonic
+bytes befe04ff ffff0000 060206fa ff051202 befe04c1 bf810000
+line s_mov_b64 exec, 0xffff0000
+line v_add_f32_dpp v1, v2, v3 row_shr:2 row_mask:0xf bank_mask:0xf fi:1
+line s_mov_b64 exec, -1
+line s_endpgm
+end
+case matrix.dpp-row-move.non-uniform-loop.pixel.fi stage PS compare mnemonic
+bytes be800380 060206fa ff051202 80008100 bf0a8400 bf85fffb f800080f 04030201 bf810000
+line s_mov_b32 s0, 0
+line v_add_f32_dpp v1, v2, v3 row_shr:2 row_mask:0xf bank_mask:0xf fi:1
+line s_add_u32 s0, s0, 1
+line s_cmp_lt_u32 s0, 4
+line s_cbranch_scc1 Lloop
+line exp mrt0 v1, v2, v3, v4 done
+line s_endpgm
+end
+case matrix.dpp-row-move.partial-wave.compute.bound-ctrl stage CS compare mnemonic
+bytes befe048f 060206fa ff091202 befe04c1 bf810000
+line s_mov_b64 exec, 15
+line v_add_f32_dpp v1, v2, v3 row_shr:2 row_mask:0xf bank_mask:0xf bound_ctrl:1
+line s_mov_b64 exec, -1
+line s_endpgm
+end
+case matrix.dpp-row-move.partial-wave.compute.fi stage CS compare mnemonic
+bytes befe048f 060206fa ff051202 befe04c1 bf810000
+line s_mov_b64 exec, 15
+line v_add_f32_dpp v1, v2, v3 row_shr:2 row_mask:0xf bank_mask:0xf fi:1
+line s_mov_b64 exec, -1
+line s_endpgm
+end
+case matrix.dpp-row-move.straight.compute.fi stage CS compare mnemonic
+bytes 060206fa ff051202 bf810000
+line v_add_f32_dpp v1, v2, v3 row_shr:2 row_mask:0xf bank_mask:0xf fi:1
+line s_endpgm
+end
+case matrix.dpp-row-move.straight.pixel.default stage PS compare mnemonic
+bytes 060206fa ff011202 f800080f 04030201 bf810000
+line v_add_f32_dpp v1, v2, v3 row_shr:2 row_mask:0xf bank_mask:0xf
+line exp mrt0 v1, v2, v3, v4 done
+line s_endpgm
+end
+case matrix.dpp8.divergent-branch.pixel.default stage PS compare mnemonic
+bytes befe048f bf880002 7e0202e9 fac68802 befe04c1 f800080f 04030201 bf810000
+line s_mov_b64 exec, 15
+line s_cbranch_execz Ldivide
+line v_mov_b32_dpp v1, v2 dpp8:[0,1,2,3,4,5,6,7]
+line s_mov_b64 exec, -1
+line exp mrt0 v1, v2, v3, v4 done
+line s_endpgm
+end
+case matrix.dpp8.helper-lanes.vertex.default stage VS compare mnemonic
+bytes befe04ff ffff0000 7e0202e9 fac68802 befe04c1 f80008cf 04030201 bf810000
+line s_mov_b64 exec, 0xffff0000
+line v_mov_b32_dpp v1, v2 dpp8:[0,1,2,3,4,5,6,7]
+line s_mov_b64 exec, -1
+line exp pos0 v1, v2, v3, v4 done
+line s_endpgm
+end
+case matrix.dpp8.non-uniform-loop.compute.default stage CS compare mnemonic
+bytes be800380 7e0202e9 fac68802 80008100 bf0a8400 bf85fffb bf810000
+line s_mov_b32 s0, 0
+line v_mov_b32_dpp v1, v2 dpp8:[0,1,2,3,4,5,6,7]
+line s_add_u32 s0, s0, 1
+line s_cmp_lt_u32 s0, 4
+line s_cbranch_scc1 Lloop
+line s_endpgm
+end
+case matrix.dpp8.partial-wave.compute.default stage CS compare mnemonic
+bytes befe048f 7e0202e9 fac68802 befe04c1 bf810000
+line s_mov_b64 exec, 15
+line v_mov_b32_dpp v1, v2 dpp8:[0,1,2,3,4,5,6,7]
+line s_mov_b64 exec, -1
+line s_endpgm
+end
+case matrix.dpp8.straight.compute.default stage CS compare mnemonic
+bytes 7e0202e9 fac68802 bf810000
+line v_mov_b32_dpp v1, v2 dpp8:[0,1,2,3,4,5,6,7]
+line s_endpgm
+end
+case matrix.image.divergent-branch.pixel.default stage PS compare registers
+bytes befe048f bf880004 f0000108 00000102 f11c0108 00400105 befe04c1 f800080f 04030201 bf810000
+line s_mov_b64 exec, 15
+line s_cbranch_execz Ldivide
+line image_load v1, v[2:3], s[0:7] dmask:0x1 dim:SQ_RSRC_IMG_2D
+line image_gather4_lz v[1:4], v[5:6], s[0:7], s[8:11] dmask:0x1 dim:SQ_RSRC_IMG_2D
+line s_mov_b64 exec, -1
+line exp mrt0 v1, v2, v3, v4 done
+line s_endpgm
+end
+case matrix.image.helper-lanes.compute.default stage CS compare registers
+bytes befe04ff ffff0000 f0000108 00000102 f11c0108 00400105 befe04c1 bf810000
+line s_mov_b64 exec, 0xffff0000
+line image_load v1, v[2:3], s[0:7] dmask:0x1 dim:SQ_RSRC_IMG_2D
+line image_gather4_lz v[1:4], v[5:6], s[0:7], s[8:11] dmask:0x1 dim:SQ_RSRC_IMG_2D
+line s_mov_b64 exec, -1
+line s_endpgm
+end
+case matrix.image.non-uniform-loop.vertex.default stage VS compare registers
+bytes be800380 f0000108 00000102 f11c0108 00400105 80008100 bf0a8400 bf85fff9 f80008cf 04030201 bf810000
+line s_mov_b32 s0, 0
+line image_load v1, v[2:3], s[0:7] dmask:0x1 dim:SQ_RSRC_IMG_2D
+line image_gather4_lz v[1:4], v[5:6], s[0:7], s[8:11] dmask:0x1 dim:SQ_RSRC_IMG_2D
+line s_add_u32 s0, s0, 1
+line s_cmp_lt_u32 s0, 4
+line s_cbranch_scc1 Lloop
+line exp pos0 v1, v2, v3, v4 done
+line s_endpgm
+end
+case matrix.image.partial-wave.compute.default stage CS compare registers
+bytes befe048f f0000108 00000102 f11c0108 00400105 befe04c1 bf810000
+line s_mov_b64 exec, 15
+line image_load v1, v[2:3], s[0:7] dmask:0x1 dim:SQ_RSRC_IMG_2D
+line image_gather4_lz v[1:4], v[5:6], s[0:7], s[8:11] dmask:0x1 dim:SQ_RSRC_IMG_2D
+line s_mov_b64 exec, -1
+line s_endpgm
+end
+case matrix.image.straight.compute.default stage CS compare registers
+bytes f0000108 00000102 f11c0108 00400105 bf810000
+line image_load v1, v[2:3], s[0:7] dmask:0x1 dim:SQ_RSRC_IMG_2D
+line image_gather4_lz v[1:4], v[5:6], s[0:7], s[8:11] dmask:0x1 dim:SQ_RSRC_IMG_2D
+line s_endpgm
+end
+case matrix.lane-read.divergent-branch.compute.default stage CS compare mnemonic
+bytes befe048f bf880002 d7600000 00000501 befe04c1 bf810000
+line s_mov_b64 exec, 15
+line s_cbranch_execz Ldivide
+line v_readlane_b32 s0, v1, s2
+line s_mov_b64 exec, -1
+line s_endpgm
+end
+case matrix.lane-read.helper-lanes.compute.default stage CS compare mnemonic
+bytes befe04ff ffff0000 d7600000 00000501 befe04c1 bf810000
+line s_mov_b64 exec, 0xffff0000
+line v_readlane_b32 s0, v1, s2
+line s_mov_b64 exec, -1
+line s_endpgm
+end
+case matrix.lane-read.non-uniform-loop.compute.default stage CS compare mnemonic
+bytes be800380 d7600000 00000501 80008100 bf0a8400 bf85fffb bf810000
+line s_mov_b32 s0, 0
+line v_readlane_b32 s0, v1, s2
+line s_add_u32 s0, s0, 1
+line s_cmp_lt_u32 s0, 4
+line s_cbranch_scc1 Lloop
+line s_endpgm
+end
+case matrix.lane-read.partial-wave.vertex.literal-operand stage VS compare mnemonic
+bytes befe048f d7600000 00010b01 befe04c1 f80008cf 04030201 bf810000
+line s_mov_b64 exec, 15
+line v_readlane_b32 s0, v1, 5
+line s_mov_b64 exec, -1
+line exp pos0 v1, v2, v3, v4 done
+line s_endpgm
+end
+case matrix.lane-read.straight.pixel.default stage PS compare mnemonic
+bytes d7600000 00000501 f800080f 04030201 bf810000
+line v_readlane_b32 s0, v1, s2
+line exp mrt0 v1, v2, v3, v4 done
+line s_endpgm
+end
+case matrix.mesh-launch.divergent-branch.compute.default stage CS compare registers
+bytes befe048f bf880009 9383ff03 00040018 d7660005 000100c1 d7650005 00020a80 d7460005 04050d05 7e0a0505 befe04c1 bf810000
+line s_mov_b64 exec, 15
+line s_cbranch_execz Ldivide
+line s_bfe_u32 s3, s3, 0x40018
+line v_mbcnt_hi_u32_b32 v5, -1, 0
+line v_mbcnt_lo_u32_b32 v5, 0, v5
+line v_lshl_add_u32 v5, v5, 6, v1
+line v_readfirstlane_b32 s5, v5
+line s_mov_b64 exec, -1
+line s_endpgm
+end
+case matrix.mesh-launch.helper-lanes.compute.default stage CS compare registers
+bytes befe04ff ffff0000 9383ff03 00040018 d7660005 000100c1 d7650005 00020a80 d7460005 04050d05 7e0a0505 befe04c1 bf810000
+line s_mov_b64 exec, 0xffff0000
+line s_bfe_u32 s3, s3, 0x40018
+line v_mbcnt_hi_u32_b32 v5, -1, 0
+line v_mbcnt_lo_u32_b32 v5, 0, v5
+line v_lshl_add_u32 v5, v5, 6, v1
+line v_readfirstlane_b32 s5, v5
+line s_mov_b64 exec, -1
+line s_endpgm
+end
+case matrix.mesh-launch.non-uniform-loop.vertex.default stage VS compare registers
+bytes be800380 9383ff03 00040018 d7660005 000100c1 d7650005 00020a80 d7460005 04050d05 7e0a0505 80008100 bf0a8400 bf85fff4 f80008cf 04030201 bf810000
+line s_mov_b32 s0, 0
+line s_bfe_u32 s3, s3, 0x40018
+line v_mbcnt_hi_u32_b32 v5, -1, 0
+line v_mbcnt_lo_u32_b32 v5, 0, v5
+line v_lshl_add_u32 v5, v5, 6, v1
+line v_readfirstlane_b32 s5, v5
+line s_add_u32 s0, s0, 1
+line s_cmp_lt_u32 s0, 4
+line s_cbranch_scc1 Lloop
+line exp pos0 v1, v2, v3, v4 done
+line s_endpgm
+end
+case matrix.mesh-launch.partial-wave.compute.default stage CS compare registers
+bytes befe048f 9383ff03 00040018 d7660005 000100c1 d7650005 00020a80 d7460005 04050d05 7e0a0505 befe04c1 bf810000
+line s_mov_b64 exec, 15
+line s_bfe_u32 s3, s3, 0x40018
+line v_mbcnt_hi_u32_b32 v5, -1, 0
+line v_mbcnt_lo_u32_b32 v5, 0, v5
+line v_lshl_add_u32 v5, v5, 6, v1
+line v_readfirstlane_b32 s5, v5
+line s_mov_b64 exec, -1
+line s_endpgm
+end
+case matrix.mesh-launch.straight.pixel.default stage PS compare registers
+bytes 9383ff03 00040018 d7660005 000100c1 d7650005 00020a80 d7460005 04050d05 7e0a0505 f800080f 04030201 bf810000
+line s_bfe_u32 s3, s3, 0x40018
+line v_mbcnt_hi_u32_b32 v5, -1, 0
+line v_mbcnt_lo_u32_b32 v5, 0, v5
+line v_lshl_add_u32 v5, v5, 6, v1
+line v_readfirstlane_b32 s5, v5
+line exp mrt0 v1, v2, v3, v4 done
+line s_endpgm
+end
+case matrix.quad-exchange.divergent-branch.compute.bound-ctrl stage CS compare mnemonic
+bytes befe048f bf880003 7e0202fa ff08b102 7e000501 befe04c1 bf810000
+line s_mov_b64 exec, 15
+line s_cbranch_execz Ldivide
+line v_mov_b32_dpp v1, v2 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:1
+line v_readfirstlane_b32 s0, v1
+line s_mov_b64 exec, -1
+line s_endpgm
+end
+case matrix.quad-exchange.helper-lanes.pixel.bound-ctrl stage PS compare mnemonic
+bytes befe04ff ffff0000 7e0202fa ff08b102 7e000501 befe04c1 f800080f 04030201 bf810000
+line s_mov_b64 exec, 0xffff0000
+line v_mov_b32_dpp v1, v2 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:1
+line v_readfirstlane_b32 s0, v1
+line s_mov_b64 exec, -1
+line exp mrt0 v1, v2, v3, v4 done
+line s_endpgm
+end
+case matrix.quad-exchange.non-uniform-loop.compute.bound-ctrl stage CS compare mnemonic
+bytes be800380 7e0202fa ff08b102 7e000501 80008100 bf0a8400 bf85fffa bf810000
+line s_mov_b32 s0, 0
+line v_mov_b32_dpp v1, v2 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:1
+line v_readfirstlane_b32 s0, v1
+line s_add_u32 s0, s0, 1
+line s_cmp_lt_u32 s0, 4
+line s_cbranch_scc1 Lloop
+line s_endpgm
+end
+case matrix.quad-exchange.partial-wave.compute.bound-ctrl stage CS compare mnemonic
+bytes befe048f 7e0202fa ff08b102 7e000501 befe04c1 bf810000
+line s_mov_b64 exec, 15
+line v_mov_b32_dpp v1, v2 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf bound_ctrl:1
+line v_readfirstlane_b32 s0, v1
+line s_mov_b64 exec, -1
+line s_endpgm
+end
+case matrix.quad-exchange.straight.vertex.default stage VS compare mnemonic
+bytes 7e0202fa ff00b102 7e000501 f80008cf 04030201 bf810000
+line v_mov_b32_dpp v1, v2 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf
+line v_readfirstlane_b32 s0, v1
+line exp pos0 v1, v2, v3, v4 done
+line s_endpgm
+end
+case matrix.scalar-control.divergent-branch.vertex.default stage VS compare registers
+bytes befe048f bf880003 be802402 80000200 88fe007e befe04c1 f80008cf 04030201 bf810000
+line s_mov_b64 exec, 15
+line s_cbranch_execz Ldivide
+line s_and_saveexec_b64 s[0:1], s[2:3]
+line s_add_u32 s0, s0, s2
+line s_or_b64 exec, exec, s[0:1]
+line s_mov_b64 exec, -1
+line exp pos0 v1, v2, v3, v4 done
+line s_endpgm
+end
+case matrix.scalar-control.helper-lanes.compute.literal-operand stage CS compare registers
+bytes befe04ff ffff0000 be802402 8000ff00 00010000 88fe007e befe04c1 bf810000
+line s_mov_b64 exec, 0xffff0000
+line s_and_saveexec_b64 s[0:1], s[2:3]
+line s_add_u32 s0, s0, 0x10000
+line s_or_b64 exec, exec, s[0:1]
+line s_mov_b64 exec, -1
+line s_endpgm
+end
+case matrix.scalar-control.non-uniform-loop.compute.default stage CS compare registers
+bytes be800380 be802402 80000200 88fe007e 80008100 bf0a8400 bf85fffa bf810000
+line s_mov_b32 s0, 0
+line s_and_saveexec_b64 s[0:1], s[2:3]
+line s_add_u32 s0, s0, s2
+line s_or_b64 exec, exec, s[0:1]
+line s_add_u32 s0, s0, 1
+line s_cmp_lt_u32 s0, 4
+line s_cbranch_scc1 Lloop
+line s_endpgm
+end
+case matrix.scalar-control.partial-wave.compute.default stage CS compare registers
+bytes befe048f be802402 80000200 88fe007e befe04c1 bf810000
+line s_mov_b64 exec, 15
+line s_and_saveexec_b64 s[0:1], s[2:3]
+line s_add_u32 s0, s0, s2
+line s_or_b64 exec, exec, s[0:1]
+line s_mov_b64 exec, -1
+line s_endpgm
+end
+case matrix.scalar-control.straight.pixel.default stage PS compare registers
+bytes be802402 80000200 88fe007e f800080f 04030201 bf810000
+line s_and_saveexec_b64 s[0:1], s[2:3]
+line s_add_u32 s0, s0, s2
+line s_or_b64 exec, exec, s[0:1]
+line exp mrt0 v1, v2, v3, v4 done
+line s_endpgm
+end
+case matrix.scratch.divergent-branch.pixel.default stage PS compare mnemonic
+bytes befe048f bf880004 dc300000 017d0002 dc700000 007d0102 befe04c1 f800080f 04030201 bf810000
+line s_mov_b64 exec, 15
+line s_cbranch_execz Ldivide
+line flat_load_dword v1, v[2:3]
+line flat_store_dword v[2:3], v1
+line s_mov_b64 exec, -1
+line exp mrt0 v1, v2, v3, v4 done
+line s_endpgm
+end
+case matrix.scratch.helper-lanes.compute.default stage CS compare mnemonic
+bytes befe04ff ffff0000 dc300000 017d0002 dc700000 007d0102 befe04c1 bf810000
+line s_mov_b64 exec, 0xffff0000
+line flat_load_dword v1, v[2:3]
+line flat_store_dword v[2:3], v1
+line s_mov_b64 exec, -1
+line s_endpgm
+end
+case matrix.scratch.non-uniform-loop.vertex.default stage VS compare mnemonic
+bytes be800380 dc300000 017d0002 dc700000 007d0102 80008100 bf0a8400 bf85fff9 f80008cf 04030201 bf810000
+line s_mov_b32 s0, 0
+line flat_load_dword v1, v[2:3]
+line flat_store_dword v[2:3], v1
+line s_add_u32 s0, s0, 1
+line s_cmp_lt_u32 s0, 4
+line s_cbranch_scc1 Lloop
+line exp pos0 v1, v2, v3, v4 done
+line s_endpgm
+end
+case matrix.scratch.partial-wave.compute.default stage CS compare mnemonic
+bytes befe048f dc300000 017d0002 dc700000 007d0102 befe04c1 bf810000
+line s_mov_b64 exec, 15
+line flat_load_dword v1, v[2:3]
+line flat_store_dword v[2:3], v1
+line s_mov_b64 exec, -1
+line s_endpgm
+end
+case matrix.scratch.straight.compute.literal-operand stage CS compare mnemonic
+bytes dc330000 017d0002 dc700000 007d0102 bf810000
+line flat_load_dword v1, v[2:3] glc slc
+line flat_store_dword v[2:3], v1
+line s_endpgm
+end
+case matrix.vop3p.divergent-branch.compute.clamp stage CS compare registers
+bytes befe048f bf880002 cc0fc001 18020702 befe04c1 bf810000
+line s_mov_b64 exec, 15
+line s_cbranch_execz Ldivide
+line v_pk_add_f16 v1, v2, v3 clamp
+line s_mov_b64 exec, -1
+line s_endpgm
+end
+case matrix.vop3p.divergent-branch.pixel.literal-operand stage PS compare registers
+bytes befe048f bf880003 cc0f4001 1801ff02 3c003c00 befe04c1 f800080f 04030201 bf810000
+line s_mov_b64 exec, 15
+line s_cbranch_execz Ldivide
+line v_pk_add_f16 v1, v2, 0x3c003c00
+line s_mov_b64 exec, -1
+line exp mrt0 v1, v2, v3, v4 done
+line s_endpgm
+end
+case matrix.vop3p.helper-lanes.compute.clamp stage CS compare registers
+bytes befe04ff ffff0000 cc0fc001 18020702 befe04c1 bf810000
+line s_mov_b64 exec, 0xffff0000
+line v_pk_add_f16 v1, v2, v3 clamp
+line s_mov_b64 exec, -1
+line s_endpgm
+end
+case matrix.vop3p.non-uniform-loop.vertex.clamp stage VS compare registers
+bytes be800380 cc0fc001 18020702 80008100 bf0a8400 bf85fffb f80008cf 04030201 bf810000
+line s_mov_b32 s0, 0
+line v_pk_add_f16 v1, v2, v3 clamp
+line s_add_u32 s0, s0, 1
+line s_cmp_lt_u32 s0, 4
+line s_cbranch_scc1 Lloop
+line exp pos0 v1, v2, v3, v4 done
+line s_endpgm
+end
+case matrix.vop3p.partial-wave.pixel.clamp stage PS compare registers
+bytes befe048f cc0fc001 18020702 befe04c1 f800080f 04030201 bf810000
+line s_mov_b64 exec, 15
+line v_pk_add_f16 v1, v2, v3 clamp
+line s_mov_b64 exec, -1
+line exp mrt0 v1, v2, v3, v4 done
+line s_endpgm
+end
+case matrix.vop3p.straight.compute.clamp stage CS compare registers
+bytes cc0fc001 18020702 bf810000
+line v_pk_add_f16 v1, v2, v3 clamp
+line s_endpgm
+end
+case matrix.vop3p.straight.compute.default stage CS compare registers
+bytes cc0f4001 18020702 bf810000
+line v_pk_add_f16 v1, v2, v3
+line s_endpgm
+end
+case matrix.wave-reduction.divergent-branch.compute.default stage CS compare mnemonic
+bytes befe048f bf880006 060206fa ff011402 060202fa ff011801 d7600000 00010101 befe04c1 bf810000
+line s_mov_b64 exec, 15
+line s_cbranch_execz Ldivide
+line v_add_f32_dpp v1, v2, v3 row_shr:4 row_mask:0xf bank_mask:0xf
+line v_add_f32_dpp v1, v1, v1 row_shr:8 row_mask:0xf bank_mask:0xf
+line v_readlane_b32 s0, v1, 0
+line s_mov_b64 exec, -1
+line s_endpgm
+end
+case matrix.wave-reduction.helper-lanes.compute.default stage CS compare mnemonic
+bytes befe04ff ffff0000 060206fa ff011402 060202fa ff011801 d7600000 00010101 befe04c1 bf810000
+line s_mov_b64 exec, 0xffff0000
+line v_add_f32_dpp v1, v2, v3 row_shr:4 row_mask:0xf bank_mask:0xf
+line v_add_f32_dpp v1, v1, v1 row_shr:8 row_mask:0xf bank_mask:0xf
+line v_readlane_b32 s0, v1, 0
+line s_mov_b64 exec, -1
+line s_endpgm
+end
+case matrix.wave-reduction.non-uniform-loop.compute.default stage CS compare mnemonic
+bytes be800380 060206fa ff011402 060202fa ff011801 d7600000 00010101 80008100 bf0a8400 bf85fff7 bf810000
+line s_mov_b32 s0, 0
+line v_add_f32_dpp v1, v2, v3 row_shr:4 row_mask:0xf bank_mask:0xf
+line v_add_f32_dpp v1, v1, v1 row_shr:8 row_mask:0xf bank_mask:0xf
+line v_readlane_b32 s0, v1, 0
+line s_add_u32 s0, s0, 1
+line s_cmp_lt_u32 s0, 4
+line s_cbranch_scc1 Lloop
+line s_endpgm
+end
+case matrix.wave-reduction.partial-wave.vertex.default stage VS compare mnemonic
+bytes befe048f 060206fa ff011402 060202fa ff011801 d7600000 00010101 befe04c1 f80008cf 04030201 bf810000
+line s_mov_b64 exec, 15
+line v_add_f32_dpp v1, v2, v3 row_shr:4 row_mask:0xf bank_mask:0xf
+line v_add_f32_dpp v1, v1, v1 row_shr:8 row_mask:0xf bank_mask:0xf
+line v_readlane_b32 s0, v1, 0
+line s_mov_b64 exec, -1
+line exp pos0 v1, v2, v3, v4 done
+line s_endpgm
+end
+case matrix.wave-reduction.straight.pixel.default stage PS compare mnemonic
+bytes 060206fa ff011402 060202fa ff011801 d7600000 00010101 f800080f 04030201 bf810000
+line v_add_f32_dpp v1, v2, v3 row_shr:4 row_mask:0xf bank_mask:0xf
+line v_add_f32_dpp v1, v1, v1 row_shr:8 row_mask:0xf bank_mask:0xf
+line v_readlane_b32 s0, v1, 0
+line exp mrt0 v1, v2, v3, v4 done
+line s_endpgm
+end

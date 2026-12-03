@@ -1,0 +1,42 @@
+{
+  "library": "GameInput.dll",
+  "abi": "GameInput v0",
+  "claim": "GetDeviceInfo publishes a GameInputDeviceInfo whose infoSize is the 320-byte record console_abi.h declares, not the 328-byte record the earlier build published",
+  "host": "Linux, x86_64",
+  "kernel": "7.3.3-200.fc44.x86_64",
+  "cpu": "AMD Ryzen 5 5600G with Radeon Graphics",
+  "backend": "proton",
+  "provider": "1795427215 GE-Proton11-14 (wine-11.0 Staging)",
+  "date_utc": "2026-11-29",
+  "implementation": "runtime/gameinput",
+  "declaration": "runtime/gameinput/console_abi.h",
+  "struct_size": {
+    "declared": 320,
+    "earlier": 328,
+    "method": "clang-cl -Xclang -fdump-record-layouts on sizeof(GameInputDeviceInfo); see the static_asserts in console_abi.h and tests/test_gameinput_abi.py"
+  },
+  "probe": {
+    "source_sha256": "2dd8b90da528652d3f8f62f21e74489955766d5aaf80d1ff2062999f5dd0c44b",
+    "guest_sha256": "4b48af821948456189245bb4f625ff227b3a8fb5880ca900432f8cf1140fbb57",
+    "what": "GameInputCreate, then RegisterDeviceCallback for keyboard, mouse and gamepad with GameInputBlockingEnumeration, reading device->GetDeviceInfo()->infoSize in the callback. No window, no line of the screen.",
+    "build": "clang-cl --target=x86_64-pc-windows-msvc against console_abi.h, linked against build/gameinput/guest-gameinput.lib"
+  },
+  "measurements": [
+    {
+      "provider_build": "abi.cpp compiled against console_abi.h (this change)",
+      "provider_sha256": "890b715b002d064c6351b11059daf5a66c5ff75bf0d951078ff0f0d8adec46d8",
+      "receipt": "hr=00000000 header_size=320 devices=3 infoSize[0]=320 infoSize[1]=320 infoSize[2]=320 overrun=0"
+    },
+    {
+      "provider_build": "the build before this change, whose record was 328 bytes",
+      "provider_sha256": "e439dfaf0c0c6d0e67093ea58cbf8820d19dc0e83bd5f5a77391ae8a9b5b4e8a",
+      "receipt": "hr=00000000 header_size=320 devices=3 infoSize[0]=328 infoSize[1]=328 infoSize[2]=328 overrun=8"
+    }
+  ],
+  "reading": "`header_size` is sizeof(GameInputDeviceInfo) in the probe, which is built against console_abi.h. `overrun` is infoSize - header_size, the bytes a title that copies infoSize bytes would write past its own record. The three devices are the keyboard, the mouse and the virtual gamepad slot.",
+  "reproduce": "python build.py gameinput; build the probe against runtime/gameinput/console_abi.h and link build/gameinput/guest-gameinput.lib; run it with GE-Proton11-14's files/bin/wine, WINEPREFIX set and WINEDLLOVERRIDES=\"...;gameinput=n\".",
+  "limitations": [
+    "The probe runs under Proton, not on a console: it measures TuxBox's provider, not a title running there.",
+    "The record layout is a documented contract, so the declaration carries every size and offset as a static_assert instead of relying on an outside header."
+  ]
+}

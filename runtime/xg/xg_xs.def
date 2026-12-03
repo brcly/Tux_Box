@@ -1,0 +1,29 @@
+LIBRARY xg_xs
+EXPORTS
+    XGComputeBufferLayout @1
+    XGComputeOptimalDepthStencilSwizzleMode @2
+    XGComputeOptimalSwizzleMode @3
+    XGComputeTexture1DLayout @4
+    XGComputeTexture2DLayout @5
+    XGComputeTexture3DLayout @6
+    XGComputeTileShape @7
+    XGCreateBVHComputer2 @8
+    XGCreateBVHComputer @9
+    XGCreateTexture1DComputer @10
+    XGCreateTexture2DComputer @11
+    XGCreateTexture3DComputer @12
+    XGCreateTextureComputer @13
+    XGCreateTextureComputerFromDescriptor @14
+    XGDecodeDCC @15
+    XGDecodeDCCSurface @16
+    XGEnableExclusiveLocking @17
+    XGEncodeDCC @18
+    XGEnterExclusiveLock @19
+    XGInitializeLibrary @20
+    XGLeaveExclusiveLock @21
+    XGSetHardwareVersion @22
+    XGShuffleTextureBufferForDirectStorage @23
+    XGSuggestSwizzleMode @24
+    XGTerminateLibrary @25
+    XGValidateDepthStencilSwizzleMode @26
+    XGValidateDescriptor @27

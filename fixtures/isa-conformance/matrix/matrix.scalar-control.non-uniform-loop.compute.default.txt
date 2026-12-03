@@ -1,0 +1,11 @@
+# stage: CS
+# compare: registers
+s_mov_b32 s0, 0
+Lloop:
+s_and_saveexec_b64 s[0:1], s[2:3]
+s_add_u32 s0, s0, s2
+s_or_b64 exec, exec, s[0:1]
+s_add_u32 s0, s0, 1
+s_cmp_lt_u32 s0, 4
+s_cbranch_scc1 Lloop
+s_endpgm

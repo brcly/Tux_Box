@@ -1,0 +1,154 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    # `batch/*` lets a maintainer run CI on several PRs combined before any of
+    # them reaches main: each PR's own run only saw main as it was then.
+    branches: [main, "batch/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python:
+    name: Python ${{ matrix.python }} tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # CONTRIBUTING asks for Python 3.10 or newer.
+        python: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - name: Install Python dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Unit tests
+        run: python -m unittest discover -s tests -q
+
+  rust:
+    name: Rust tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      # Cargo.toml declares rust-version 1.95. Linux `cargo test --workspace`
+      # does not build: windows-future looks up IMarshal on the Linux target.
+      - uses: dtolnay/rust-toolchain@1.95.0
+        with:
+          targets: x86_64-unknown-linux-gnu,x86_64-pc-windows-msvc
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            tools/shader-compiler -> target
+      - name: DXBC tests
+        run: cargo test --locked --target x86_64-unknown-linux-gnu -p tuxbox-dxbc --features native-bindings
+      - name: XG layout tests
+        run: cargo test --locked --target x86_64-unknown-linux-gnu -p tuxbox-xg-layout
+      - name: XG entry point tests
+        run: cargo test --locked --target x86_64-unknown-linux-gnu -p tuxbox-xg
+      - name: BVH layout tests
+        run: cargo test --locked --target x86_64-unknown-linux-gnu -p tuxbox-bvh-layout
+      - name: Storage codec tests
+        run: cargo test --locked --target x86_64-unknown-linux-gnu -p tuxbox-xcrdapi-codec
+      - name: ACP HAL tests
+        run: cargo test --locked --target x86_64-unknown-linux-gnu -p tuxbox-acphal
+      - name: Shader compiler tests
+        run: cargo test --locked --target x86_64-unknown-linux-gnu --manifest-path tools/shader-compiler/Cargo.toml
+      # Most providers only build for Windows, so their Linux tests can't run
+      # here; typechecking every crate and its tests still catches a PR that
+      # stops one of them compiling.
+      - name: Windows typecheck of every crate
+        run: cargo check --locked --target x86_64-pc-windows-msvc --workspace --tests
+      # Clippy's default groups, less the allowances in Cargo.toml's [workspace.lints].
+      - name: Clippy
+        run: cargo clippy --locked --target x86_64-pc-windows-msvc --workspace --all-targets -- -D warnings
+      - name: Formatting
+        run: cargo fmt --all --check
+      # Every doc comment's links resolve, private items included.
+      - name: Documentation
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          cargo doc --locked --no-deps --target x86_64-pc-windows-msvc --workspace --document-private-items
+          cargo doc --locked --no-deps --target x86_64-unknown-linux-gnu --manifest-path tools/shader-compiler/Cargo.toml --document-private-items
+
+  miri:
+    # Miri checks the providers' unsafe code for undefined behaviour by running
+    # their Windows unit tests, interpreted, on Linux. A test that calls a Win32
+    # function Miri cannot emulate is marked `cfg_attr(miri, ignore = "...")`.
+    # Guest addresses are integers, so provenance is permissive; tests read the
+    # clock and environment, so isolation is off; some keep a worker thread for the
+    # life of the process, so leaks at exit are not errors.
+    name: Miri
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-11-03
+          components: miri, rust-src
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+      - name: Miri
+        env:
+          MIRIFLAGS: -Zmiri-permissive-provenance -Zmiri-disable-isolation -Zmiri-ignore-leaks
+        run: >-
+          cargo miri test --locked --target x86_64-pc-windows-msvc --lib
+          -p tuxbox-acphal -p tuxbox-xapu -p tuxbox-gameinput -p tuxbox-xg -p tuxbox-xcrdapi
+          -p tuxbox-xgameruntime -p tuxbox-xmem -p tuxbox-d3d12
+
+  translator:
+    # The Python tests that run translated shaders, and Lanes' console programs
+    # compiled with the runtime's own DXC flags (tools/check_runtime_dxc.py):
+    # without a translator and a Linux DXC, those tests skip.
+    name: Translator through DXC
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - name: Install Python dependencies
+        run: python -m pip install -r requirements.txt
+      - uses: dtolnay/rust-toolchain@1.95.0
+        with:
+          targets: x86_64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> build/cargo"
+      - name: Microsoft DXC for Linux
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The release the launcher is tested with; Arch's DXC aborts on every shader.
+          gh release download v1.9.2609 -R microsoft/DirectXShaderCompiler -p 'linux_dxc_*.tar.gz' -D "$RUNNER_TEMP"
+          mkdir "$RUNNER_TEMP/dxc"
+          tar -xzf "$RUNNER_TEMP"/linux_dxc_*.tar.gz -C "$RUNNER_TEMP/dxc"
+          "$RUNNER_TEMP/dxc/bin/dxc" --version
+          echo "DXC=$RUNNER_TEMP/dxc/bin/dxc" >> "$GITHUB_ENV"
+      - name: Build the translator
+        run: |
+          cargo build --release --locked --target x86_64-unknown-linux-gnu --manifest-path tools/shader-compiler/Cargo.toml --bin xshader
+          echo "TUXBOX_XSHADER=$PWD/build/cargo/x86_64-unknown-linux-gnu/release/xshader" >> "$GITHUB_ENV"
+      - name: Python tests with the translator and DXC
+        run: python -m unittest discover -s tests -q
+      - name: Synthetic shaders through the runtime's DXC flags
+        run: python tools/check_runtime_dxc.py

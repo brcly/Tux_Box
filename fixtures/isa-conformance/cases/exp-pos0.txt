@@ -1,0 +1,4 @@
+# stage: VS
+# compare: mnemonic
+exp pos0, v1, v2, v3, v4 done
+s_endpgm

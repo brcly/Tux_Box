@@ -1,0 +1,148 @@
+//! Raw MUBUF IDXEN is a byte offset.
+//!
+//! Captured batch-cull loads scale the index to bytes, then add a field
+//! displacement with IDXEN and a one-byte descriptor stride. Typed format
+//! loads keep their own path and do not use this address.
+
+use super::Emitter;
+use crate::rdna2::disassemble;
+use crate::{ShaderExtract, Stage};
+
+fn compute_extract(words: &[u32]) -> ShaderExtract {
+    let isa: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    ShaderExtract {
+        flat_inputs: Vec::new(),
+        flat_outputs: Vec::new(),
+        half_inputs: Vec::new(),
+        stage: Stage::Compute,
+        shader_model: (6, 0),
+        required_features: None,
+        bitcode_stripped: true,
+        fspx_config: None,
+        ps09_pixel_inputs: None,
+        fssm: Vec::new(),
+        entry: Some("main".into()),
+        isa_data: isa.clone(),
+        isa,
+        isa_offset_in_fssm: 0,
+        psv_threads: None,
+        isa_preamble: [0, 64, 1, 1],
+        has_input_sig: false,
+        has_output_sig: false,
+        has_psv0: false,
+        has_root_sig: false,
+        input_sig: Vec::new(),
+        output_sig: Vec::new(),
+        resources: Vec::new(),
+        gs_info: None,
+        mesh_info: None,
+        primitive_sig: Vec::new(),
+        root_sig: None,
+    }
+}
+
+fn address(words: [u32; 2]) -> String {
+    let ex = compute_extract(&words);
+    let insns = disassemble(&ex.isa);
+    let mut em = Emitter::new(&ex, insns.clone());
+    if insns[0].aux.mask & 2 != 0 {
+        assert!(em.raw_address(&insns[0]).is_err());
+        // This address-only fixture does not construct a descriptor.
+        // The full descriptor proof is covered separately by raw_width.
+        em.raw_byte_index.insert(insns[0].offset);
+    }
+    em.raw_address(&insns[0]).unwrap();
+    em.body
+}
+
+#[test]
+fn indexed_raw_load_is_a_byte_address() {
+    // buffer_load_dword, IDXEN, vaddr v2, soffset 0, offset 4.
+    let body = address([0xe030_2004, 0x8002_0402]);
+    assert!(body.contains("uint raw_addr0 = v2 + 0x0u + 4u;"), "{body}");
+}
+
+#[test]
+fn indexed_and_offset_raw_load_uses_consecutive_vgprs() {
+    // IDXEN|OFFEN. v2 is the index and v3 is the byte offset.
+    let body = address([0xe030_3008, 0x8002_0402]);
+    assert!(body.contains("uint raw_addr0 = (v2 + v3) + 0x0u + 8u;"), "{body}");
+}
+
+#[test]
+fn offset_only_raw_load_keeps_the_byte_formula() {
+    // OFFEN only, the form already lowered before IDXEN was accepted.
+    let body = address([0xe030_1000, 0x8002_0402]);
+    assert!(body.contains("uint raw_addr0 = v2 + 0x0u + 0u;"), "{body}");
+}
+
+// A v_nop between the shift and the corroborating load must not be mistaken for
+// a write to the shifted address; it is a no-op in this translator.
+fn stride_fixture_words() -> Vec<u32> {
+    [
+        0xd746_0002u32,
+        0x0401_0901u32, // v_lshl_add_u32 v2, v1, 4, v0
+        0x7e00_0000u32, // v_nop
+        0xe030_1000u32,
+        0x8002_0302u32, // buffer_load_dword v3, v2, s[8:11], 0 offen
+        0xe030_2000u32,
+        0x8002_0401u32, // buffer_load_dword v4, v1, s[8:11], 0 idxen
+        0xbf81_0000u32, // s_endpgm
+    ]
+    .to_vec()
+}
+
+#[test]
+fn nop_between_shift_and_load_does_not_block_stride_inference() {
+    let words = stride_fixture_words();
+    let ex = compute_extract(&words);
+    let insns = disassemble(&ex.isa);
+    assert!(insns.iter().any(|i| i.mnemonic == "v_nop"), "{insns:?}");
+    let em = Emitter::new(&ex, insns.clone());
+    let load = insns.iter().find(|i| i.aux.mask & 2 != 0).expect("IDXEN load");
+    let stride = em.sibling_stride(load);
+    assert_eq!(stride, Some(16), "{insns:?}");
+}
+
+#[test]
+fn stride_inference_still_rejects_a_clobbered_index_or_address() {
+    // Replace the v_nop with a real write to the index (v_mov_b32 v1, v1).
+    let mut words = stride_fixture_words();
+    words[2] = 0x7e02_0301u32;
+    let ex = compute_extract(&words);
+    let insns = disassemble(&ex.isa);
+    assert!(insns.iter().any(|i| i.mnemonic == "v_mov_b32"), "{insns:?}");
+    let em = Emitter::new(&ex, insns.clone());
+    let load = insns.iter().find(|i| i.aux.mask & 2 != 0).expect("IDXEN load");
+    assert_eq!(em.sibling_stride(load), None);
+}
+
+#[test]
+fn indexed_raw_store_and_atomic_accept_stride_and_refuse_without() {
+    use super::Res;
+    // buffer_store_dword v4, v2, s[8:11], 0 idxen offset:4
+    let store_words = [0xe070_2004, 0x8002_0402];
+    let ex = compute_extract(&store_words);
+    let insns = disassemble(&ex.isa);
+    assert_eq!(insns[0].mnemonic, "buffer_store_dword");
+    let mut no_stride = Emitter::new(&ex, insns.clone());
+    no_stride.res.insert(0, vec![Res::HeapRaw(8)]);
+    assert!(no_stride.raw_address(&insns[0]).is_err());
+
+    let mut with_stride = Emitter::new(&ex, insns.clone());
+    with_stride.heap_strides = true;
+    with_stride.res.insert(0, vec![Res::HeapRaw(8)]);
+    with_stride.raw_address(&insns[0]).unwrap();
+    assert!(with_stride.body.contains("tb_heap_strides.Load(s8 * 4u)"), "{}", with_stride.body);
+
+    // buffer_atomic_add v4, v2, s[8:11], 0 idxen
+    let atomic_words = [0xe0c8_2000, 0x8002_0402];
+    let ex_a = compute_extract(&atomic_words);
+    let insns_a = disassemble(&ex_a.isa);
+    assert_eq!(insns_a[0].mnemonic, "buffer_atomic_add");
+    let mut em_a = Emitter::new(&ex_a, insns_a.clone());
+    em_a.res.insert(0, vec![Res::Raw(0, true)]);
+    em_a.raw_byte_index.insert(insns_a[0].offset);
+    em_a.raw_address(&insns_a[0]).unwrap();
+    assert!(em_a.body.contains("uint raw_addr0 = v2 + 0x0u + 0u;"), "{}", em_a.body);
+}

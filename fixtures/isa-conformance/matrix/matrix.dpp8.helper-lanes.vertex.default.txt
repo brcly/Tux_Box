@@ -1,0 +1,7 @@
+# stage: VS
+# compare: mnemonic
+s_mov_b64 exec, 0xffff0000
+v_mov_b32 v1, v2 dpp8:[0,1,2,3,4,5,6,7]
+s_mov_b64 exec, -1
+exp pos0, v1, v2, v3, v4 done
+s_endpgm

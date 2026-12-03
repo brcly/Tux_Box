@@ -1,0 +1,10 @@
+# stage: CS
+# compare: registers
+s_mov_b32 s0, 0
+Lloop:
+s_load_dwordx4 s[0:3], s[4:5], 0x8
+buffer_load_dword v1, v2, s[0:3], s6 offen
+s_add_u32 s0, s0, 1
+s_cmp_lt_u32 s0, 4
+s_cbranch_scc1 Lloop
+s_endpgm

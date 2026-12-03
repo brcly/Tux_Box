@@ -1,0 +1,40 @@
+{
+  "scope": "XGCreateTextureComputer (ordinal 11) colour-metadata planes and multisample depth sample offsets, from the xg-library guest's map-target rows. The same guest ran with the supplied 26100 Xbox XG DLL and with the TuxBox provider in separate directories of one GE-Proton prefix; complete layouts and the per-sample address queries were compared byte for byte.",
+  "subset": "Colour metadata: flags 1 and 5 (CMASK) and 0xc00001 and 0xc00005 (DCC) on the uncompressed formats at 4096 x 4096 and 16384 x 8193, plus R16_UINT and R8_UNORM at 2560 x 1440. Multisample depth: formats 19, 20, 39, 40, 44, 45, 53 and 55 with two, four and eight samples at 17 x 13, 257 x 144 with six slices, 2976 x 1676 and 3840 x 2160, under flags 0x1000002, 0x1000006, 0x100000a and 0x81300002.",
+  "rule": "The colour-metadata plane's plane-level slice_bytes is the per-slice metadata size. The colour-mask plane (kind 1) keeps the whole-plane mip size and leaves the mip tile fields zero. The depth-compression plane (kind 2) reports the per-slice mip size, the metadata tile width and height in pitch_elements and padded_rows, padded_depth 1, slices 1, swizzle 27 and samples 1. A depth address query accepts every sample below the resource's sample count on all planes: the HTILE plane repeats its address with a zero stride, the depth plane steps by four bytes and the stencil plane by one. Only the sample count itself is out of range, which leaves the caller's bit output untouched.",
+  "host": "1795427215 GE-Proton11-14",
+  "guest_sha256": "fd23c293cb7c73d503766558a18cd9d338517ec56a4509f69d397a050e0da29a",
+  "guest_source_sha256": "17b9e84218f09a73fd07e4960eb327ee125a2bc11feeedcfadaafa437d056b42",
+  "xmem_sha256": "e428c47ebf57ebba130fd40f6ba1603eb5007ca45e38ab29e078fe9c3bc75dc6",
+  "reference_sha256": "0fe518ba8db31340770dde5079978a98da0ca410112a06b06262cbb44532345f",
+  "provider_sha256": "e33c5aa9823f2860533c751c3591f66c93b4928cf8d01efc04d3450b855c617f",
+  "metadata_planes": [
+    {"format": 1, "flags": "0xc00001", "width": 4096, "height": 4096, "slices": 1, "kind": 2, "size": 1048576, "slice_bytes": 1048576, "mip_size": 1048576, "pitch_elements": 512, "padded_rows": 256, "swizzle": 27, "samples": 1},
+    {"format": 28, "flags": "0x1", "width": 4096, "height": 4096, "slices": 1, "kind": 1, "size": 131072, "slice_bytes": 131072, "mip_size": 131072},
+    {"format": 2, "flags": "0xc00001", "width": 1024, "height": 513, "slices": 8, "kind": 2, "size": 393216, "slice_bytes": 49152, "mip_size": 49152, "pitch_elements": 512, "padded_rows": 256, "swizzle": 27, "samples": 1},
+    {"format": 28, "flags": "0x1", "width": 1024, "height": 513, "slices": 8, "kind": 1, "size": 65536, "slice_bytes": 8192, "mip_size": 65536}
+  ],
+  "sample_offsets": {
+    "format": 44,
+    "flags": "0x1000002",
+    "width": 17,
+    "height": 13,
+    "samples": 8,
+    "planes": [
+      {"plane": 0, "role": "htile", "stride": 0},
+      {"plane": 1, "role": "depth", "stride": 4},
+      {"plane": 2, "role": "stencil", "stride": 1}
+    ],
+    "accepted_samples": 7,
+    "note": "The stride is the byte step between consecutive samples. Samples 1 to 7 are accepted on every plane; sample 8 is the resource's count, so the query returns UINT64_MAX and leaves the bit output untouched."
+  },
+  "receipt": {
+    "guest_receipt": "xg-library PASS depth=516 descriptors=375 lock=recursive+factory copies=bidirectional depth_surfaces=16 typed_images=880 map_targets=1474 msaa_depth=384",
+    "differing_bytes_before": 26421,
+    "differing_bytes_after": 742,
+    "provider_hash_before": "7f6eefbb5294091e",
+    "provider_hash_after": "46b29e94d2aa89fc",
+    "target_hash": "0x91c28273c3161610",
+    "remaining": "The map-target rows now match. The remaining 742 bytes are 726 in the streamed block-compressed 4 KiB UAV layouts, whose swizzle word and addresses use the X variant (21), and 16 bytes in a 16-byte format's tiling query with flags 1 that the base commit also differs on."
+  }
+}

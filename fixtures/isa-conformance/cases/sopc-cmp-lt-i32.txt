@@ -1,0 +1,4 @@
+# stage: CS
+# compare: registers
+s_cmp_lt_i32 s0, s1
+s_endpgm

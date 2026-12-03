@@ -1,0 +1,4 @@
+# stage: CS
+# compare: registers
+s_ashr_i32 s0, s1, 3
+s_endpgm

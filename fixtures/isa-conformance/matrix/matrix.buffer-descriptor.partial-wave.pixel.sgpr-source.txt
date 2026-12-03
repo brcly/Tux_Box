@@ -1,0 +1,8 @@
+# stage: PS
+# compare: registers
+s_mov_b64 exec, 0x0000000f
+s_load_dwordx4 s[0:3], s[4:5], 0x8
+buffer_load_dword v1, v2, s[0:3], s6 offen
+s_mov_b64 exec, -1
+exp mrt0, v1, v2, v3, v4 done
+s_endpgm

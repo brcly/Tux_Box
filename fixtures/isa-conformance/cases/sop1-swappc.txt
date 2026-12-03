@@ -1,0 +1,4 @@
+# stage: CS
+# compare: registers
+s_swappc_b64 s[12:13], s[4:5]
+s_endpgm

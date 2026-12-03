@@ -1,0 +1,4 @@
+# stage: CS
+# compare: registers
+v_readlane_b32 s0, v1, 5
+s_endpgm

@@ -1,0 +1,8 @@
+# Console ISA conformance matrix.
+combinations 345
+pairs 182
+pairs_covered 182
+selected 66
+skipped 735
+triples 10
+triples_covered 10

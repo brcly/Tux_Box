@@ -1,0 +1,8 @@
+# stage: PS
+# compare: mnemonic
+s_mov_b64 exec, 0xffff0000
+v_mov_b32 v1, v2 quad_perm:[1,0,3,2] bound_ctrl:1
+v_readfirstlane_b32 s0, v1
+s_mov_b64 exec, -1
+exp mrt0, v1, v2, v3, v4 done
+s_endpgm

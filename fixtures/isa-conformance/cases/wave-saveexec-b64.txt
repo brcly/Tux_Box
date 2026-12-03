@@ -1,0 +1,5 @@
+# stage: CS
+# compare: registers
+s_and_saveexec_b64 s[0:1], s[2:3]
+s_or_b64 exec, exec, s[0:1]
+s_endpgm

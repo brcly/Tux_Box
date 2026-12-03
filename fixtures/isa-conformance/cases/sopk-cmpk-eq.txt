@@ -1,0 +1,4 @@
+# stage: CS
+# compare: registers
+s_cmpk_eq_u32 s0, 5
+s_endpgm

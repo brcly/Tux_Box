@@ -1,0 +1,4 @@
+# stage: CS
+# compare: registers
+v_mbcnt_hi_u32_b32 v1, -1, 0
+s_endpgm

@@ -1,0 +1,314 @@
+//! GPU page overrides for a translated image. The guest's Map address stays fixed.
+use super::super::heap::backing::{self, Unread};
+use super::{Digest, Texture, lock, upload};
+use crate::commands::page_mapping::TexturePages;
+use crate::commands::page_mapping::texture::Source;
+use crate::submit_profile::{Step, Tally};
+use std::collections::BTreeMap;
+use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use windows::Win32::Foundation::{E_FAIL, ERROR_INVALID_ADDRESS};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+};
+use windows::core::{Error, HRESULT, Interface, Result};
+
+const PAGE: u64 = 65536;
+
+/// A write to an overridden page can reach the original backing of another
+/// translated image at a different VA, without setting its CPU write watch.
+pub(super) static PUBLICATIONS: AtomicU64 = AtomicU64::new(0);
+
+impl Texture {
+    pub(crate) fn has_page_table(&self) -> bool {
+        self.queue_backing().is_some() || self.gpu_pages.get().is_some()
+    }
+
+    pub(super) fn observe_publications(&self, publications: u64) {
+        if self.mapped_publications.load(Ordering::Acquire) != publications {
+            self.noted.store(true, Ordering::Release);
+            self.stable.store(0, Ordering::Release);
+            self.mapped_publications.store(publications, Ordering::Release);
+        }
+    }
+
+    /// Called under the placement submission lock, before first use or after
+    /// all uses of the old mapping, including publication, have completed.
+    pub(crate) fn install_pages(&self, pages: TexturePages) {
+        let mut active = lock(self.gpu_pages.get_or_init(|| Mutex::new(None)));
+        // After the last override is cleared, original unbacked pages must
+        // upload zeros; the ordinary first-use path leaves unreadable mips alone.
+        if active.is_none() && pages.is_empty() {
+            return;
+        }
+        *active = Some(Arc::new(pages));
+        drop(active);
+        let mut contents = lock(&self.contents);
+        contents.previous.fill(None);
+        contents.published.clear();
+        contents.cached = None;
+        contents.faulted = false;
+        self.cached_xmem.store(false, Ordering::Release);
+        self.cached_not_xmem.store(false, Ordering::Release);
+        self.stable.store(0, Ordering::Release);
+        self.noted.store(true, Ordering::Release);
+        self.residency.need_whole();
+    }
+
+    pub(super) fn mapped_pages(&self) -> Option<Arc<TexturePages>> {
+        lock(self.gpu_pages.get()?).clone()
+    }
+
+    /// A physical page may be written through a different guest address.
+    /// Compare the actual GPU backing at each use, including within a frame.
+    pub(super) fn check_gpu_pages(
+        self: &Arc<Self>,
+        changes: &mut Vec<upload::Change>,
+        spares: &mut upload::ByteSpares,
+        tally: &mut Tally,
+    ) -> Result<bool> {
+        let Some(pages) = self.mapped_pages() else { return Ok(false) };
+        let contents = lock(&self.contents);
+        for (level, mip) in self.mips.iter().enumerate().skip(self.residency.first() as usize) {
+            let size = usize::try_from(mip.source.end - mip.source.start).expect("64-bit usize");
+            let mut bytes = spares.take(size)?;
+            bytes.resize(size, 0);
+            let begin = tally.begin();
+            pages.read(self.address + mip.source.start, &mut bytes, read_original)?;
+            tally.add(begin, Step::Read, 1, size as u64);
+            let begin = tally.begin();
+            let digest = Digest::of(&bytes);
+            tally.add(begin, Step::Digest, 1, size as u64);
+            if contents.previous[level] == Some(digest) {
+                spares.put(bytes);
+            } else {
+                changes.push(upload::Change { texture: self.clone(), level, bytes, digest });
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// The reservation can have CPU-side holes alongside mapped pages. Resolve
+/// original backing one 64 KiB page at a time so only a missing page reads zero.
+pub(super) fn read_original(mut address: u64, mut bytes: &mut [u8]) -> Result<()> {
+    while !bytes.is_empty() {
+        let count = bytes.len().min(usize::try_from(PAGE - address % PAGE).expect("one tile"));
+        let (now, rest) = bytes.split_at_mut(count);
+        match backing::read_guest(address, now) {
+            Ok(()) => {}
+            Err(Unread::Xmem(hr)) if hr == HRESULT::from_win32(ERROR_INVALID_ADDRESS.0) => now.fill(0),
+            Err(Unread::Xmem(hr)) => return Err(Error::from_hresult(hr)),
+            Err(Unread::At(_)) if super::super::heap::unbacked_reservation_page(address & !(PAGE - 1)) => now.fill(0),
+            Err(Unread::At(_)) => return Err(Error::from_hresult(E_FAIL)),
+        }
+        bytes = rest;
+        address += count as u64;
+    }
+    Ok(())
+}
+
+/// A host byte range resolved through the GPU page table or the original reservation.
+#[derive(Clone, Copy)]
+pub(super) struct Span {
+    pub(super) from: u64,
+    pub(super) to: u64,
+    pub(super) mapped: bool,
+    pub(super) write: bool,
+}
+
+/// Each image is visited once. Overlapping pieces of a writable remapped image
+/// therefore also catch two guest pages bound to the same PFN inside that image.
+pub(super) fn conflicts(spans: &mut [Span]) -> bool {
+    scan(spans, false)
+}
+
+fn scan(spans: &mut [Span], between_mappings: bool) -> bool {
+    spans.sort_unstable_by_key(|span| span.from);
+    let mut ends = [[0; 2]; 2];
+    for span in spans {
+        for (mapped, ends) in ends.iter().enumerate() {
+            if between_mappings && (mapped == 1) == span.mapped {
+                continue;
+            }
+            for (write, &end) in ends.iter().enumerate() {
+                if end > span.from && (mapped == 1 || span.mapped) && (write == 1 || span.write) {
+                    return true;
+                }
+            }
+        }
+        let end = &mut ends[usize::from(span.mapped)][usize::from(span.write)];
+        *end = (*end).max(span.to);
+    }
+    false
+}
+
+/// Pin the canonical GPU view of each PFN until every range in this batch has
+/// been compared. Otherwise the view of a shared section can be unmapped and
+/// its host address reused while checking the next image.
+fn original_spans(
+    mut from: u64,
+    end: u64,
+    holds: &mut Vec<backing::Hold>,
+    mut span: impl FnMut(u64, u64),
+) -> Result<bool> {
+    let mut has_null = false;
+    while from < end {
+        let page = from & !(PAGE - 1);
+        let next = page.saturating_add(PAGE).min(end);
+        if let Some((host, hold)) = backing::gpu_page_identity(page)? {
+            let start = host + (from - page);
+            span(start, start + (next - from));
+            holds.extend(hold);
+        } else {
+            has_null = true;
+        }
+        from = next;
+    }
+    Ok(has_null)
+}
+
+/// While a queue waits, a mapping on the signaling queue can be issued later
+/// and still precede this draw. Only the byte offset inside a tile is fixed.
+pub(super) fn possible_pages(range: Range<u64>, mut emit: impl FnMut(Range<u64>)) {
+    let start = range.start % PAGE;
+    let length = range.end - range.start;
+    if length >= PAGE {
+        emit(0..PAGE);
+        // A second byte at the same in-page offset can alias the first one.
+        if length > PAGE {
+            let repeated = (length - PAGE).min(PAGE);
+            emit(start..(start + repeated).min(PAGE));
+            if start + repeated > PAGE {
+                emit(0..start + repeated - PAGE);
+            }
+        }
+    } else {
+        emit(start..(start + length).min(PAGE));
+        if start + length > PAGE {
+            emit(0..start + length - PAGE);
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Overlap {
+    Independent,
+    QueueBacked,
+    FixedOrMirroredBuffer,
+}
+
+/// Separate native images cannot observe a store through a PFN alias until
+/// publication. A native image also retains stores to a null tile until refresh.
+pub(super) fn conflicts_in_batch(
+    device: &super::Device,
+    reads: &[Arc<Texture>],
+    writes: &[Arc<Texture>],
+    roots: &crate::device::shader_buffers::ShaderBuffers,
+    heaps: [&[Range<usize>]; 3],
+    guest_gate_open: bool,
+) -> Result<Overlap> {
+    let is_mapped = |texture: &Texture| texture.queue_mapping().is_some() || texture.mapped_pages().is_some();
+    if !reads.iter().chain(writes).any(|texture| is_mapped(texture)) {
+        return Ok(Overlap::Independent);
+    }
+    let buffers = roots.resolved(&device.state.imported_views, heaps);
+    if writes.is_empty() && !buffers.can_write() {
+        return Ok(Overlap::Independent);
+    }
+    let stable = !device.state.gpu_mappings.bindings_pending() && guest_gate_open;
+    let mut uses = BTreeMap::new();
+    for (textures, write) in [(reads, false), (writes, true)] {
+        for texture in textures {
+            let (_, read, written) = uses.entry(texture.native.as_raw()).or_insert((texture, false, false));
+            *read |= !write;
+            *written |= write;
+        }
+    }
+    let mut spans = Vec::new();
+    let mut holds = Vec::new();
+    for (_, (texture, read, write)) in uses {
+        let mapped = is_mapped(texture);
+        let mut span = |from, to| spans.push(Span { from, to, mapped, write });
+        let range = texture.range();
+        let mut has_null = false;
+        if !stable {
+            possible_pages(range, |r| span(r.start, r.end));
+            has_null = mapped;
+        } else if let Some(mapping) = texture.queue_mapping() {
+            let offset = range.start % PAGE;
+            has_null = mapping.physical_ranges(offset..offset + texture.size, |r| span(r.start, r.end))?;
+        } else if let Some(pages) = texture.mapped_pages() {
+            let size = usize::try_from(texture.size).expect("64-bit usize");
+            pages.visit(range.start, size, |source, bytes| {
+                match source {
+                    Source::Mapped(tile, off) => {
+                        let start = tile.host_address() + off;
+                        span(start, start + bytes.len() as u64);
+                    }
+                    Source::Original(start) => {
+                        has_null |= original_spans(start, start + bytes.len() as u64, &mut holds, &mut span)?;
+                    }
+                    Source::Null => has_null = true,
+                }
+                Ok(())
+            })?;
+        } else {
+            original_spans(range.start, range.end, &mut holds, &mut span)?;
+        }
+        let read_modify_write = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        // The console drops stores to an unmapped page and reads it as zeros,
+        // as the null tiles of the page buffer do; the native image alone can
+        // keep such a store until its next refresh. Refusing the batch instead
+        // dropped every later one on the queue, mid-load.
+        if has_null && write && (read || (texture.flags() & read_modify_write).0 != 0) {
+            static NULL_PAGE: std::sync::Once = std::sync::Once::new();
+            crate::diagnostics::log_once(&NULL_PAGE, || {
+                format!(
+                    "read/write access to translated texture at {:#x} with a possible null GPU page; \
+                     stores there stay in its image until the next refresh",
+                    texture.address
+                )
+            });
+        }
+    }
+    let image_spans = spans.len();
+    let mut sparse_spans = Vec::new();
+    device.state.shader_imports.visit(
+        &buffers,
+        |range, write| {
+            let mut emit = |from, to| spans.push(Span { from, to, mapped: false, write });
+            if stable {
+                original_spans(range.start, range.end, &mut holds, &mut emit)?;
+            } else {
+                possible_pages(range, |r| emit(r.start, r.end));
+            }
+            Ok(())
+        },
+        |mapping, offsets, write| {
+            let emit = |r: Range<u64>| sparse_spans.push(Span { from: r.start, to: r.end, mapped: false, write });
+            if stable {
+                mapping.physical_ranges(offsets, emit)?;
+            } else {
+                possible_pages(offsets, emit);
+            }
+            Ok(())
+        },
+    )?;
+    Ok(classify(spans, image_spans, sparse_spans))
+}
+
+fn classify(mut spans: Vec<Span>, image_spans: usize, sparse_spans: Vec<Span>) -> Overlap {
+    // An upload mirror is captured on the CPU before the lists run. A GPU
+    // scatter can feed a later sparse buffer, but it cannot update that mirror.
+    if spans.len() != image_spans && scan(&mut spans, true) {
+        return Overlap::FixedOrMirroredBuffer;
+    }
+    spans.extend(sparse_spans);
+    if conflicts(&mut spans) { Overlap::QueueBacked } else { Overlap::Independent }
+}
+
+#[cfg(test)]
+#[path = "../../tests/device/placement/physical_overlap.rs"]
+mod tests;

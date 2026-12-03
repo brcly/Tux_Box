@@ -1,0 +1,4 @@
+# stage: CS
+# compare: mnemonic
+flat_store_dword v[2:3], v1
+s_endpgm

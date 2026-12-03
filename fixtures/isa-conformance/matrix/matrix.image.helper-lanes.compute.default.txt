@@ -1,0 +1,7 @@
+# stage: CS
+# compare: registers
+s_mov_b64 exec, 0xffff0000
+image_load v1, v[2:3], s[0:7] dmask:0x1 dim:2d
+image_gather4_lz v[1:4], v[5:6], s[0:7], s[8:11] dmask:0x1 dim:2d
+s_mov_b64 exec, -1
+s_endpgm

@@ -1,0 +1,9 @@
+# stage: VS
+# compare: mnemonic
+s_mov_b64 exec, 0x0000000f
+s_cbranch_execz Ldivide
+v_add_f32 v1, v2, v3 row_shr:2 fi:1
+Ldivide:
+s_mov_b64 exec, -1
+exp pos0, v1, v2, v3, v4 done
+s_endpgm

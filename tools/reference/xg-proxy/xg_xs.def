@@ -1,0 +1,29 @@
+LIBRARY xg_xs
+EXPORTS
+ XGComputeBufferLayout=xg_reference.XGComputeBufferLayout @1
+ XGComputeOptimalDepthStencilSwizzleMode=xg_reference.XGComputeOptimalDepthStencilSwizzleMode @2
+ XGComputeOptimalSwizzleMode=xg_reference.XGComputeOptimalSwizzleMode @3
+ XGComputeTexture1DLayout=xg_reference.XGComputeTexture1DLayout @4
+ XGComputeTexture2DLayout=xg_reference.XGComputeTexture2DLayout @5
+ XGComputeTexture3DLayout=xg_reference.XGComputeTexture3DLayout @6
+ XGComputeTileShape=xg_reference.XGComputeTileShape @7
+ XGCreateBVHComputer2=xg_reference.XGCreateBVHComputer2 @8
+ XGCreateBVHComputer=xg_reference.XGCreateBVHComputer @9
+ XGCreateTexture1DComputer=xg_reference.XGCreateTexture1DComputer @10
+ XGCreateTexture2DComputer=xg_reference.XGCreateTexture2DComputer @11
+ XGCreateTexture3DComputer=xg_reference.XGCreateTexture3DComputer @12
+ XGCreateTextureComputer @13
+ XGCreateTextureComputerFromDescriptor=xg_reference.XGCreateTextureComputerFromDescriptor @14
+ XGDecodeDCC=xg_reference.XGDecodeDCC @15
+ XGDecodeDCCSurface=xg_reference.XGDecodeDCCSurface @16
+ XGEnableExclusiveLocking=xg_reference.XGEnableExclusiveLocking @17
+ XGEncodeDCC=xg_reference.XGEncodeDCC @18
+ XGEnterExclusiveLock=xg_reference.XGEnterExclusiveLock @19
+ XGInitializeLibrary=xg_reference.XGInitializeLibrary @20
+ XGLeaveExclusiveLock=xg_reference.XGLeaveExclusiveLock @21
+ XGSetHardwareVersion=xg_reference.XGSetHardwareVersion @22
+ XGShuffleTextureBufferForDirectStorage=xg_reference.XGShuffleTextureBufferForDirectStorage @23
+ XGSuggestSwizzleMode=xg_reference.XGSuggestSwizzleMode @24
+ XGTerminateLibrary=xg_reference.XGTerminateLibrary @25
+ XGValidateDepthStencilSwizzleMode=xg_reference.XGValidateDepthStencilSwizzleMode @26
+ XGValidateDescriptor=xg_reference.XGValidateDescriptor @27

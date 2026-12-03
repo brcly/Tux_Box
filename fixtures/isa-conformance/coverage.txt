@@ -1,0 +1,6 @@
+# Console ISA conformance coverage.
+opcode_keys 1401
+opcode_names 1088
+covered_names 45
+covered_fraction 0.0414
+names buffer_load_dword ds_read_b32 ds_swizzle_b32 ds_write2_b32 exp flat_load_dword flat_store_dword image_gather4_lz image_load s_add_u32 s_and_saveexec_b64 s_ashr_i32 s_bfe_u32 s_cbranch_execz s_cbranch_scc1 s_cmp_lt_i32 s_cmp_lt_u32 s_cmpk_eq_u32 s_endpgm s_load_dword s_load_dwordx4 s_lshr_b64 s_mov_b32 s_mov_b64 s_or_b64 s_swappc_b64 tbuffer_load_format_xyzw v_add_co_u32 v_add_f32 v_add_nc_u32 v_cmp_eq_u32 v_interp_p2_f32 v_lshl_add_u32 v_lshlrev_b32 v_mad_f32 v_madak_f32 v_mbcnt_hi_u32_b32 v_mbcnt_lo_u32_b32 v_min_f32 v_mov_b32 v_pk_add_f16 v_pk_fma_f16 v_readfirstlane_b32 v_readlane_b32 v_writelane_b32

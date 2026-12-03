@@ -1,0 +1,4 @@
+# stage: CS
+# compare: mnemonic
+ds_write2_b32 v1, v2, v3 offset0:0 offset1:4
+s_endpgm

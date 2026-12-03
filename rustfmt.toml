@@ -1,0 +1,4 @@
+# rustfmt settings (rust-skills `lint-rustfmt-check`). Lines run a little wider than the
+# default, as the code did before formatting was enforced.
+max_width = 120
+use_small_heuristics = "Max"

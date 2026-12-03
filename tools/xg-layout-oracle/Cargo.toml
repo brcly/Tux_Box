@@ -1,0 +1,13 @@
+[package]
+name = "tuxbox-xg-layout-oracle"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+tuxbox-xg-layout = { path = "../../runtime/xg-layout" }
+
+[lints]
+workspace = true

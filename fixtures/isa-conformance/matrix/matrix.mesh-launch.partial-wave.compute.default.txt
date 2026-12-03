@@ -1,0 +1,10 @@
+# stage: CS
+# compare: registers
+s_mov_b64 exec, 0x0000000f
+s_bfe_u32 s3, s3, 0x00040018
+v_mbcnt_hi_u32_b32 v5, -1, 0
+v_mbcnt_lo_u32_b32 v5, 0, v5
+v_lshl_add_u32 v5, v5, 6, v1
+v_readfirstlane_b32 s5, v5
+s_mov_b64 exec, -1
+s_endpgm

@@ -1,0 +1,4 @@
+# stage: CS
+# compare: registers
+s_lshr_b64 s[0:1], s[2:3], 4
+s_endpgm

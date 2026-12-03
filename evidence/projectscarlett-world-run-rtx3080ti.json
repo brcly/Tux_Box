@@ -1,0 +1,90 @@
+{
+ "schema": 1,
+ "date_utc": "2026-11-29",
+ "title": "ProjectScarlett",
+ "package_version": "1.0.2.1",
+ "executable_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+ "host": {
+  "gpu": "GeForce RTX 3080 Ti",
+  "gpu_memory_mib": 12288,
+  "driver": "620.73.04",
+  "backend": "GE-Proton11-14",
+  "os": "Bazzite",
+  "memory_gib": 93,
+  "swap": "23 GiB zram, no disk swap"
+ },
+ "launch": {
+  "network": "disabled",
+  "memory_limit": "none",
+  "environment": {
+   "TUXBOX_SCARLETT_SEED_PACK": "1",
+   "TUXBOX_LARGE_COMPILES": "6",
+   "TUXBOX_TRACE_PRESENT": "600",
+   "TUXBOX_TRACE_GPU_FAULT": "1",
+   "TUXBOX_TRACE_RAYTRACING": "1",
+   "TUXBOX_LOG": "1",
+   "TUXBOX_SUBMIT_PROFILE": "1"
+  },
+  "shader_preparation": "the seed pack had been translated by the earlier run on the same build",
+  "source": "033c9e1, #450 on top of 28717263",
+  "provider_sha256": "3a8299535f9161ad110f2cbbc965f3e4464b9bee0dd20c33cd480e3b6298811a",
+  "bvh_builder_sha256": "bc971591505be1103fd7bd7191d3f4180fd16d5ce8c14f8f4e404f126520ac66",
+  "log_sha256": "1349daae3e988fd5a1ef512d7cbcf66099d0e7f0a13d0b02c3e3ff7ff3e0e0c2"
+ },
+ "title_crash_report": {
+  "sha256": "9e7925124e4a62cd81d2e2f3a0de7606690491c534842ffb20381970f6527c30",
+  "game_state": "Game Running",
+  "running_time": "0h:3m:53s",
+  "frame": 2645,
+  "streaming_script": "fbk_stry000_FBK_STRY000_INTRO",
+  "streaming_state": "Prestream",
+  "unsignaled_cross_queue_barrier": true
+ },
+ "result": {
+  "reached": "The opening world scene was drawn on screen, a dark night scene of building silhouettes and scattered lights with depth-of-field blur, followed by the story's first title card",
+  "seen_on_screen_seconds_after_start": {
+   "loading_art": [
+    65,
+    190
+   ],
+   "world_scene": [
+    203,
+    207
+   ],
+   "title_card": 219,
+   "blank_window": 241
+  },
+  "screen_evidence": "full-screen captures taken once a minute and by hand during the run, kept by the tester",
+  "presents_per_10s_at_the_end": "1 to 4",
+  "exit_code": 5,
+  "seconds": 289.4,
+  "kernel_fault": "Xid 109, CTX SWITCH TIMEOUT",
+  "seconds_to_kernel_fault": 242,
+  "crash_cause_established": false
+ },
+ "gpu_fault_trace": {
+  "recorded_commands": 137397,
+  "unfinished": [
+   "dispatch CS 2a84fca5, a 32-lane translation",
+   "copy_as mode=1 (compact) from 0x1760dcd00 to 0x178616800, native addresses equal to guest"
+  ],
+  "copy_source_history": "AS storage was placed at 0x1760dcd00, later taken from it; vkd3d-proton then warned that a copy placed an unknown structure at 0x1760dcd00, and the compacting copy read from it",
+  "memory_waits_held_past_5s": 7,
+  "faulting_command_established": false
+ },
+ "provider_memory_log_near_end_mib": {
+  "card_used": 6741,
+  "card_budget": 7900,
+  "adapter_system_memory": 12963,
+  "title_physical_pages": 7131,
+  "process_commit": 18295
+ },
+ "not_verified": [
+  "image correctness beyond the scene being recognisable",
+  "input and audio",
+  "frame times in the world",
+  "which of the two unfinished commands hung the GPU",
+  "any AMD card",
+  "play beyond the first title card"
+ ]
+}

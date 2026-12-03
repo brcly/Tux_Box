@@ -1,0 +1,56 @@
+{
+  "scope": "XGCreateTextureComputer (ordinal 11) image descriptor (slot 11) for the single-mip BGRX color formats 88, 90, 92 and 93. The same xg-library guest ran with the supplied Xbox XG DLL and with the TuxBox provider, in separate directories of one GE-Proton prefix.",
+  "subset": "Formats 88, 90, 92 and 93, three dimensions at 128 x 64 (2D at 128 x 1), one mip and one slice, one sample, layout 0, zero alignment and quality. Format 88 also ran with the ten flag values its map-target loop uses (1, 5, 0x100001, 0x100005, 0x200001, 0x200005, 0x300001, 0x300005, 0xc00001, 0xc00005) at 1024 x 1024, 4096 x 4096 and 16384 x 8193.",
+  "rule": "In the 64 KiB placement (swizzle 27) a render or metadata flag from 0x100000 to 0x800000 makes formats 88 and 92 report hw 56 with component word 0x32e, the variant carrying their stored alpha; without it they report the typed view, hw 56 with 0xf2e. Format 90 reports hw 56 with 0xf2e either way. The 16-bit pair uses hw 130 with 0x32e or 0xf2e. A UAV flag does not suppress the typed view for these four formats, so their flags 0 and 4 descriptors stay on the 4 KiB path, where format 90 and 92 report hw 60 and format 93 reports hw 130, at swizzle 5 or 21.",
+  "host": "1795427215 GE-Proton11-14",
+  "guest_sha256": "fd23c293cb7c73d503766558a18cd9d338517ec56a4509f69d397a050e0da29a",
+  "guest_source_sha256": "17b9e84218f09a73fd07e4960eb327ee125a2bc11feeedcfadaafa437d056b42",
+  "xmem_sha256": "e428c47ebf57ebba130fd40f6ba1603eb5007ca45e38ab29e078fe9c3bc75dc6",
+  "reference_sha256": "0fe518ba8db31340770dde5079978a98da0ca410112a06b06262cbb44532345f",
+  "provider_sha256": "60034a0b4b20608d6ff1691765b0cb57d539eea9c6587bc3df4009897cf27457",
+  "views": [
+    {"format": 88, "dimension": 3, "flags": "0x1", "hw_format": 56, "swizzle": 27, "components": "0xf2e"},
+    {"format": 88, "dimension": 3, "flags": "0x5", "hw_format": 56, "swizzle": 27, "components": "0xf2e"},
+    {"format": 88, "dimension": 3, "flags": "0x100001", "hw_format": 56, "swizzle": 27, "components": "0x32e"},
+    {"format": 88, "dimension": 3, "flags": "0x200001", "hw_format": 56, "swizzle": 27, "components": "0x32e"},
+    {"format": 88, "dimension": 3, "flags": "0x300001", "hw_format": 56, "swizzle": 27, "components": "0x32e"},
+    {"format": 88, "dimension": 3, "flags": "0xc00001", "hw_format": 56, "swizzle": 27, "components": "0x32e"},
+    {"format": 88, "dimension": 3, "flags": "0x100005", "hw_format": 56, "swizzle": 27, "components": "0x32e"},
+    {"format": 88, "dimension": 3, "flags": "0x300005", "hw_format": 56, "swizzle": 27, "components": "0x32e"},
+    {"format": 88, "dimension": 3, "flags": "0xc00005", "hw_format": 56, "swizzle": 27, "components": "0x32e"},
+    {"format": 90, "dimension": 3, "flags": "0x1", "hw_format": 56, "swizzle": 27, "components": "0xf2e"},
+    {"format": 90, "dimension": 3, "flags": "0x100001", "hw_format": 56, "swizzle": 27, "components": "0xf2e"},
+    {"format": 90, "dimension": 3, "flags": "0xc00001", "hw_format": 56, "swizzle": 27, "components": "0xf2e"},
+    {"format": 90, "dimension": 3, "flags": "0x0", "hw_format": 60, "swizzle": 5, "components": "0xf2e"},
+    {"format": 90, "dimension": 3, "flags": "0x4", "hw_format": 60, "swizzle": 21, "components": "0xf2e"},
+    {"format": 92, "dimension": 3, "flags": "0x1", "hw_format": 56, "swizzle": 27, "components": "0xf2e"},
+    {"format": 92, "dimension": 3, "flags": "0x100001", "hw_format": 56, "swizzle": 27, "components": "0x32e"},
+    {"format": 92, "dimension": 3, "flags": "0xc00001", "hw_format": 56, "swizzle": 27, "components": "0x32e"},
+    {"format": 92, "dimension": 3, "flags": "0x0", "hw_format": 60, "swizzle": 5, "components": "0x32e"},
+    {"format": 92, "dimension": 3, "flags": "0x4", "hw_format": 60, "swizzle": 21, "components": "0x32e"},
+    {"format": 93, "dimension": 3, "flags": "0x1", "hw_format": 130, "swizzle": 27, "components": "0xf2e"},
+    {"format": 93, "dimension": 3, "flags": "0x100001", "hw_format": 130, "swizzle": 27, "components": "0x32e"},
+    {"format": 93, "dimension": 3, "flags": "0xc00001", "hw_format": 130, "swizzle": 27, "components": "0x32e"},
+    {"format": 93, "dimension": 3, "flags": "0x0", "hw_format": 130, "swizzle": 5, "components": "0x32e"},
+    {"format": 93, "dimension": 3, "flags": "0x4", "hw_format": 130, "swizzle": 21, "components": "0x32e"}
+  ],
+  "checks": [
+    "image words for planes 0 through 2 on every row",
+    "planes 1 and 2 report E_INVALIDARG with untouched output where the reference does",
+    "the format-88 ten-flag sweep identical at 1024 x 1024, 4096 x 4096 and 16384 x 8193",
+    "the guest's typed-loop records, with the first remaining difference past the typed section"
+  ],
+  "runs": {
+    "original": {
+      "dll_sha256": "0fe518ba8db31340770dde5079978a98da0ca410112a06b06262cbb44532345f",
+      "guest_receipt": "xg-library PASS depth=516 descriptors=375 lock=recursive+factory copies=bidirectional depth_surfaces=16 typed_images=880 map_targets=1474 msaa_depth=384",
+      "result_sha256": "da549d4843357d3947b0206ef6dc2775180bd8eccc4193af6f3ae667fc19315d"
+    },
+    "tuxbox": {
+      "dll_sha256": "60034a0b4b20608d6ff1691765b0cb57d539eea9c6587bc3df4009897cf27457",
+      "guest_receipt": "XG library hash e76b0dfb2cc3edde",
+      "result_sha256": "35ba2ea25041cedeab01af21832f35e41ab56921c85df744dceb16e6873ce2cc"
+    }
+  },
+  "remaining": "The typed-image section matches the reference after this rule. The guest still differs in its streamed-texture and map-target sections, 32,393 bytes from the first at offset 5,503,312, so its receipt hash does not yet reach 0x91c28273c3161610."
+}

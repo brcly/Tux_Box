@@ -1,0 +1,199 @@
+//! Buffer VA ranges that shaders can reach while a translated image is in use.
+use super::{heap::ImportedBuffer, placement::DescriptorMap, views::DescriptorBacking};
+use crate::commands::page_mapping::BufferMapping;
+use std::collections::BTreeSet;
+use std::ops::Range;
+use std::sync::{Mutex, Weak};
+use windows::Win32::Foundation::E_NOTIMPL;
+use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DIMENSION_BUFFER, ID3D12Resource};
+use windows::core::Result;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct BufferUse {
+    address: u64,
+    bytes: u64,
+    write: bool,
+}
+
+impl BufferUse {
+    pub(crate) fn new(address: u64, bytes: u64, write: bool) -> Self {
+        Self { address, bytes, write }
+    }
+
+    pub(crate) fn view(native: &ID3D12Resource, offset: u64, bytes: u64, write: bool) -> Option<Self> {
+        // SAFETY: the caller retains the resource. Only buffers have a nonzero GPU VA.
+        let base = unsafe { native.GetGPUVirtualAddress() };
+        (base != 0 && bytes != 0).then(|| Self::new(base.saturating_add(offset), bytes, write))
+    }
+
+    pub(in crate::device) fn whole(native: &ID3D12Resource, write: bool) -> Option<Self> {
+        // SAFETY: the caller holds a live resource throughout the lookup.
+        let desc = unsafe { native.GetDesc() };
+        (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER).then(|| Self::view(native, 0, desc.Width, write)).flatten()
+    }
+
+    pub(in crate::device) fn elements(
+        native: &ID3D12Resource,
+        prefix: u64,
+        first: u64,
+        count: u32,
+        stride: Option<u32>,
+        write: bool,
+    ) -> Option<Self> {
+        let Some(stride) = stride.map(u64::from) else { return Self::whole(native, write) };
+        Self::view(native, prefix.saturating_add(first.saturating_mul(stride)), u64::from(count) * stride, write)
+    }
+
+    fn offsets(self, native: &Range<u64>) -> Option<Range<u64>> {
+        if self.bytes == 0 || !native.contains(&self.address) {
+            return None;
+        }
+        let start = self.address - native.start;
+        let length = self.bytes.min(native.end - self.address);
+        Some(start..start + length)
+    }
+}
+
+/// Root arguments have native VAs. Descriptor ranges are resolved at submission,
+/// after the title has finished populating the shader-visible heaps.
+#[derive(Default, Clone)]
+pub(crate) struct ShaderBuffers {
+    pub(crate) uses: BTreeSet<BufferUse>,
+    /// Shader-visible table CBVs need their current descriptors on every replay.
+    pub(crate) cbv_tables: Vec<Range<usize>>,
+    /// Local ray shader records can supply addresses from GPU memory.
+    pub(crate) indirect: bool,
+}
+
+impl ShaderBuffers {
+    pub(in crate::device) fn resolved(
+        &self,
+        views: &DescriptorMap<DescriptorBacking>,
+        heaps: [&[Range<usize>]; 3],
+    ) -> Self {
+        let mut buffers = Self { uses: self.uses.clone(), indirect: self.indirect, ..Default::default() };
+        views.visit(&self.cbv_tables, |record| {
+            if let DescriptorBacking::ConstantBuffer { access, .. } = record {
+                buffers.uses.extend(access.iter().copied());
+            }
+        });
+        for ranges in heaps {
+            views.visit(ranges, |record| record.shader_uses(&mut buffers));
+        }
+        buffers
+    }
+
+    pub(in crate::device) fn can_write(&self) -> bool {
+        self.indirect || self.uses.iter().any(|u| u.write)
+    }
+
+    pub(crate) fn extend(&mut self, other: &Self) {
+        self.uses.extend(&other.uses);
+        self.cbv_tables.extend_from_slice(&other.cbv_tables);
+        self.indirect |= other.indirect;
+    }
+}
+
+pub(in crate::device) enum Backing {
+    Fixed(Weak<ImportedBuffer>),
+    Sparse(Weak<BufferMapping>),
+    // CPU upload mirrors read the original VA at batch submission.
+    Mirror(Weak<dyn Send + Sync>),
+}
+
+impl Backing {
+    fn live(&self) -> bool {
+        match self {
+            Self::Fixed(weak) => weak.strong_count() != 0,
+            Self::Sparse(weak) => weak.strong_count() != 0,
+            Self::Mirror(weak) => weak.strong_count() != 0,
+        }
+    }
+}
+
+struct Import {
+    native: Range<u64>,
+    guest: u64,
+    unordered: bool,
+    backing: Backing,
+}
+
+/// Only buffers backed by title memory can alias a translated image.
+#[derive(Default)]
+pub(in crate::device) struct Imports(Mutex<Vec<Import>>);
+
+impl Imports {
+    pub(in crate::device) fn add(
+        &self,
+        native: &ID3D12Resource,
+        guest: u64,
+        bytes: u64,
+        unordered: bool,
+        backing: Backing,
+    ) {
+        // SAFETY: the live native buffer was just created with this width.
+        let base = unsafe { native.GetGPUVirtualAddress() };
+        let mut entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if entries.len() == entries.capacity() {
+            entries.retain(|entry| entry.backing.live());
+        }
+        entries.push(Import { native: base..base.saturating_add(bytes), guest, unordered, backing });
+    }
+
+    pub(in crate::device) fn add_mirror<T: Send + Sync + 'static>(
+        &self,
+        native: &ID3D12Resource,
+        guest: u64,
+        bytes: u64,
+        owner: &std::sync::Arc<T>,
+    ) {
+        let weak: Weak<dyn Send + Sync> = std::sync::Arc::downgrade(owner) as Weak<T>;
+        self.add(native, guest, bytes, false, Backing::Mirror(weak));
+    }
+
+    /// Emit only the bytes reachable through this batch's shader bindings.
+    /// For a root descriptor, the containing resource bounds its unsized view.
+    pub(in crate::device) fn visit(
+        &self,
+        accesses: &ShaderBuffers,
+        mut original: impl FnMut(Range<u64>, bool) -> Result<()>,
+        mut sparse: impl FnMut(&BufferMapping, Range<u64>, bool) -> Result<()>,
+    ) -> Result<()> {
+        let entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in entries.iter() {
+            let mut inspect = |offsets: Range<u64>, write| match &entry.backing {
+                Backing::Fixed(weak) => {
+                    let Some(import) = weak.upgrade() else { return Ok(()) };
+                    if !import.heap.is_live() {
+                        return Err(E_NOTIMPL.into());
+                    }
+                    original(entry.guest + offsets.start..entry.guest + offsets.end, write)
+                }
+                Backing::Mirror(weak) => {
+                    let Some(_mirror) = weak.upgrade() else { return Ok(()) };
+                    original(entry.guest + offsets.start..entry.guest + offsets.end, write)
+                }
+                Backing::Sparse(weak) => {
+                    let Some(mapping) = weak.upgrade() else { return Ok(()) };
+                    sparse(&mapping, offsets, write)
+                }
+            };
+            if accesses.indirect {
+                inspect(0..entry.native.end - entry.native.start, entry.unordered)?;
+            } else {
+                let first = BufferUse::new(entry.native.start, 0, false);
+                let end = BufferUse::new(entry.native.end, 0, false);
+                for access in accesses.uses.range(first..end) {
+                    if let Some(offsets) = access.offsets(&entry.native) {
+                        inspect(offsets, access.write)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/device/shader_buffers.rs"]
+mod tests;

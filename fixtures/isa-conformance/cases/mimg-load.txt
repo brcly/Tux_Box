@@ -1,0 +1,4 @@
+# stage: CS
+# compare: mnemonic
+image_load v1, v[2:3], s[0:7] dmask:0x1 dim:2d
+s_endpgm

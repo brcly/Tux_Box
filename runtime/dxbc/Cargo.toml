@@ -1,0 +1,17 @@
+[package]
+name = "tuxbox-dxbc"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license = "Apache-2.0"
+description = "Shared Direct3D shader container and signature reader"
+
+[features]
+native-bindings = ["dep:miniz_oxide"]
+
+[dependencies]
+miniz_oxide = { version = "0.8", optional = true }
+
+[lints]
+workspace = true

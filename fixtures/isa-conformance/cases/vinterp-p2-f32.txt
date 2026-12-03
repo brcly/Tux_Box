@@ -1,0 +1,4 @@
+# stage: CS
+# compare: mnemonic
+v_interp_p2_f32 v1, v2, attr3.y
+s_endpgm

@@ -1,0 +1,7 @@
+# stage: PS
+# compare: mnemonic
+v_add_f32 v1, v2, v3 row_shr:4
+v_add_f32 v1, v1, v1 row_shr:8
+v_readlane_b32 s0, v1, 0
+exp mrt0, v1, v2, v3, v4 done
+s_endpgm

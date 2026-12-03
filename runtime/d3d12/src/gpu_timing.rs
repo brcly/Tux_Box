@@ -1,0 +1,267 @@
+//! Per-pipeline GPU time (`TUXBOX_GPU_TIMING=1`; off and free by default).
+//!
+//! Each draw, dispatch, mesh dispatch, `ExecuteIndirect`, and `DispatchRays`
+//! on a direct or compute list is bracketed by two timestamp queries from a heap
+//! private to that recording. `Close` resolves them into a readback buffer. A
+//! submission hands its batches with the queue's fence to `submit`; once the
+//! GPU passes that fence, the batches are read and added to a per-pipeline
+//! table. Every 10 s the top 20 pipelines by GPU time are logged:
+//!   `gpu pso <label> calls=<n> total_us=<t> mean_us=<m>`
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
+use windows::Win32::Foundation::E_POINTER;
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+use windows::core::Result;
+
+/// Timed calls per recording; later calls in the same recording run untimed.
+const PAIRS: u32 = 4096;
+const REPORT_SECONDS: u64 = 10;
+const TOP: usize = 20;
+
+pub(crate) fn enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("TUXBOX_GPU_TIMING").as_deref() == Ok("1"))
+}
+
+#[derive(Default)]
+pub(crate) struct Totals {
+    by_label: HashMap<Arc<str>, (u64, u64)>, // (calls, ticks)
+    window_ticks: u64,
+    window_start: Option<Instant>,
+    frequency: u64,
+}
+
+fn totals() -> &'static Mutex<Totals> {
+    static TOTALS: OnceLock<Mutex<Totals>> = OnceLock::new();
+    TOTALS.get_or_init(Default::default)
+}
+
+/// One recording's timing state.
+pub(crate) struct ListTimer {
+    heap: ID3D12QueryHeap,
+    readback: ID3D12Resource,
+    labels: Vec<Arc<str>>,
+}
+
+impl ListTimer {
+    pub(crate) fn new(list: &ID3D12GraphicsCommandList) -> Result<Self> {
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: `list` is a live command list whose owning device stays alive.
+        unsafe { list.GetDevice(&mut device)? };
+        let device = device.ok_or(E_POINTER)?;
+        let mut heap: Option<ID3D12QueryHeap> = None;
+        // SAFETY: the device is live and the description is a valid timestamp heap.
+        unsafe {
+            device.CreateQueryHeap(
+                &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: PAIRS * 2, NodeMask: 0 },
+                &mut heap,
+            )?
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: u64::from(PAIRS) * 16,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let properties = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+        let mut readback: Option<ID3D12Resource> = None;
+        // SAFETY: the device is live and the descriptions are a valid readback buffer.
+        unsafe {
+            device.CreateCommittedResource(
+                &properties,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                None,
+                &mut readback,
+            )?
+        };
+        let readback = readback.ok_or(E_POINTER)?;
+        crate::device::charges::committed(
+            &device,
+            &readback,
+            &properties,
+            crate::device::charges::Category::Diagnostics,
+        );
+        Ok(Self { heap: heap.ok_or(E_POINTER)?, readback, labels: Vec::new() })
+    }
+
+    /// Open a timed call; returns its pair index, or `None` once the heap is full.
+    pub(crate) fn begin(
+        &mut self,
+        host: &ID3D12GraphicsCommandList,
+        label: Option<&Arc<str>>,
+        pipeline: usize,
+    ) -> Option<u32> {
+        let index = u32::try_from(self.labels.len()).ok().filter(|&i| i < PAIRS)?;
+        self.labels.try_reserve(1).ok()?;
+        let name = label.cloned().unwrap_or_else(|| Arc::from(format!("pipeline {pipeline:#x}")));
+        self.labels.push(name);
+        // SAFETY: `host` is open and `index * 2` is inside the heap (`index < PAIRS`).
+        unsafe { host.EndQuery(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, index * 2) };
+        Some(index)
+    }
+
+    pub(crate) fn end(&self, host: &ID3D12GraphicsCommandList, index: u32) {
+        // SAFETY: `host` is open and `index` came from `begin`, so the query is inside the heap.
+        unsafe { host.EndQuery(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, index * 2 + 1) };
+    }
+
+    /// At `Close`: copy every recorded timestamp into the readback buffer.
+    pub(crate) fn resolve(&self, host: &ID3D12GraphicsCommandList) {
+        if !self.labels.is_empty() {
+            let count = u32::try_from(self.labels.len()).unwrap_or(PAIRS).min(PAIRS) * 2;
+            // SAFETY: `host` is open, the queries were ended on it and the readback holds `PAIRS` pairs.
+            unsafe { host.ResolveQueryData(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count, &self.readback, 0) };
+        }
+    }
+
+    /// What one submission of this recording reports once the GPU is done.
+    pub(crate) fn batch(&self, frequency: u64) -> Option<Batch> {
+        (!self.labels.is_empty() && frequency != 0).then(|| Batch {
+            _heap: self.heap.clone(),
+            readback: self.readback.clone(),
+            labels: self.labels.clone(),
+            frequency,
+        })
+    }
+}
+
+/// Read once the submission's fence has completed on the GPU.
+pub(crate) struct Batch {
+    _heap: ID3D12QueryHeap,
+    readback: ID3D12Resource,
+    labels: Vec<Arc<str>>,
+    frequency: u64,
+}
+
+// SAFETY: D3D12 resources and query heaps are free-threaded.
+unsafe impl Send for Batch {}
+
+impl Batch {
+    fn collect(self) {
+        let bytes = self.labels.len() * 16;
+        let range = D3D12_RANGE { Begin: 0, End: bytes };
+        let mut data = core::ptr::null_mut();
+        // SAFETY: the submission's fence completed, so the GPU is done with the readback buffer.
+        if unsafe { self.readback.Map(0, Some(&range), Some(&mut data)) }.is_err() || data.is_null() {
+            return;
+        }
+        // SAFETY: `readback` holds `PAIRS * 16` bytes and `labels.len() <= PAIRS`.
+        let stamps = unsafe { core::slice::from_raw_parts(data.cast::<u64>(), self.labels.len() * 2) };
+        let mut totals = totals().lock().unwrap_or_else(|e| e.into_inner());
+        accumulate(&mut totals, &self.labels, stamps, self.frequency);
+        // SAFETY: the buffer was mapped above and nothing written is kept.
+        unsafe { self.readback.Unmap(0, Some(&D3D12_RANGE::default())) };
+        report(&mut totals, Instant::now());
+    }
+}
+
+struct PendingSubmission {
+    fence: ID3D12Fence,
+    value: u64,
+    batches: Vec<Batch>,
+}
+
+// SAFETY: D3D12 fences and readback resources are free-threaded.
+unsafe impl Send for PendingSubmission {}
+
+fn pending() -> &'static Mutex<VecDeque<PendingSubmission>> {
+    static PENDING: OnceLock<Mutex<VecDeque<PendingSubmission>>> = OnceLock::new();
+    PENDING.get_or_init(Default::default)
+}
+
+/// Queue timing batches behind `(fence, value)` and process any prior
+/// submissions whose GPU fence has completed.
+pub(crate) fn submit(fence: ID3D12Fence, value: u64, batches: Vec<Batch>) {
+    if !batches.is_empty() {
+        let mut queue = pending().lock().unwrap_or_else(|e| e.into_inner());
+        queue.push_back(PendingSubmission { fence, value, batches });
+    }
+    reap();
+}
+
+/// Collect timing batches for all GPU submissions whose fences have completed.
+pub(crate) fn reap() {
+    let mut ready = Vec::new();
+    {
+        let mut queue = pending().lock().unwrap_or_else(|e| e.into_inner());
+        if queue.is_empty() {
+            return;
+        }
+        let mut remaining = VecDeque::with_capacity(queue.len());
+        while let Some(entry) = queue.pop_front() {
+            // SAFETY: `entry.fence` stays alive until popped and dropped.
+            let done = unsafe { entry.fence.GetCompletedValue() };
+            if done == u64::MAX {
+                // Device was removed; discard unread timestamps.
+                continue;
+            }
+            if done >= entry.value {
+                ready.extend(entry.batches);
+            } else {
+                remaining.push_back(entry);
+            }
+        }
+        *queue = remaining;
+    }
+    for batch in ready {
+        batch.collect();
+    }
+}
+
+fn accumulate(totals: &mut Totals, labels: &[Arc<str>], stamps: &[u64], frequency: u64) {
+    totals.frequency = frequency;
+    for (label, pair) in labels.iter().zip(stamps.chunks_exact(2)) {
+        let ticks = pair[1].saturating_sub(pair[0]);
+        let entry = totals.by_label.entry(label.clone()).or_default();
+        entry.0 += 1;
+        entry.1 += ticks;
+        totals.window_ticks += ticks;
+    }
+}
+
+fn format_window(totals: &Totals, seconds: f64) -> Vec<String> {
+    let us = |ticks: u64| ticks.saturating_mul(1_000_000) / totals.frequency;
+    let mut lines = Vec::with_capacity(1 + totals.by_label.len().min(TOP));
+    lines.push(format!(
+        "gpu timing window={seconds:.1}s timed_us={} timed_us_per_s={:.0} pipelines={}",
+        us(totals.window_ticks),
+        us(totals.window_ticks) as f64 / seconds,
+        totals.by_label.len()
+    ));
+    let mut ranked: Vec<_> = totals.by_label.iter().collect();
+    ranked.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.1.1));
+    for (label, &(calls, ticks)) in ranked.into_iter().take(TOP) {
+        lines.push(format!(
+            "gpu pso {label} calls={calls} total_us={} mean_us={}",
+            us(ticks),
+            us(ticks) / calls.max(1)
+        ));
+    }
+    lines
+}
+
+fn report(totals: &mut Totals, now: Instant) {
+    let start = *totals.window_start.get_or_insert(now);
+    if now.duration_since(start).as_secs() < REPORT_SECONDS || totals.frequency == 0 {
+        return;
+    }
+    let seconds = now.duration_since(start).as_secs_f64();
+    for line in format_window(totals, seconds) {
+        crate::diagnostics::log(&line);
+    }
+    totals.by_label.clear();
+    totals.window_ticks = 0;
+    totals.window_start = Some(now);
+}
+
+#[cfg(test)]
+#[path = "tests/gpu_timing.rs"]
+mod tests;

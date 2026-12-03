@@ -1,0 +1,76 @@
+{
+ "schema": 1,
+ "date_utc": "2026-11-29",
+ "title": "ProjectScarlett",
+ "package_version": "1.0.2.1",
+ "executable_sha256": "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993",
+ "host": {
+  "gpu": "GeForce RTX 3080 Ti",
+  "gpu_memory_mib": 12288,
+  "driver": "620.73.04",
+  "backend": "GE-Proton11-14",
+  "os": "Bazzite",
+  "memory_gib": 93,
+  "swap": "23 GiB zram, no disk swap"
+ },
+ "launch": {
+  "network": "disabled",
+  "memory_limit": "none",
+  "environment": {
+   "TUXBOX_SCARLETT_SEED_PACK": "1",
+   "TUXBOX_LARGE_COMPILES": "6",
+   "TUXBOX_TRACE_PRESENT": "600",
+   "TUXBOX_TRACE_GPU_FAULT": "1",
+   "TUXBOX_LOG": "1",
+   "TUXBOX_SUBMIT_PROFILE": "1"
+  },
+  "shader_preparation": "the seed pack was translated during the run, after a restart of the same launch; most of the vkd3d-proton pipeline cache came from earlier launches",
+  "source": "033c9e1, #450 on top of 28717263",
+  "provider_sha256": "3a8299535f9161ad110f2cbbc965f3e4464b9bee0dd20c33cd480e3b6298811a",
+  "log_sha256": "6de63794d1e8cfb012a903de50f5186d13a62ed2d60fff62ce7356c5ad7864e7",
+  "bvh_builder": "the package's own XboxBvhBuilder.dll, not TuxBox's; its 24 compute pipelines failed to compile"
+ },
+ "title_crash_report": {
+  "sha256": "6dd359ebdfccad6e119c598fcd3faa881b25a67bb7533c66cbb9cd87226fbae9",
+  "game_state": "Game Running",
+  "running_time": "1h:58m:48s",
+  "frame": 28058,
+  "streaming_script": "fbk_stry000_FBK_STRY000_INTRO",
+  "streaming_state": "Prestream",
+  "unsignaled_cross_queue_barrier": true
+ },
+ "result": {
+  "reached": "Game Running, with the opening scene prestreaming behind the loading art; the world was not seen drawn",
+  "screen_from_present_samples": "fully lit frames whose colours drift slowly, matching the loading art",
+  "presents_per_10s_before_the_end": "13 to 15",
+  "presents_per_10s_at_the_end": "2 to 3, in 11 to 16 s windows",
+  "exit_code": 5,
+  "seconds": 7150.1,
+  "end": "access violation in the title's code after it continued past a recoverable assert and returned early from another (RVA 0x51d251e)",
+  "kernel_fault": "none",
+  "crash_cause_established": false,
+  "gpu_fault_trace": "enabled; no fault, so nothing was reported"
+ },
+ "submit_profile_last_window": {
+  "seconds": 6.4,
+  "placement_publication_ms": 5817.1,
+  "placement_publication_mib": 3844.5,
+  "placement_readback_mib": 3778.2
+ },
+ "provider_memory_log_near_end_mib": {
+  "card_used": 7595,
+  "card_budget": 7919,
+  "adapter_system_memory": 12703,
+  "title_physical_pages": 7131,
+  "process_commit": 22626
+ },
+ "not_verified": [
+  "anything drawn in the world",
+  "image correctness",
+  "input and audio",
+  "frame times in the world",
+  "what the unsignaled cross-queue barrier was waiting for",
+  "the run with TuxBox's XboxBvhBuilder.dll",
+  "any AMD card"
+ ]
+}

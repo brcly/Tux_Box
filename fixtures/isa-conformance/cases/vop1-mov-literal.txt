@@ -1,0 +1,4 @@
+# stage: CS
+# compare: registers
+v_mov_b32 v1, 0x12345678
+s_endpgm

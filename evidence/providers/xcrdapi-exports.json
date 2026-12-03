@@ -1,0 +1,142 @@
+{
+  "schema": 1,
+  "date_utc": "2026-11-29",
+  "host": "Linux",
+  "machine": "x86_64",
+  "library": "xcrdapi.dll",
+  "provider_source": "runtime/xcrdapi",
+  "guest_source": "runtime/xcrdapi/guest.cpp",
+  "provider_sha256": "68b1be1763d2a55d70bc948371c2d42a1f18d87f8b7336bf06f025fa984fbc18",
+  "guest_sha256": "3c72eed24a2fc08a501c6d31047a39009ff667000c366c2bbd5960b8410c5ba9",
+  "scope": "The XCRDAPI export surface this provider declares, and the DirectStorage factory and queue extensions it answers beside it.",
+  "exports": {
+    "DStorageGetFactory": 1,
+    "DStorageGetMappedControlPage": 2,
+    "XCrdBuildPath": 3,
+    "XCrdCloseAdapter": 4,
+    "XCrdFindStorageDevice": 5,
+    "XCrdFreeDevicePathBuffer": 6,
+    "XCrdHasInternalDeviceId": 7,
+    "XCrdIsInternalStorageDevice": 8,
+    "XCrdMount": 9,
+    "XCrdMountContentType": 10,
+    "XCrdOpenAdapter": 11,
+    "XCrdParsePath": 12,
+    "XCrdQueryCrdInformation": 13,
+    "XCrdQueryDevicePath": 14,
+    "XCrdQueryWriteStats": 15,
+    "XCrdQueryXvdInformation": 16,
+    "XCrdStreamingQueryInformationByPath": 17,
+    "XCrdStreamingQueryRegionInformationByPath": 18,
+    "XCrdStreamingQueryRegionSpecifiersByPath": 19,
+    "XCrdStreamingQueueQueryRegionListByPath": 20,
+    "XCrdUnmount": 21,
+    "XCrdUnmountByPath": 22
+  },
+  "interfaces": {
+    "IFactory1": "c74c2a5b-1e43-46a5-a224-9116358e1118",
+    "IFactory2": "62959d11-d45f-4884-a0a3-f7862ea243ae",
+    "IQueue1": "3c02cb0c-c050-4195-99a1-a1ce94ba33c5",
+    "IQueue2": "3af5c948-6297-426c-bffc-8f18959fb87b"
+  },
+  "requests": {
+    "description": "Argument shapes this provider declares for its XCRD entry points. Each one fails where TuxBox has nothing to answer with.",
+    "calls": [
+      {
+        "symbol": "XCrdOpenAdapter",
+        "shape": "(void** adapter); clears the slot and returns E_NOTIMPL"
+      },
+      {
+        "symbol": "XCrdCloseAdapter",
+        "shape": "(adapter); returns E_NOTIMPL"
+      },
+      {
+        "symbol": "XCrdFindStorageDevice",
+        "shape": "(adapter, 16-byte id, u32* out); clears the count and returns E_NOTIMPL"
+      },
+      {
+        "symbol": "XCrdBuildPath",
+        "shape": "(void** path, u32 device, wide path, 0); clears the slot and returns E_NOTIMPL"
+      },
+      {
+        "symbol": "XCrdMount",
+        "shape": "(void** mount, adapter, wide path, 0x40); clears the slot and returns E_NOTIMPL"
+      },
+      {
+        "symbol": "XCrdMountContentType",
+        "shape": "(void** mount, adapter, wide path, 0x22, u32); clears the slot and returns E_NOTIMPL"
+      },
+      {
+        "symbol": "XCrdUnmount",
+        "shape": "(adapter, mount); returns E_NOTIMPL"
+      },
+      {
+        "symbol": "XCrdUnmountByPath",
+        "shape": "(adapter, wide path); returns E_NOTIMPL"
+      },
+      {
+        "symbol": "XCrdQueryDevicePath",
+        "shape": "(void** path, mount); clears the slot and returns E_NOTIMPL"
+      },
+      {
+        "symbol": "XCrdFreeDevicePathBuffer",
+        "shape": "(buffer or null); null returns S_OK"
+      },
+      {
+        "symbol": "XCrdQueryXvdInformation",
+        "shape": "(adapter, wide path, u32 class, buffer, u32 size); returns E_NOTIMPL"
+      },
+      {
+        "symbol": "XCrdQueryCrdInformation",
+        "shape": "(adapter, u32 device, u32 class, buffer, u32 size); returns E_NOTIMPL"
+      },
+      {
+        "symbol": "XCrdQueryWriteStats",
+        "shape": "(handle, 0, 32-byte buffer); returns E_NOTIMPL"
+      },
+      {
+        "symbol": "XCrdIsInternalStorageDevice",
+        "shape": "(16-byte id, u32* out); clears the count and returns FALSE"
+      },
+      {
+        "symbol": "XCrdHasInternalDeviceId",
+        "shape": "(u32 device, 0); returns FALSE"
+      },
+      {
+        "symbol": "XCrdParsePath",
+        "shape": "(wide path, record); returns E_NOTIMPL"
+      },
+      {
+        "symbol": "XCrdStreamingQueryInformationByPath",
+        "shape": "(record, object, wide path, 0); returns E_NOTIMPL"
+      },
+      {
+        "symbol": "XCrdStreamingQueueQueryRegionListByPath",
+        "shape": "(region buffer, u32* count, adapter, wide path, u32, 0); clears the count and returns E_NOTIMPL"
+      },
+      {
+        "symbol": "XCrdStreamingQueryRegionInformationByPath",
+        "shape": "(0x30-byte records, adapter, wide path, u32, u32* written); clears the count and returns E_NOTIMPL"
+      },
+      {
+        "symbol": "XCrdStreamingQueryRegionSpecifiersByPath",
+        "shape": "(0x188-byte records, u32* written, adapter, wide path, u32); clears the count and returns E_NOTIMPL"
+      },
+      {
+        "symbol": "DStorageGetMappedControlPage",
+        "shape": "(void** page); clears the slot and returns E_NOTIMPL"
+      }
+    ]
+  },
+  "checks": [
+    "python -m unittest tests.test_xcrdapi_abi: the .def exports every entry point and ordinal the fixture records, the built provider exports the same set, and src/abi.rs declares each interface identity with the sizes and request offsets the fixture pins.",
+    "python tuxbox.py verify --only xcrdapi --backend wine: the guest resolves all 21 exported entry points with GetProcAddress before DllMain, the factory and queue answer the extension identities, and the read and decode receipts still pass (receipt xcrd=21).",
+    "python tuxbox.py check --no-gpu: all code checks passed"
+  ],
+  "limitations": [
+    "TuxBox exposes no XCRD device, so XCrdIsInternalStorageDevice and XCrdHasInternalDeviceId report FALSE.",
+    "XCrdBuildPath, XCrdMount, XCrdMountContentType, XCrdQueryDevicePath and XCrdParsePath return E_NOTIMPL and clear their output pointer, so a caller takes its failure path instead of a handle that was never opened.",
+    "XCrdQueryXvdInformation, XCrdQueryCrdInformation, XCrdQueryWriteStats and the four XCrdStreaming* queries return E_NOTIMPL. The records they would fill are not described by any implementation in this tree and are left untouched.",
+    "DStorageGetMappedControlPage returns E_NOTIMPL with a null output; the memory provider reads no field of a page it did not receive."
+  ]
+}

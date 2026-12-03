@@ -1,0 +1,68 @@
+use super::boundaries;
+
+#[test]
+fn raw_and_image_writes_reach_the_next_user_and_preserve_the_last_raw_write() {
+    #[derive(Clone, Copy)]
+    enum Transfer {
+        Gather,
+        Scatter,
+    }
+    use Transfer::{Gather, Scatter};
+    let phases: &[(&[Transfer], &[Transfer])] =
+        &[(&[], &[]), (&[Gather], &[Scatter]), (&[], &[]), (&[Gather], &[]), (&[], &[])];
+    let schedule: Vec<_> = boundaries(phases.iter().copied()).collect();
+    let (mut backing, mut image) = (17, 0);
+    for index in 0..=phases.len() {
+        for (_, copy) in schedule.iter().filter(|(at, _)| *at == index) {
+            match copy {
+                Gather => image = backing,
+                Scatter => backing = image,
+            }
+        }
+        match index {
+            0 => backing = 31,
+            1 => {
+                assert_eq!(image, 31);
+                image = 43;
+            }
+            2 => {
+                assert_eq!(backing, 43);
+                backing = 59;
+            }
+            3 => assert_eq!(image, 59),
+            4 => backing = 73,
+            _ => {}
+        }
+    }
+    assert_eq!(backing, 73);
+}
+
+#[test]
+fn single_command_proof_is_lost_after_any_additional_work_in_either_order() {
+    use super::PhaseCommand;
+    let work = PhaseCommand::default().record(|| PhaseCommand::SingleDispatch);
+    assert!(matches!(work, PhaseCommand::SingleDispatch));
+    assert!(matches!(work.record(|| unreachable!()), PhaseCommand::Other));
+    let work = PhaseCommand::Other;
+    assert!(matches!(work.record(|| PhaseCommand::SingleDraw(Default::default())), PhaseCommand::Other));
+    let work = PhaseCommand::SingleDraw(Default::default());
+    assert!(matches!(work.record(|| PhaseCommand::Other), PhaseCommand::Other));
+}
+
+#[test]
+fn one_invocation_can_consume_the_gathered_texel_before_a_sparse_store() {
+    use super::{PhaseCommand::*, ordered_inside, remapped::Overlap::*};
+    assert!(ordered_inside(&SingleDispatch, QueueBacked, false, |_| unreachable!()).unwrap());
+    assert!(!ordered_inside(&SingleDispatch, QueueBacked, true, |_| unreachable!()).unwrap());
+    assert!(!ordered_inside(&Other, QueueBacked, false, |_| unreachable!()).unwrap());
+    assert!(!ordered_inside(&SingleDispatch, FixedOrMirroredBuffer, false, |_| unreachable!()).unwrap());
+}
+
+#[test]
+fn one_primitive_requires_every_non_ia_access_to_be_independent() {
+    use super::{PhaseCommand::*, ordered_inside, remapped::Overlap::*};
+    let draw = SingleDraw(Default::default());
+    assert!(ordered_inside(&draw, QueueBacked, true, |_| Ok(true)).unwrap());
+    assert!(!ordered_inside(&draw, QueueBacked, true, |_| Ok(false)).unwrap());
+    assert!(!ordered_inside(&draw, FixedOrMirroredBuffer, true, |_| unreachable!()).unwrap());
+}

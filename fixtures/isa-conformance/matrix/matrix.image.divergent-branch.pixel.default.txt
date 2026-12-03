@@ -1,0 +1,10 @@
+# stage: PS
+# compare: registers
+s_mov_b64 exec, 0x0000000f
+s_cbranch_execz Ldivide
+image_load v1, v[2:3], s[0:7] dmask:0x1 dim:2d
+image_gather4_lz v[1:4], v[5:6], s[0:7], s[8:11] dmask:0x1 dim:2d
+Ldivide:
+s_mov_b64 exec, -1
+exp mrt0, v1, v2, v3, v4 done
+s_endpgm

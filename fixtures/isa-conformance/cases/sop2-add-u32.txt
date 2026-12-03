@@ -1,0 +1,4 @@
+# stage: CS
+# compare: registers
+s_add_u32 s0, s1, 0x10
+s_endpgm

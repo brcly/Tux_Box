@@ -1,0 +1,6 @@
+# stage: CS
+# compare: registers
+s_mov_b64 exec, 0xffff0000
+v_pk_add_f16 v1, v2, v3 clamp
+s_mov_b64 exec, -1
+s_endpgm

@@ -1,0 +1,22 @@
+[package]
+name = "tuxbox-xshader"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license = "Apache-2.0"
+description = "Translate Xbox Series shader programs for the TuxBox host shader cache"
+
+[features]
+default = ["legacy-hlsl"]
+legacy-hlsl = []
+
+[[bin]]
+name = "xshader"
+path = "src/main.rs"
+
+[dependencies]
+tuxbox-dxbc = { path = "../../runtime/dxbc", features = ["native-bindings"] }
+tuxbox-dxil = { path = "../dxil" }
+
+[lints]
+workspace = true

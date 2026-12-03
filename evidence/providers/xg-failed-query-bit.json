@@ -1,0 +1,28 @@
+{
+  "scope": "XGCreateTextureComputer (ordinal 11) address query (slot 6) on a color texture: the caller's bit output when the query fails. The same xg-library guest ran with the supplied 26100 Xbox XG DLL and with the TuxBox provider in separate directories of one GE-Proton prefix.",
+  "subset": "A temporary --sweepx mode of runtime/xg/library_control.cpp queried plane 0, 1 and 2 with sample 0 and 1 on a 1024 x 513, eight-slice, one-mip format 2 texture with flags 1, 0xc00001 and 4, after initialising the bit output to 0xffffffff.",
+  "rule": "A query with an invalid plane or sample returns UINT64_MAX and leaves the caller's bit output untouched. The successful path writes zero to it, and the metadata path writes its own bit index. The same applies to the depth planes and to multisample color, where an out-of-range sample returns before the bit is written.",
+  "host": "1795427215 GE-Proton11-14",
+  "guest_sha256": "fd23c293cb7c73d503766558a18cd9d338517ec56a4509f69d397a050e0da29a",
+  "guest_source_sha256": "17b9e84218f09a73fd07e4960eb327ee125a2bc11feeedcfadaafa437d056b42",
+  "xmem_sha256": "e428c47ebf57ebba130fd40f6ba1603eb5007ca45e38ab29e078fe9c3bc75dc6",
+  "reference_sha256": "0fe518ba8db31340770dde5079978a98da0ca410112a06b06262cbb44532345f",
+  "provider_sha256": "bcf21a1447717d0b0c2c6bf4a669b34c9e49bcd1e1bb552abdaec0712be66b3c",
+  "failed_queries": [
+    {"flags": "0x1", "plane": 0, "sample": 1, "address": "0xffffffffffffffff", "bit": "0xffffffff"},
+    {"flags": "0x1", "plane": 1, "sample": 0, "address": "0xffffffffffffffff", "bit": "0xffffffff"},
+    {"flags": "0x1", "plane": 1, "sample": 1, "address": "0xffffffffffffffff", "bit": "0xffffffff"},
+    {"flags": "0x1", "plane": 2, "sample": 0, "address": "0xffffffffffffffff", "bit": "0xffffffff"},
+    {"flags": "0xc00001", "plane": 2, "sample": 1, "address": "0xffffffffffffffff", "bit": "0xffffffff"},
+    {"flags": "0x4", "plane": 1, "sample": 0, "address": "0xffffffffffffffff", "bit": "0xffffffff"}
+  ],
+  "receipt": {
+    "guest_receipt": "xg-library PASS depth=516 descriptors=375 lock=recursive+factory copies=bidirectional depth_surfaces=16 typed_images=880 map_targets=1474 msaa_depth=384",
+    "differing_bytes_before": 16,
+    "differing_bytes_after": 0,
+    "provider_hash_before": "1a1b5185d8fff27c",
+    "provider_hash_after": "0x91c28273c3161610",
+    "target_hash": "0x91c28273c3161610",
+    "remaining": "The full library dump now matches the supplied 26100 DLL byte for byte, and the xg-provider suite passes."
+  }
+}

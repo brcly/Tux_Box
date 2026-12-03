@@ -1,0 +1,286 @@
+//! Which title memory the GPU may have written.
+//!
+//! A buffer the title places in its own memory is imported as a host pointer,
+//! and the GPU writes it with no CPU store, which no OS write watch sees. A
+//! placed texture over pages under such an import is therefore checked on the
+//! provider's own records. Every import of title memory is made by
+//! `heap::import_buffer_with_heap`, which notes the buffer's range here for
+//! as long as the import lives, and every command that can write memory
+//! leaves a record in its list's `WrittenRanges`.
+//!
+//! Those records were made for label waits and do not always name the buffer
+//! written, so each import says how far they can be trusted for it
+//! ([`Reach`]):
+//!
+//! - A draw, a dispatch or a ray-tracing command records only that it may
+//!   write something. Such a command writes a buffer through an
+//!   unordered-access view, which the buffer's flags must allow. A batch with
+//!   such a record is taken to write every imported buffer that allows it.
+//! - A copy into a buffer records the destination's guest range when its
+//!   proxy knows its guest address, which a buffer placed with a layout
+//!   (slot 133) does. A buffer placed without one (slot 44) does not: a copy
+//!   into it records an unknown write, or a range at the host's address. A
+//!   batch with any record at all is taken to write every such buffer.
+//!
+//! `WrittenRanges` keeps the ranges it was given even when an unknown write
+//! is recorded beside them. Should it lose some (it holds a bounded number),
+//! the batch is taken to write every imported buffer.
+//!
+//! Either way only bytes count: a texture that shares 64 KiB pages with an
+//! imported buffer, and so its hold, but none of its bytes, is not touched.
+//!
+//! A batch's writes happen when the GPU gets to them. They stay in flight
+//! until the batch's fence completes, and a texture they overlap is checked on
+//! every refresh until then, and once more after: a completion is given the
+//! next value of a counter when a refresh first sees it, and each texture
+//! remembers the counter at its last check. A check that began before a
+//! completion was seen has a lower value and is repeated.
+use core::ops::Range;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, Weak};
+use windows::Win32::Graphics::Direct3D12::ID3D12Fence;
+
+/// Finished batches remembered. A texture not checked since an older one is
+/// taken as written.
+const FINISHED: usize = 64;
+
+/// Which recorded writes can reach an imported buffer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(in super::super) enum Reach {
+    /// Only writes that name its guest range.
+    Named,
+    /// Those, and any write through a view nobody resolved.
+    Unordered,
+    /// Any recorded write: copies into it do not name its guest range.
+    Unnamed,
+}
+
+struct Batch {
+    ranges: Vec<Range<u64>>,
+    /// A command of the batch may have written through a view nobody
+    /// resolved.
+    unknown: bool,
+    /// `ranges` is incomplete.
+    lost: bool,
+    /// What `fence` reaches when the batch is done. `None` once seen done.
+    fence: Option<(ID3D12Fence, u64)>,
+    /// The counter value given when a refresh saw the batch done.
+    done: u64,
+}
+
+// SAFETY: D3D12 fences are free-threaded.
+unsafe impl Send for Batch {}
+
+#[derive(Default)]
+struct Writes {
+    counter: u64,
+    in_flight: Vec<Batch>,
+    finished: VecDeque<Batch>,
+    /// Batches that finished at or below this were forgotten.
+    forgotten: u64,
+    /// Imported buffers a write that names no range can reach, while their
+    /// import lives.
+    writable: Vec<(Range<u64>, Reach, Weak<dyn Send + Sync>)>,
+    /// `writable` as sorted, disjoint ranges per reach, rebuilt when `stale`.
+    unnamed: Vec<Range<u64>>,
+    unordered: Vec<Range<u64>>,
+    named: Vec<Range<u64>>,
+    stale: bool,
+}
+
+#[cfg(not(test))]
+static WRITES: Mutex<Option<Writes>> = Mutex::new(None);
+
+// Each test thread has a record of its own: tests that submit real batches
+// run beside the ones that stage writes here.
+#[cfg(test)]
+thread_local! {
+    static WRITES: Mutex<Option<Writes>> = const { Mutex::new(None) };
+}
+
+/// Runs `f` on the record.
+fn with<R>(f: impl FnOnce(&mut Option<Writes>) -> R) -> R {
+    #[cfg(not(test))]
+    return f(&mut WRITES.lock().unwrap_or_else(|e| e.into_inner()));
+    #[cfg(test)]
+    WRITES.with(|writes| f(&mut writes.lock().unwrap_or_else(|e| e.into_inner())))
+}
+
+fn overlaps(a: &Range<u64>, b: &Range<u64>) -> bool {
+    a.start < b.end && b.start < a.end
+}
+
+fn merged(mut ranges: Vec<Range<u64>>) -> Vec<Range<u64>> {
+    ranges.sort_unstable_by_key(|range| range.start);
+    let mut merged: Vec<Range<u64>> = Vec::new();
+    for range in ranges {
+        match merged.last_mut() {
+            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+            _ => merged.push(range),
+        }
+    }
+    merged
+}
+
+fn any_overlaps(merged: &[Range<u64>], range: &Range<u64>) -> bool {
+    let after = merged.partition_point(|other| other.end <= range.start);
+    merged.get(after).is_some_and(|other| other.start < range.end)
+}
+
+impl Writes {
+    fn merge(&mut self) {
+        self.writable.retain(|(_, _, import)| import.strong_count() != 0);
+        let of = |reach| self.writable.iter().filter(|entry| entry.1 == reach).map(|entry| entry.0.clone()).collect();
+        self.unnamed = merged(of(Reach::Unnamed));
+        self.unordered = merged(of(Reach::Unordered));
+        self.named = merged(of(Reach::Named));
+        self.stale = false;
+    }
+
+    fn wrote(&self, batch: &Batch, range: &Range<u64>) -> bool {
+        batch.ranges.iter().any(|written| overlaps(written, range))
+            || any_overlaps(&self.unnamed, range)
+            || (batch.unknown || batch.lost) && any_overlaps(&self.unordered, range)
+            || batch.lost && any_overlaps(&self.named, range)
+    }
+}
+
+/// Whether a live import covers any of `range`: the GPU can then read or
+/// write title memory there without a CPU access.
+pub(super) fn any_import_overlaps(range: &Range<u64>) -> bool {
+    let mut found = false;
+    with(|writes| {
+        if let Some(writes) = writes.as_ref() {
+            found = writes.writable.iter().any(|(r, _, import)| import.strong_count() != 0 && overlaps(r, range));
+        }
+    });
+    found
+}
+
+/// Notes an imported buffer at `range`, which the GPU can write for as long
+/// as `import` lives.
+pub(in super::super) fn writable<T: Send + Sync + 'static>(range: Range<u64>, reach: Reach, import: &Arc<T>) {
+    with(|writes| {
+        let writes = writes.get_or_insert_default();
+        if writes.writable.len() >= 4096 && !writes.stale {
+            // Drop the imports that have gone before the list grows further.
+            writes.merge();
+        }
+        let owner = Arc::downgrade(import);
+        writes.writable.push((range, reach, owner));
+        writes.stale = true;
+    })
+}
+
+/// Notes a submitted batch with write records: the `ranges` they name, which
+/// are incomplete when `lost`, and whether one was `unknown`. The writes are
+/// done when `fence` reaches `value`.
+pub(crate) fn submitted(ranges: &[Range<u64>], lost: bool, unknown: bool, fence: &ID3D12Fence, value: u64) {
+    with(|writes| {
+        let writes = writes.get_or_insert_default();
+        writes.in_flight.push(Batch {
+            ranges: ranges.to_vec(),
+            unknown,
+            lost,
+            fence: Some((fence.clone(), value)),
+            done: 0,
+        });
+    })
+}
+
+/// Starts a refresh: batches whose fence has completed are finished from here
+/// on. Returns the counter for `Seen`.
+pub(super) fn begin() -> u64 {
+    with(|writes| {
+        let Some(writes) = writes.as_mut() else { return 0 };
+        if writes.stale {
+            writes.merge();
+        }
+        let mut index = 0;
+        while index < writes.in_flight.len() {
+            let batch = &writes.in_flight[index];
+            let done = match &batch.fence {
+                // A lost device reports `u64::MAX`.
+                // SAFETY: the fence is a live COM object.
+                Some((fence, value)) => (unsafe { fence.GetCompletedValue() }) >= *value,
+                // A test's batch, until the test ends it.
+                None => batch.done != u64::MAX,
+            };
+            if !done {
+                index += 1;
+                continue;
+            }
+            let mut batch = writes.in_flight.swap_remove(index);
+            writes.counter += 1;
+            batch.done = writes.counter;
+            batch.fence = None;
+            writes.finished.push_back(batch);
+            if writes.finished.len() > FINISHED
+                && let Some(old) = writes.finished.pop_front()
+            {
+                writes.forgotten = old.done;
+            }
+        }
+        writes.counter
+    })
+}
+
+/// Whether the GPU may have written `range` since a check that began at
+/// counter `seen`, or may yet: a batch in flight, or one that finished later.
+pub(super) fn written_since(range: &Range<u64>, seen: u64) -> bool {
+    with(|writes| {
+        let Some(writes) = writes.as_ref() else { return false };
+        seen < writes.forgotten
+            || writes.in_flight.iter().any(|batch| writes.wrote(batch, range))
+            || writes
+                .finished
+                .iter()
+                .rev()
+                .take_while(|batch| batch.done > seen)
+                .any(|batch| writes.wrote(batch, range))
+    })
+}
+
+/// Pending buffer stores can reach a remapped texture through another VA.
+pub(super) fn completed() -> bool {
+    begin();
+    with(|writes| writes.as_ref().is_none_or(|writes| writes.in_flight.is_empty()))
+}
+
+#[cfg(test)]
+pub(super) fn reset() {
+    with(|writes| *writes = None);
+}
+
+/// A batch in flight with no fence to wait for, which `finish` ends.
+#[cfg(test)]
+pub(super) fn submitted_for_test(ranges: &[Range<u64>], unknown: bool) {
+    with(|writes| {
+        let writes = writes.get_or_insert_default();
+        writes.in_flight.push(Batch { ranges: ranges.to_vec(), unknown, lost: false, fence: None, done: u64::MAX });
+    })
+}
+
+/// The test batches are done at the next `begin`.
+#[cfg(test)]
+pub(super) fn finish() {
+    with(|writes| {
+        for batch in &mut writes.get_or_insert_default().in_flight {
+            batch.done = 0;
+        }
+    })
+}
+
+#[cfg(test)]
+pub(super) fn writable_for_test(range: Range<u64>, reach: Reach) {
+    with(|writes| {
+        let writes = writes.get_or_insert_default();
+        let list = match reach {
+            Reach::Unnamed => &mut writes.unnamed,
+            Reach::Unordered => &mut writes.unordered,
+            Reach::Named => &mut writes.named,
+        };
+        list.push(range);
+        list.sort_unstable_by_key(|range| range.start);
+    })
+}

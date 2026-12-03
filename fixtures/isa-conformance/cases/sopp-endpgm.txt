@@ -1,0 +1,3 @@
+# stage: CS
+# compare: registers
+s_endpgm

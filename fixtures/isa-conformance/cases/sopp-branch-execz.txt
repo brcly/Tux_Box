@@ -1,0 +1,6 @@
+# stage: CS
+# compare: registers
+s_cbranch_execz Lskip
+s_mov_b32 s0, 1
+Lskip:
+s_endpgm

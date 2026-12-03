@@ -1,0 +1,8 @@
+# stage: CS
+# compare: mnemonic
+s_mov_b64 exec, 0x0000000f
+s_cbranch_execz Ldivide
+v_readlane_b32 s0, v1, s2
+Ldivide:
+s_mov_b64 exec, -1
+s_endpgm
