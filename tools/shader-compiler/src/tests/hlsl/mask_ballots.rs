@@ -395,6 +395,25 @@ fn whole_wave64(body: u32, tail: &[u32]) -> ShaderExtract {
 }
 
 #[test]
+fn a_narrow_host_does_not_count_one_lane_where_the_two_lane_form_cannot_run() {
+    // v_mov_b32 v1, exec_lo reads EXEC as a value, which the two-lane form refuses.
+    let exec_value = [0x7e02_027e];
+    // s_bcnt1_i32_b64 s20, vcc: the count needs the whole wave's VCC.
+    let counted = whole_wave64(0xbe94_106a, &exec_value);
+    assert_eq!(translate(&counted).unwrap().required_wave_size, Some(64));
+    let narrow = crate::hlsl::translate_for_wave32_host(&counted);
+    assert_eq!(
+        narrow.map(|s| s.hlsl).unwrap_err(),
+        "paired wave64: v_mov_b32 reads EXEC as a value [v_mov_b32 @ 0x14]"
+    );
+    // s_cbranch_vccz +1: a lane that only branches on the mask keeps its own decision.
+    let branched = whole_wave64(0xbf86_0001, &exec_value);
+    assert_eq!(translate(&branched).unwrap().required_wave_size, Some(64));
+    let narrow = crate::hlsl::translate_for_wave32_host(&branched).unwrap();
+    assert_eq!(narrow.required_wave_size, None, "{}", narrow.hlsl);
+}
+
+#[test]
 fn a_count_is_refused_where_another_wave_operation_needs_another_width() {
     // ds_bpermute_b32 v11, v0, v1 needs 32-lane waves; the count of VCC needs 64.
     let bpermute = [0xdacc_0000, 0x0b00_0100, 0xbf8c_c07f];

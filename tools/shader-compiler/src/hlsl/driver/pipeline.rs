@@ -36,7 +36,7 @@ pub fn translate_for_wave32_host(ex: &ShaderExtract) -> Result<Translated, Strin
     });
     paired.or_else(|error| {
         // Whole lane masks need the guest's wave width. Where the paired form cannot run
-        // the program, a narrow host keeps the translation it had without them.
+        // the program, a narrow host keeps each lane's branch on a mask, but not a count.
         match mask_ballots::without(|| translate(ex)) {
             Ok(narrow) if narrow.required_wave_size != Some(64) => Ok(narrow),
             _ => Err(error),
@@ -615,9 +615,8 @@ pub(super) fn prepare_stage<'a>(
         && em.fspx_wave.is_none()
         && !hair_multisample
         && !resolve_wave32
-        && !mask_ballots::off()
     {
-        em.mask_ballots = mask_ballots::find(&em.insns, fspx_wave32);
+        em.mask_ballots = mask_ballots::find_unless_off(&em.insns, fspx_wave32)?;
     }
     // Lane-spill slots beyond the tracked range are function-scope temporaries.
     for ins in &em.insns {
