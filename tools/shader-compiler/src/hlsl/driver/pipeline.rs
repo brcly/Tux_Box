@@ -743,15 +743,20 @@ pub(super) fn prepare_stage<'a>(
         *lane_read_failed = true;
         return Err("conflicting wave widths for Wave32 lane read".into());
     }
-    let required_wave_size = required_wave_size.or((uses_quad_add
-        && em.straight_pixel_quad.is_none()
-        && (!em.pixel_wave || em.insns.iter().any(is_row_move))
-        || uses_bpermute
+    // A quad, row or DPP8 exchange stays within 16 lanes, and a backward permute within
+    // a 32-lane half of the console wave: each runs alike in host waves of either width.
+    // A count of the guest's whole mask picks the width (see `ds_bpermute_b32`).
+    let local_exchange =
+        uses_quad_add && em.straight_pixel_quad.is_none() && (!em.pixel_wave || em.insns.iter().any(is_row_move))
+            || uses_bpermute;
+    let counted = em.mask_ballots.as_ref().filter(|b| !b.uses.is_empty()).map(|b| b.width);
+    let required_wave_size = required_wave_size.or((em.insns.iter().any(|i| i.mnemonic == "ds_permute_b32")
         || group_extrema
         || wave32_readlane
         || wave32_mbcnt_mask
         || lockstep::for_lane_reads())
     .then_some(32));
+    let required_wave_size = required_wave_size.or(local_exchange.then(|| counted.unwrap_or(32)));
     // A ballot or minimum over active invocations also works in the final
     // partial subgroup. Keep the full-wave requirement for every other user.
     let partial_election = required_wave_size.is_none() && election == Some(ElectionLowering::Native32);

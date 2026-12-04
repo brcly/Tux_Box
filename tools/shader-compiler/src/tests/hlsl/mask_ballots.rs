@@ -413,11 +413,50 @@ fn a_narrow_host_does_not_count_one_lane_where_the_two_lane_form_cannot_run() {
     assert_eq!(narrow.required_wave_size, None, "{}", narrow.hlsl);
 }
 
+/// s_bcnt1_i32_b64 s20, vcc: the count needs the whole wave's VCC.
+const COUNT64: u32 = 0xbe94_106a;
+
+#[test]
+fn a_count_runs_in_whole_waves_beside_a_quad_exchange() {
+    // v_mov_b32_dpp v11, v6 quad_perm:[1,0,3,2] stays within four lanes, the same in a
+    // host wave of either width, so the count keeps the guest's 64 lanes.
+    let counted = whole_wave64(COUNT64, &[0x7e16_02fa, 0xff00_b106]);
+    let shader = translate(&counted).unwrap();
+    assert_eq!(shader.required_wave_size, Some(64), "{}", shader.hlsl);
+    assert!(shader.hlsl.contains("(countbits(tb_bal106) + countbits(tb_bal107))"), "{}", shader.hlsl);
+    assert!(shader.hlsl.contains("(q4lane & ~3u) | ((177u >> (2u * (q4lane & 3u))) & 3u)"), "{}", shader.hlsl);
+    // A group of 32 threads is half a console wave, which the two-lane form runs whole.
+    let mut half = counted;
+    half.psv_threads = Some([32, 1, 1]);
+    for (host, translated) in [("any", translate(&half)), ("wave32", crate::hlsl::translate_for_wave32_host(&half))] {
+        let shader = translated.unwrap();
+        assert!(shader.hlsl.contains("uint exec_lo = 0xffffffffu, exec_hi = "), "{host}: {}", shader.hlsl);
+        assert_eq!(shader.required_wave_size, Some(32), "{host}");
+    }
+}
+
+#[test]
+fn a_count_runs_in_whole_waves_beside_a_backward_permute() {
+    // ds_bpermute_b32 v11, v12, v6 reads a lane of its own 32-lane half of the
+    // console wave. In a 64-lane host wave, the half is the lane's bit 5.
+    let bpermute = [0xdacc_0000, 0x0b00_060c, 0xbf8c_c07f];
+    let counted = whole_wave64(COUNT64, &bpermute);
+    let shader = translate(&counted).unwrap();
+    assert_eq!(shader.required_wave_size, Some(64), "{}", shader.hlsl);
+    assert!(shader.hlsl.contains("(countbits(tb_bal106) + countbits(tb_bal107))"), "{}", shader.hlsl);
+    assert!(shader.hlsl.contains("(WaveGetLaneIndex() & 32u) | (((v12 + 0u) >> 2) & 31u)"), "{}", shader.hlsl);
+    // Without a count, the permute keeps its 32-lane host waves and their form.
+    let alone = whole_wave64(0xbf80_0000, &bpermute);
+    let shader = translate(&alone).unwrap();
+    assert_eq!(shader.required_wave_size, Some(32), "{}", shader.hlsl);
+    assert!(shader.hlsl.contains("WaveReadLaneAt(((exec_lo & 1u) != 0u) ? v6 : 0u, ((v12 + 0u) >> 2) & 31u)"));
+}
+
 #[test]
 fn a_count_is_refused_where_another_wave_operation_needs_another_width() {
-    // ds_bpermute_b32 v11, v0, v1 needs 32-lane waves; the count of VCC needs 64.
-    let bpermute = [0xdacc_0000, 0x0b00_0100, 0xbf8c_c07f];
-    let counted = whole_wave64(0xbe94_106a, &bpermute);
+    // ds_permute_b32 v11, v12, v6 needs 32-lane waves; the count of VCC needs 64.
+    let permute = [0xdac8_0000, 0x0b00_060c, 0xbf8c_c07f];
+    let counted = whole_wave64(COUNT64, &permute);
     for (host, translated) in
         [("any", translate(&counted)), ("wave32", crate::hlsl::translate_for_wave32_host(&counted))]
     {

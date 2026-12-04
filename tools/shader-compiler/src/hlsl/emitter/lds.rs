@@ -481,16 +481,25 @@ impl<'a> Emitter<'a> {
                 self.wv(&d.ok_or("no permute destination")?, &format!("t{t}"))
             }
             Enc::Ds if m == "ds_bpermute_b32" => {
-                if self.required_wave_size != Some(32) || ins.raw[0] & 0x3ff00 != 0 {
+                // A console wave64 permutes within each 32-lane half (RDNA ISA, DS_BPERMUTE_B32;
+                // Mesa's ACO emulates a whole-wave64 shuffle for this reason). A 64-lane host
+                // wave of the guest's own lanes, as whole-mask ballots keep, holds both halves.
+                let half = match self.required_wave_size {
+                    Some(32) => "",
+                    Some(64) if self.mask_ballots.as_ref().is_some_and(|b| b.width == 64) => {
+                        "(WaveGetLaneIndex() & 32u) | "
+                    }
+                    _ => return Err("backward permute requires a verified wave32 compute layout".into()),
+                };
+                if ins.raw[0] & 0x3ff00 != 0 {
                     return Err("backward permute requires a verified wave32 compute layout".into());
                 }
                 let t = self.tmp;
                 self.tmp += 1;
                 let (addr, data) = (r(&s[0])?, r(&s[1])?);
-                self.line(&format!(
-                    "uint t{t} = WaveReadLaneAt(((exec_lo & 1u) != 0u) ? {data} : 0u, (({addr} + {}u) >> 2) & 31u);",
-                    ins.aux.imm
-                ));
+                let lane = format!("(({addr} + {}u) >> 2) & 31u", ins.aux.imm);
+                let lane = if half.is_empty() { lane } else { format!("{half}({lane})") };
+                self.line(&format!("uint t{t} = WaveReadLaneAt(((exec_lo & 1u) != 0u) ? {data} : 0u, {lane});"));
                 self.wv(&d.ok_or("no permute destination")?, &format!("t{t}"))
             }
             Enc::Ds if m == "ds_swizzle_b32" => {
