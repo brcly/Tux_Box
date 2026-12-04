@@ -993,3 +993,7 @@ mod codegen_opt_tests;
 #[cfg(test)]
 #[path = "tests/loop_guard.rs"]
 mod loop_guard_tests;
+
+#[cfg(test)]
+#[path = "tests/hlsl/uav_barriers.rs"]
+mod uav_barrier_tests;

@@ -24,7 +24,9 @@ impl<'a> Emitter<'a> {
             Enc::Sopp if matches!(ins.mnemonic.as_str(), "s_incperflevel" | "s_decperflevel") => Ok(()),
             Enc::Sopp if ins.op == 0x10 => self.emit_sendmsg(ins),
             Enc::Sopp if ins.op == 0x0a && self.group_lds() => {
-                if self.packed.as_ref().is_some_and(|p| p.device_sync_barriers.contains(&idx)) {
+                if self.packed.as_ref().is_some_and(|p| p.device_sync_barriers.contains(&idx))
+                    || self.reads_and_writes_a_uav()
+                {
                     self.line("AllMemoryBarrierWithGroupSync();");
                 } else {
                     self.line("GroupMemoryBarrierWithGroupSync();");
@@ -97,6 +99,55 @@ impl<'a> Emitter<'a> {
             | Enc::Exp
             | Enc::Unknown => Err("unsupported encoding".into()),
         }
+    }
+
+    /// Whether the program both reads and writes one bound UAV. Its threads may
+    /// then read words that other threads of the group write, before or after
+    /// a group barrier. The console orders those accesses with its waits on the
+    /// memory counters around S_BARRIER. A D3D12 barrier over group memory alone
+    /// does not order UAV accesses (in SPIR-V its semantics name only workgroup
+    /// memory), so such a barrier must cover device memory as well.
+    /// Heap-indexed views are not compared: their reads go through an SRV.
+    fn reads_and_writes_a_uav(&self) -> bool {
+        let mut read = BTreeSet::new();
+        let mut written = BTreeSet::new();
+        for (idx, ins) in self.insns.iter().enumerate() {
+            if !matches!(ins.enc, Enc::Mubuf | Enc::Mtbuf | Enc::Mimg | Enc::Flat) {
+                continue;
+            }
+            let m = ins.mnemonic.as_str();
+            let (load, write) = (m.contains("_load"), m.contains("_store") || m.contains("_atomic"));
+            for res in self.res.get(&idx).into_iter().flatten() {
+                let uav = match *res {
+                    Res::Uav(slot, _) => (0u8, slot),
+                    Res::Buf(slot, true) => (1, slot),
+                    Res::Raw(slot, true) => (2, slot),
+                    Res::TBuf(slot, true) => (3, slot),
+                    Res::Buf(_, false)
+                    | Res::Raw(_, false)
+                    | Res::TBuf(_, false)
+                    | Res::HeapLoad(_)
+                    | Res::HeapBuffer(_)
+                    | Res::HeapRaw(_)
+                    | Res::HeapTexture(..)
+                    | Res::Cb(_)
+                    | Res::Tex(..)
+                    | Res::Samp(_)
+                    | Res::HeapSampler(_)
+                    | Res::HeapSamplerLoad(_)
+                    | Res::HeapSamplerDyn(_)
+                    | Res::CbDyn(_)
+                    | Res::CodeTbl => continue,
+                };
+                if load {
+                    read.insert(uav);
+                }
+                if write {
+                    written.insert(uav);
+                }
+            }
+        }
+        !read.is_disjoint(&written)
     }
 
     /// Scalar operations on two sources.
