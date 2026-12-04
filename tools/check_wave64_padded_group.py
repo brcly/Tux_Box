@@ -6,18 +6,22 @@ Each synthetic console program runs one 64-lane wave per group, in groups of
 v6. The wave saves EXEC, sets it to all 64 lanes, and keeps each lane's input
 only where the saved mask had the lane, so lanes past the group hold zero. It
 then counts the lanes with a nonzero value with `s_bcnt1_i32_b64` of VCC,
-restores EXEC, and every thread keeps the count. No barrier is used.
+restores EXEC, and every thread keeps the count. No barrier is used. Two more
+programs do the same and then something no one form runs with that count: one
+moves EXEC into a vector register, which the two-lane form refuses, and one
+exchanges lanes with `ds_bpermute_b32`, which needs 32-lane host waves.
 
 Each program is translated twice: as for any host, and as for a host whose
 waves are at most 32 lanes. A translation must give every thread of the group
 the count of its group's nonzero inputs and leave every other word, including
 guards outside the view, as seeded. The translator may refuse a group it cannot
 run: a 16-thread group leaves lanes of the lower half of the console wave with
-no host thread. A refusal is reported as one, and passes only for the shapes
-listed in `REFUSED`. Only the translator's input and output are instrumented.
+no host thread. A refusal is reported as one, and passes only for the programs
+and shapes listed in `REFUSED`. Only the translator's input and output are instrumented.
 No game data is needed.
 """
 import argparse
+import itertools
 import json
 from pathlib import Path
 import re
@@ -37,11 +41,18 @@ from project_tuxbox.inspect import digest  # noqa: E402
 PROGRAM = ["s_mov_b64 s[20:21], exec", "s_mov_b64 exec, -1", "v_cndmask_b32_e64 v7, 0, v6, s[20:21]",
            "v_cmp_ne_u32_e32 vcc, 0, v7", "s_bcnt1_i32_b64 s22, vcc", "s_mov_b64 exec, s[20:21]",
            "v_mov_b32_e32 v10, s22"]
+PROGRAMS = {"widen": PROGRAM, "exec_value": PROGRAM + ["v_mov_b32_e32 v11, exec_lo"],
+            "bpermute": PROGRAM + ["ds_bpermute_b32 v11, v0, v6", "s_waitcnt lgkmcnt(0)"]}
 # name: group shape.
-SHAPES = {"widen_4x4": (4, 4, 1), "widen_32x1": (32, 1, 1), "widen_8x8": (8, 8, 1)}
+SHAPES = {"4x4": (4, 4, 1), "32x1": (32, 1, 1), "8x8": (8, 8, 1)}
 HOSTS = ("any", "wave32")
-# Translations the translator may refuse: (shape name, host).
-REFUSED = {("widen_4x4", "any"), ("widen_4x4", "wave32")}
+# Translations the translator may refuse: (program, shape name, host). Only a
+# host with 64-lane waves runs the whole-wave count beside an EXEC value; the
+# lane exchange and the count need host waves of different widths.
+REFUSED = {("widen", "4x4", "any"), ("widen", "4x4", "wave32"), ("exec_value", "8x8", "wave32"),
+           *((program, shape, host) for program in ("exec_value", "bpermute") for shape in ("4x4", "32x1")
+             for host in HOSTS),
+           *(("bpermute", "8x8", host) for host in HOSTS)}
 # The view holds 192 words: each console lane's input, then each thread's count.
 WORDS, FIRST, COUNTS = 384, 96, 64
 INPUT_SETS = 6
@@ -118,39 +129,39 @@ def main(argv=None):
     args = parser.parse_args(argv)
     work = args.work.resolve()
     work.mkdir(parents=True, exist_ok=True)
-    words = words_of(args.llvm_mc, PROGRAM)
     with TemporaryDirectory(dir=work) as tmp:
         trial = Path(tmp)
-        shaders, trials, refused, native = {}, {}, {}, set()
-        for shape_name, shape in SHAPES.items():
-            for host in HOSTS:
-                shader = f"{shape_name}_{host}"
-                emitted = subprocess.run([args.emitter.resolve(), host, "x".join(map(str, shape)),
-                                          *(f"{word:08x}" for word in words)],
-                                         capture_output=True, text=True, timeout=30)
-                if emitted.returncode == 65:
-                    refused[shader] = emitted.stderr.strip()
-                    continue
-                emitted.check_returncode()
-                source = trial / f"{shader}.hlsl"
-                source.write_text(instrument(emitted.stdout, shape))
-                paired = "tb_pair" in emitted.stdout
-                blob = trial / f"{shader}.cso"
-                subprocess.run([args.dxc, "-T", "cs_6_6", "-E", "main", *(COMPUTE_FLAGS if paired else ()), "-Fo",
-                                blob, source], check=True, timeout=60, capture_output=True)
-                subprocess.run([args.dxv, blob], check=True, timeout=60, capture_output=True)
-                wave = re.search(r"\[WaveSize\((\d+)\)\]", emitted.stdout)
-                shaders[shader] = dict(hlsl_sha256=digest(source), dxil_sha256=digest(blob),
-                                       form="paired" if paired else "one lane per thread",
-                                       wave_size=wave.group(1) if wave else "any")
-                for case in range(INPUT_SETS):
-                    name = f"{shader}_{case}"
-                    trials[name] = shape, case
-                    (trial / f"{name}.seed").write_bytes(struct.pack(f"<{WORDS}I", *seed(case)))
-                    (trial / f"{name}.cso").hardlink_to(blob)
-                    if "[WaveSize(64)]" in emitted.stdout:
-                        (trial / f"{name}.minwave").write_text("64\n")
-                        native.add(name)
+        shaders, trials, refused, native, translations = {}, {}, {}, set(), {}
+        words = {program: words_of(args.llvm_mc, lines) for program, lines in PROGRAMS.items()}
+        for program, (shape_name, shape), host in itertools.product(PROGRAMS, SHAPES.items(), HOSTS):
+            shader = f"{program}_{shape_name}_{host}"
+            translations[shader] = program, shape_name, host
+            emitted = subprocess.run([args.emitter.resolve(), host, "x".join(map(str, shape)),
+                                      *(f"{word:08x}" for word in words[program])],
+                                     capture_output=True, text=True, timeout=30)
+            if emitted.returncode == 65:
+                refused[shader] = emitted.stderr.strip()
+                continue
+            emitted.check_returncode()
+            source = trial / f"{shader}.hlsl"
+            source.write_text(instrument(emitted.stdout, shape))
+            paired = "tb_pair" in emitted.stdout
+            blob = trial / f"{shader}.cso"
+            subprocess.run([args.dxc, "-T", "cs_6_6", "-E", "main", *(COMPUTE_FLAGS if paired else ()), "-Fo",
+                            blob, source], check=True, timeout=60, capture_output=True)
+            subprocess.run([args.dxv, blob], check=True, timeout=60, capture_output=True)
+            wave = re.search(r"\[WaveSize\((\d+)\)\]", emitted.stdout)
+            shaders[shader] = dict(hlsl_sha256=digest(source), dxil_sha256=digest(blob),
+                                   form="paired" if paired else "one lane per thread",
+                                   wave_size=wave.group(1) if wave else "any")
+            for case in range(INPUT_SETS):
+                name = f"{shader}_{case}"
+                trials[name] = shape, case
+                (trial / f"{name}.seed").write_bytes(struct.pack(f"<{WORDS}I", *seed(case)))
+                (trial / f"{name}.cso").hardlink_to(blob)
+                if "[WaveSize(64)]" in emitted.stdout:
+                    (trial / f"{name}.minwave").write_text("64\n")
+                    native.add(name)
         (trial / "cases.txt").write_text("".join(f"{name} 0 uint 1\n" for name in trials))
         exe, status, fields = run_gpu_guest(
             ROOT / "tools/reference/independent-shaders/compute.cpp", "wave64-padded-group.exe", trial, work,
@@ -167,8 +178,7 @@ def main(argv=None):
             reason = verify(shape, case, struct.unpack(f"<{len(data) // 4}I", data))
             if reason:
                 wrong[name] = reason
-        unexpected = {name: reason for name, reason in refused.items()
-                      if tuple(name.rsplit("_", 1)) not in REFUSED}
+        unexpected = {name: reason for name, reason in refused.items() if translations[name] not in REFUSED}
         ran = len(trials) - len(skipped)
         passed = status == 0 and fields.get("adapter") == args.adapter and not wrong and not unexpected and ran > 0
         report = dict(passed=passed, scope=__doc__.strip().splitlines()[0], adapter=fields.get("adapter"),
