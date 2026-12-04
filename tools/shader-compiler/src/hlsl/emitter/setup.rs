@@ -89,6 +89,7 @@ impl<'a> Emitter<'a> {
             sbuf: BTreeMap::new(),
             reflected_strides: BTreeSet::new(),
             persistent_queue: false,
+            uav_barriers: Default::default(),
             raw: BTreeSet::new(),
             raw_byte_index: BTreeSet::new(),
             tbuf: BTreeSet::new(),

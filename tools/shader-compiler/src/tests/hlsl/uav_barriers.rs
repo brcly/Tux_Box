@@ -1,4 +1,4 @@
-//! A group barrier between accesses of one UAV by different threads. Encodings
+//! A group barrier between UAV accesses by different threads. Encodings
 //! are from llvm-mc `-mcpu=gfx1030 -mattr=+wavefrontsize64`.
 use super::*;
 use crate::meta::{RootParam, RootParamKind, RootRange, RootSig};
@@ -140,6 +140,24 @@ fn a_uav_selected_at_run_time_counts_for_every_candidate() {
 }
 
 #[test]
+fn two_uav_registers_may_view_one_buffer() {
+    // Each thread reads its word of u0, then writes its neighbor's in u1: the
+    // two views may describe the same buffer.
+    const LOAD_U1: [u32; 2] = [0xf408_0500, 0xfa00_0020]; // s_load_dwordx4 s[20:23], s[0:1], 0x20
+    const STORE_U1: [u32; 2] = [0xe070_1000, 0x8005_0201]; // buffer_store_dword v2, v1, s[20:23], 0 offen
+    let mut ex = program(&[&TABLE, &LOAD_U1, &[OFFSET, WAIT_LGKM], &LOAD, &[WAIT_VM, BARRIER, NEIGHBOR], &STORE_U1]);
+    let RootParamKind::Table(ranges) = &mut ex.root_sig.as_mut().unwrap().params[0].kind else { unreachable!() };
+    ranges[0].num = 2;
+    ex.resources = vec![PsvResource { res_type: 7, space: 0, lower: 0, upper: 1 }];
+    for hlsl in both_forms(&ex) {
+        assert!(hlsl.contains("raw_ubuf0.Load("), "{hlsl}");
+        assert!(hlsl.contains("raw_ubuf1.Store("), "{hlsl}");
+        assert!(hlsl.contains("AllMemoryBarrierWithGroupSync();"), "{hlsl}");
+        assert!(!hlsl.contains("GroupMemoryBarrierWithGroupSync();"), "{hlsl}");
+    }
+}
+
+#[test]
 fn atomics_alone_keep_the_group_barrier() {
     // Each atomic is atomic in device memory, so their order across the
     // barrier can't be observed without a plain load or store.
@@ -160,4 +178,172 @@ fn a_returning_atomic_reads_what_earlier_atomics_added() {
         assert!(hlsl.contains("AllMemoryBarrierWithGroupSync();"), "{hlsl}");
         assert!(!hlsl.contains("GroupMemoryBarrierWithGroupSync();"), "{hlsl}");
     }
+}
+
+/// s4 = s4 << 5; then per access: s[16:23] = heap[s4 + offset]; an image op through s[16:23].
+fn heap_program(load_offset: u32, store_offset: u32) -> ShaderExtract {
+    let words = [
+        0x8f04_8504, // s_lshl_b32 s4, s4, 5
+        0xf40c_0405, // s_load_dwordx8 s[16:23], s[10:11], s4 offset:load_offset
+        0x0800_0000 | load_offset,
+        0xbf8c_c07f, // s_waitcnt lgkmcnt(0)
+        0xf000_1108,
+        0x0004_0001, // image_load v0, v[1:2], s[16:23] dmask:0x1 dim:2D
+        WAIT_VM,
+        BARRIER,
+        0xf40c_0405, // s_load_dwordx8 s[16:23], s[10:11], s4 offset:store_offset
+        0x0800_0000 | store_offset,
+        0xbf8c_c07f,
+        0xf020_1108,
+        0x0004_0001, // image_store v0, v[1:2], s[16:23] dmask:0x1 dim:2D
+        END,
+    ];
+    heap_words(&words)
+}
+
+fn heap_words(words: &[u32]) -> ShaderExtract {
+    super::heap_resinfo::heap_extract(&words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>())
+}
+
+const HEAP_INDEX: u32 = 0x8f04_8504; // s_lshl_b32 s4, s4, 5
+const WAIT_DESCRIPTOR: u32 = 0xbf8c_c07f; // s_waitcnt lgkmcnt(0)
+const LOAD_ENTRY_16: [u32; 2] = [0xf40c_0405, 0x0800_0000]; // s_load_dwordx8 s[16:23], s[10:11], s4
+const LOAD_ENTRY_16_AT_32: [u32; 2] = [0xf40c_0405, 0x0800_0020]; // the same, offset:0x20
+const IMAGE_LOAD_16: [u32; 2] = [0xf000_1108, 0x0004_0001]; // image_load v0, v[1:2], s[16:23] dmask:0x1 dim:2D
+const IMAGE_STORE_16: [u32; 2] = [0xf020_1108, 0x0004_0001]; // image_store v0, v[1:2], s[16:23] dmask:0x1 dim:2D
+const IMAGE_STORE_24: [u32; 2] = [0xf020_1108, 0x0006_0001]; // image_store v0, v[1:2], s[24:31] dmask:0x1 dim:2D
+
+fn device_fence(ex: &ShaderExtract) {
+    let hlsl = translate(ex).unwrap().hlsl;
+    assert!(hlsl.contains("ResourceDescriptorHeap["), "{hlsl}");
+    assert!(hlsl.contains("AllMemoryBarrierWithGroupSync();"), "{hlsl}");
+    assert!(!hlsl.contains("GroupMemoryBarrierWithGroupSync();"), "{hlsl}");
+}
+
+#[test]
+fn a_heap_entry_reloaded_into_the_same_registers_is_one_uav() {
+    let hlsl = translate(&heap_program(0, 0)).unwrap().hlsl;
+    assert!(hlsl.contains("ResourceDescriptorHeap["), "{hlsl}");
+    assert!(hlsl.contains("AllMemoryBarrierWithGroupSync();"), "{hlsl}");
+}
+
+#[test]
+fn different_heap_entries_may_view_one_resource() {
+    // Entries 0 and 0x20 can describe the same buffer or texture.
+    device_fence(&heap_program(0, 0x20));
+}
+
+#[test]
+fn a_heap_offset_copied_to_another_register_names_the_same_entry() {
+    // s6 = s4, then the store's descriptor is loaded through s6 into s[24:31].
+    const COPY: u32 = 0xbe86_0304; // s_mov_b32 s6, s4
+    const LOAD_ENTRY_24_BY_S6: [u32; 2] = [0xf40c_0605, 0x0c00_0000]; // s_load_dwordx8 s[24:31], s[10:11], s6
+    device_fence(&heap_words(
+        &[
+            &[HEAP_INDEX, COPY][..],
+            &LOAD_ENTRY_16,
+            &[WAIT_DESCRIPTOR],
+            &IMAGE_LOAD_16,
+            &[WAIT_VM, BARRIER],
+            &LOAD_ENTRY_24_BY_S6,
+            &[WAIT_DESCRIPTOR],
+            &IMAGE_STORE_24,
+            &[END],
+        ]
+        .concat(),
+    ));
+}
+
+#[test]
+fn a_heap_descriptor_loaded_on_two_paths_may_be_either_entry() {
+    // The read is entry 0. A branch then loads entry 0 or entry 0x20 into
+    // s[16:23] for the store, so the store may write the entry just read:
+    // s_cmp_eq_u32 s20, 0; s_cbranch_scc1 3; load entry 0; s_branch 2; load entry 0x20.
+    const LOAD_ENTRY_24: [u32; 2] = [0xf40c_0605, 0x0800_0000]; // s_load_dwordx8 s[24:31], s[10:11], s4
+    const IMAGE_LOAD_24: [u32; 2] = [0xf000_1108, 0x0006_0001]; // image_load v0, v[1:2], s[24:31] dmask:0x1 dim:2D
+    device_fence(&heap_words(
+        &[
+            &[HEAP_INDEX][..],
+            &LOAD_ENTRY_24,
+            &[WAIT_DESCRIPTOR],
+            &IMAGE_LOAD_24,
+            &[WAIT_VM, BARRIER, 0xbf06_8014, 0xbf85_0003],
+            &LOAD_ENTRY_16,
+            &[0xbf82_0002],
+            &LOAD_ENTRY_16_AT_32,
+            &[WAIT_DESCRIPTOR],
+            &IMAGE_STORE_16,
+            &[END],
+        ]
+        .concat(),
+    ));
+}
+
+#[test]
+fn a_copied_heap_descriptor_may_be_any_entry() {
+    // The store goes through a copy of the read's descriptor: s[24:31] = s[16:23].
+    const COPY: [u32; 4] = [
+        0xbe98_0410, // s_mov_b64 s[24:25], s[16:17]
+        0xbe9a_0412, // s_mov_b64 s[26:27], s[18:19]
+        0xbe9c_0414, // s_mov_b64 s[28:29], s[20:21]
+        0xbe9e_0416, // s_mov_b64 s[30:31], s[22:23]
+    ];
+    device_fence(&heap_words(
+        &[
+            &[HEAP_INDEX][..],
+            &LOAD_ENTRY_16,
+            &[WAIT_DESCRIPTOR],
+            &IMAGE_LOAD_16,
+            &[WAIT_VM, BARRIER],
+            &COPY,
+            &IMAGE_STORE_24,
+            &[END],
+        ]
+        .concat(),
+    ));
+}
+
+#[test]
+fn heap_offsets_set_by_readfirstlane_may_name_one_entry() {
+    // Each access picks its entry with its own v_readfirstlane_b32 into s4;
+    // v5 and v6 may hold the same index.
+    const PICK_A: [u32; 1] = [0x7e08_0505]; // v_readfirstlane_b32 s4, v5
+    const PICK_B: [u32; 1] = [0x7e08_0506]; // v_readfirstlane_b32 s4, v6
+    device_fence(&heap_words(
+        &[
+            &PICK_A[..],
+            &LOAD_ENTRY_16,
+            &[WAIT_DESCRIPTOR],
+            &IMAGE_LOAD_16,
+            &[WAIT_VM, BARRIER],
+            &PICK_B,
+            &LOAD_ENTRY_16,
+            &[WAIT_DESCRIPTOR],
+            &IMAGE_STORE_16,
+            &[END],
+        ]
+        .concat(),
+    ));
+}
+
+#[test]
+fn heap_offsets_set_from_one_constant_name_the_same_entry() {
+    // s4 = 0x40 for the read and s6 = 0x40 for the store's descriptor.
+    const SET_S4: u32 = 0xbe84_03c0; // s_mov_b32 s4, 64
+    const SET_S6: u32 = 0xbe86_03c0; // s_mov_b32 s6, 64
+    const LOAD_ENTRY_24_BY_S6: [u32; 2] = [0xf40c_0605, 0x0c00_0000]; // s_load_dwordx8 s[24:31], s[10:11], s6
+    device_fence(&heap_words(
+        &[
+            &[SET_S4][..],
+            &LOAD_ENTRY_16,
+            &[WAIT_DESCRIPTOR],
+            &IMAGE_LOAD_16,
+            &[WAIT_VM, BARRIER, SET_S6],
+            &LOAD_ENTRY_24_BY_S6,
+            &[WAIT_DESCRIPTOR],
+            &IMAGE_STORE_24,
+            &[END],
+        ]
+        .concat(),
+    ));
 }

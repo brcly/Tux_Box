@@ -25,7 +25,7 @@ impl<'a> Emitter<'a> {
             Enc::Sopp if ins.op == 0x10 => self.emit_sendmsg(ins),
             Enc::Sopp if ins.op == 0x0a && self.group_lds() => {
                 if self.packed.as_ref().is_some_and(|p| p.device_sync_barriers.contains(&idx))
-                    || self.reads_and_writes_a_uav()
+                    || *self.uav_barriers.get_or_init(|| self.reads_and_writes_a_uav())
                 {
                     self.line("AllMemoryBarrierWithGroupSync();");
                 } else {
@@ -101,30 +101,56 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    /// Whether the program both reads and writes one bound UAV. Its threads may
+    /// Whether the program both reads and writes UAV memory. Its threads may
     /// then read words that other threads of the group write, before or after
     /// a group barrier. The console orders those accesses with its waits on the
     /// memory counters around S_BARRIER. A D3D12 barrier over group memory alone
     /// does not order UAV accesses (in SPIR-V its semantics name only workgroup
     /// memory), so such a barrier must cover device memory as well.
+    /// Any two UAV views may describe the same memory: two registers, two heap
+    /// entries, or a register and a heap entry can view one buffer. So a read
+    /// of any UAV and a write of any UAV count as one UAV read and written.
     /// Scalar loads of a UAV count as reads. An atomic writes, and one that
     /// returns the old value (GLC) reads it as well. Atomics that return
     /// nothing need no fence among themselves: each is atomic in device
-    /// memory, so only a read on one side makes their order observable. An op whose descriptor is selected at run time counts for every
-    /// candidate: emission rewrites its `res` entry, so the answer would depend
-    /// on how far emission has got. Heap-indexed views are not compared: their
-    /// reads go through an SRV.
+    /// memory, so only a read on one side makes their order observable. An op
+    /// whose descriptor is selected at run time counts for every candidate:
+    /// emission rewrites its `res` entry, so the answer would depend on how far
+    /// emission has got.
     fn reads_and_writes_a_uav(&self) -> bool {
-        let mut read = BTreeSet::new();
-        let mut written = BTreeSet::new();
-        let mut atomics = BTreeSet::new();
+        let (mut read, mut written, mut atomics) = (false, false, false);
         for (idx, ins) in self.insns.iter().enumerate() {
             if !matches!(ins.enc, Enc::Mubuf | Enc::Mtbuf | Enc::Mimg | Enc::Flat | Enc::Smem) {
                 continue;
             }
+            let selected = self.bsel.get(&idx).map(|(_, c)| c).or(self.msel.get(&idx).map(|sel| &sel.tex));
+            let candidates = selected.into_iter().flatten().map(|(_, res)| res);
+            let resolved = if selected.is_some() { None } else { self.res.get(&idx) };
+            let uav = resolved.into_iter().flatten().chain(candidates).any(|res| match *res {
+                Res::Uav(..)
+                | Res::Buf(_, true)
+                | Res::Raw(_, true)
+                | Res::TBuf(_, true)
+                | Res::HeapBuffer(_)
+                | Res::HeapRaw(_)
+                | Res::HeapTexture(..) => true,
+                Res::Buf(_, false)
+                | Res::Raw(_, false)
+                | Res::TBuf(_, false)
+                | Res::HeapLoad(_)
+                | Res::Cb(_)
+                | Res::Tex(..)
+                | Res::Samp(_)
+                | Res::HeapSampler(_)
+                | Res::HeapSamplerLoad(_)
+                | Res::HeapSamplerDyn(_)
+                | Res::CbDyn(_)
+                | Res::CodeTbl => false,
+            });
+            if !uav {
+                continue;
+            }
             let m = ins.mnemonic.as_str();
-            let atomic = m.contains("_atomic");
-            let (load, write) = (m.contains("_load"), m.contains("_store"));
             // GLC: MUBUF keeps it in the decoded flags, FLAT and MIMG in the first word.
             let glc = if ins.enc == Enc::Mubuf {
                 ins.aux.mask & 4 != 0
@@ -133,44 +159,16 @@ impl<'a> Emitter<'a> {
             } else {
                 ins.enc != Enc::Mimg || ins.raw[0] & (1 << 13) != 0
             };
-            let selected = self.bsel.get(&idx).map(|(_, c)| c).or(self.msel.get(&idx).map(|sel| &sel.tex));
-            let candidates = selected.into_iter().flatten().map(|(_, res)| res);
-            let resolved = if selected.is_some() { None } else { self.res.get(&idx) };
-            for res in resolved.into_iter().flatten().chain(candidates) {
-                let uav = match *res {
-                    Res::Uav(slot, _) => (0u8, slot),
-                    Res::Buf(slot, true) => (1, slot),
-                    Res::Raw(slot, true) => (2, slot),
-                    Res::TBuf(slot, true) => (3, slot),
-                    Res::Buf(_, false)
-                    | Res::Raw(_, false)
-                    | Res::TBuf(_, false)
-                    | Res::HeapLoad(_)
-                    | Res::HeapBuffer(_)
-                    | Res::HeapRaw(_)
-                    | Res::HeapTexture(..)
-                    | Res::Cb(_)
-                    | Res::Tex(..)
-                    | Res::Samp(_)
-                    | Res::HeapSampler(_)
-                    | Res::HeapSamplerLoad(_)
-                    | Res::HeapSamplerDyn(_)
-                    | Res::CbDyn(_)
-                    | Res::CodeTbl => continue,
-                };
-                if atomic {
-                    atomics.insert(uav);
-                    if glc {
-                        read.insert(uav);
-                    }
-                } else if load {
-                    read.insert(uav);
-                } else if write {
-                    written.insert(uav);
-                }
+            if m.contains("_atomic") {
+                atomics = true;
+                read |= glc;
+            } else if m.contains("_load") {
+                read = true;
+            } else if m.contains("_store") {
+                written = true;
             }
         }
-        !read.is_disjoint(&written) || !read.is_disjoint(&atomics) || !written.is_disjoint(&atomics)
+        (read && (written || atomics)) || (written && atomics)
     }
 
     /// Scalar operations on two sources.
