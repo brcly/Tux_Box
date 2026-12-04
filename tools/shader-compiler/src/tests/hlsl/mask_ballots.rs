@@ -382,3 +382,27 @@ fn a_loop_ends_when_the_whole_wave_says_so() {
         assert!(shader.hlsl.contains(latch), "{}", shader.hlsl);
     }
 }
+
+/// A wave64 program of one whole console wave: s_mov_b64 s[12:13], exec;
+/// v_cmp_lt_u32 vcc, 1000, v0; `body`; v_mov_b32 v10, s20; `tail`; s_endpgm.
+fn whole_wave64(body: u32, tail: &[u32]) -> ShaderExtract {
+    let words = [&[0xbe8c_047e, 0x7d82_00ff, 1000, body, 0x7e14_0214][..], tail, &[0xbf81_0000]].concat();
+    let (mut ex, _, _): (ShaderExtract, _, _) = fixture::shader(64);
+    ex.isa = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    ex.isa_data = ex.isa.clone();
+    ex.psv_threads = Some([64, 1, 1]);
+    ex
+}
+
+#[test]
+fn a_count_is_refused_where_another_wave_operation_needs_another_width() {
+    // ds_bpermute_b32 v11, v0, v1 needs 32-lane waves; the count of VCC needs 64.
+    let bpermute = [0xdacc_0000, 0x0b00_0100, 0xbf8c_c07f];
+    let counted = whole_wave64(0xbe94_106a, &bpermute);
+    for (host, translated) in
+        [("any", translate(&counted)), ("wave32", crate::hlsl::translate_for_wave32_host(&counted))]
+    {
+        let reason = translated.map(|s| s.hlsl).unwrap_err();
+        assert_eq!(reason, "conflicting wave widths for a 64-lane mask count and a 32-lane wave operation", "{host}");
+    }
+}

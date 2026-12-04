@@ -775,6 +775,13 @@ pub(super) fn prepare_stage<'a>(
         Some((width, false)) if reductions_wave_size.is_none_or(|w| w == width) => {
             return Err(pixel_quad::wave_refusal(width, None));
         }
+        // Nor does a host wave of another width hold the guest's mask.
+        Some((width, false)) => {
+            let other = reductions_wave_size.unwrap_or_default();
+            return Err(format!(
+                "conflicting wave widths for a {width}-lane mask count and a {other}-lane wave operation"
+            ));
+        }
         _ => {
             em.mask_ballots = None;
             reductions_wave_size
