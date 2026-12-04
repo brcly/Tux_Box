@@ -464,3 +464,24 @@ fn a_count_is_refused_where_another_wave_operation_needs_another_width() {
         assert_eq!(reason, "conflicting wave widths for a 64-lane mask count and a 32-lane wave operation", "{host}");
     }
 }
+
+#[test]
+fn a_count_beside_a_portable_wave64_reduction_keeps_the_ballot() {
+    // A single 64-thread group with a recognized reduction runs as the portable
+    // form, which keeps each lane's own bit of a mask. A count after it needs the
+    // whole wave's VCC: v_cmp_lt_u32 vcc, 1000, v0; s_bcnt1_i32_b64 s20, vcc; v_mov_b32 v10, s20
+    let (mut ex, mut words, end) = fixture::shader(64);
+    words.truncate(end);
+    let mut alone = ex.clone();
+    alone.isa = words.iter().chain(&[0xbf81_0000]).flat_map(|w| w.to_le_bytes()).collect();
+    alone.isa_data = alone.isa.clone();
+    let reduced = translate(&alone).unwrap();
+    assert!(reduced.hlsl.contains("tb_reduction_read("), "{}", reduced.hlsl);
+    words.extend([0x7d82_00ff, 1000, COUNT64, 0x7e14_0214, 0xbf81_0000]);
+    ex.isa = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    ex.isa_data = ex.isa.clone();
+    let shader = translate(&ex).unwrap();
+    assert!(!shader.hlsl.contains("tb_reduction_read("), "{}", shader.hlsl);
+    assert!(shader.hlsl.contains("(countbits(tb_bal106) + countbits(tb_bal107))"), "{}", shader.hlsl);
+    assert_eq!(shader.required_wave_size, Some(64));
+}
