@@ -120,3 +120,21 @@ fn an_atomic_after_a_store_reads_the_stored_words() {
         assert!(!hlsl.contains("GroupMemoryBarrierWithGroupSync();"), "{hlsl}");
     }
 }
+
+#[test]
+fn a_uav_selected_at_run_time_counts_for_every_candidate() {
+    // A scalar branch picks one of two UAVs, then each thread reads its word
+    // and overwrites its neighbor's in the chosen one:
+    // s_cmp_eq_u32 s20, 0; s_cbranch_scc1 3; s_load_dwordx4 s[16:19], s[0:1], 0x0;
+    // s_branch 2; s_load_dwordx4 s[16:19], s[0:1], 0x20.
+    const CHOOSE: [u32; 7] = [0xbf068014, 0xbf850003, 0xf4080400, 0xfa000000, 0xbf820002, 0xf4080400, 0xfa000020];
+    let mut ex = program(&[&TABLE[..2], &CHOOSE, &[OFFSET, WAIT_LGKM], &LOAD, &[WAIT_VM, BARRIER, NEIGHBOR], &STORE]);
+    let RootParamKind::Table(ranges) = &mut ex.root_sig.as_mut().unwrap().params[0].kind else { unreachable!() };
+    ranges[0].num = 2;
+    ex.resources = vec![PsvResource { res_type: 7, space: 0, lower: 0, upper: 1 }];
+    for hlsl in both_forms(&ex) {
+        assert!(hlsl.contains("tb_dsel16 =="), "{hlsl}");
+        assert!(hlsl.contains("AllMemoryBarrierWithGroupSync();"), "{hlsl}");
+        assert!(!hlsl.contains("GroupMemoryBarrierWithGroupSync();"), "{hlsl}");
+    }
+}

@@ -108,8 +108,10 @@ impl<'a> Emitter<'a> {
     /// does not order UAV accesses (in SPIR-V its semantics name only workgroup
     /// memory), so such a barrier must cover device memory as well.
     /// Scalar loads of a UAV count as reads, and an atomic both reads and
-    /// writes. Heap-indexed views are not compared: their reads go through an
-    /// SRV.
+    /// writes. An op whose descriptor is selected at run time counts for every
+    /// candidate: emission rewrites its `res` entry, so the answer would depend
+    /// on how far emission has got. Heap-indexed views are not compared: their
+    /// reads go through an SRV.
     fn reads_and_writes_a_uav(&self) -> bool {
         let mut read = BTreeSet::new();
         let mut written = BTreeSet::new();
@@ -120,7 +122,10 @@ impl<'a> Emitter<'a> {
             let m = ins.mnemonic.as_str();
             let atomic = m.contains("_atomic");
             let (load, write) = (m.contains("_load") || atomic, m.contains("_store") || atomic);
-            for res in self.res.get(&idx).into_iter().flatten() {
+            let selected = self.bsel.get(&idx).map(|(_, c)| c).or(self.msel.get(&idx).map(|sel| &sel.tex));
+            let candidates = selected.into_iter().flatten().map(|(_, res)| res);
+            let resolved = if selected.is_some() { None } else { self.res.get(&idx) };
+            for res in resolved.into_iter().flatten().chain(candidates) {
                 let uav = match *res {
                     Res::Uav(slot, _) => (0u8, slot),
                     Res::Buf(slot, true) => (1, slot),
