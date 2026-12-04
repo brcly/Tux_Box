@@ -9,11 +9,12 @@
 //! Unless `TUXBOX_READ_RESIDENCY=0`, such a program's root carries the heap
 //! bitmap and its translation notes, in the bitmap's read half, the host heap
 //! index of each image view it takes from the heap (`tuxbox_dxbc::heap_writes`). After
-//! the batch the bits stamp the textures read with the current frame. A batch
-//! whose heap reach came only from such programs then gathers, from that
-//! reach, only textures read within the last [`WINDOW`] frames. Others stay
-//! as they are until a program reads one: that read finds the image unbacked
-//! or stale, and the next batch backs and refreshes it.
+//! the batch the bits stamp the textures read with the current frame and the
+//! wall time. A batch whose heap reach came only from such programs then
+//! gathers, from that reach, only textures read within the last [`WINDOW`]
+//! frames and within the last [`WINDOW_MS`] milliseconds of wall time. Others
+//! stay as they are until a program reads one: that read finds the image
+//! unbacked or stale, and the next batch backs and refreshes it.
 //!
 //! Every index a heap can hold has its own bit: a D3D12 heap holds at most a
 //! million descriptors. The read half's bit 0 marks an index past them, which
@@ -26,6 +27,31 @@ use std::time::{Duration, Instant};
 
 /// Frames a read keeps a texture gathered.
 pub(super) const WINDOW: u64 = 120;
+
+/// Milliseconds a read keeps a texture gathered. The frame window alone is an
+/// unreliable unit of wall time: a world that presented one frame every few
+/// seconds would hold everything it read for minutes, and every batch would
+/// then gather the whole scene. Wall time bounds the kept set at any frame
+/// rate. `TUXBOX_READ_RESIDENCY_WINDOW_MS` overrides it; `0` keeps the frame
+/// window alone.
+static WINDOW_MS: LazyLock<u64> = LazyLock::new(|| {
+    std::env::var("TUXBOX_READ_RESIDENCY_WINDOW_MS").ok().and_then(|text| text.trim().parse().ok()).unwrap_or(10_000)
+});
+
+/// The process start read stamps measure from. Monotonic, so a clock
+/// correction can neither hold textures gathered nor drop them early.
+static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+fn millis() -> u64 {
+    u64::try_from(START.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Whether a read stamped at `stamp` millis is within `window_ms` of `now_ms`.
+/// A zero stamp means never read; a zero window drops the time bound, not the
+/// frame bound. A stamp newer than `now_ms` counts until it ages past.
+fn within_ms(stamp: u64, now_ms: u64, window_ms: u64) -> bool {
+    stamp != 0 && (window_ms == 0 || now_ms.saturating_sub(stamp) <= window_ms)
+}
 
 pub(crate) fn enabled() -> bool {
     static ENABLED: LazyLock<bool> =
@@ -50,6 +76,7 @@ pub(super) fn note_past_heaps() {
 
 pub(super) fn note_read(texture: &Texture) {
     texture.read_frame.store(frame() + 1, Ordering::Relaxed);
+    texture.read_at.store(millis(), Ordering::Relaxed);
     STATS.marked.fetch_add(1, Ordering::Relaxed);
     report();
 }
@@ -66,7 +93,8 @@ pub(super) struct Gather {
 
 impl Gather {
     pub(super) fn keep(&self, texture: &Texture) -> bool {
-        let kept = within(texture.read_frame.load(Ordering::Relaxed), frame());
+        let kept = within(texture.read_frame.load(Ordering::Relaxed), frame())
+            && within_ms(texture.read_at.load(Ordering::Relaxed), millis(), *WINDOW_MS);
         if kept {
             self.kept.set(self.kept.get() + 1);
             self.kept_bytes.set(self.kept_bytes.get() + texture.size);
