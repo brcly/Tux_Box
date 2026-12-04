@@ -81,6 +81,7 @@ CHECKS = {
     "descriptor-waterfall": Check("check_descriptor_waterfall", emitter="descriptor_waterfall", llvm=True, dxc=True),
     "mask-ballots": Check("check_mask_ballots_gpu", emitter="mask_ballots", llvm=True, dxc=True),
     "float-compares": Check("check_float_compares_gpu", emitter="mask_ballots", llvm=True, dxc=True),
+    "wave64-padded-group": Check("check_wave64_padded_group", emitter="padded_group", llvm=True, dxc=True),
     "key-counts": Check("check_key_counts_gpu", emitter="key_counts", dxc=True),
     "dpp8-exchange": Check("check_dpp8_exchange", emitter="lone_lane_probe", dxc=True),
     **{f"dpp8-exchange-{layout}": Check("check_dpp8_exchange", emitter="lone_lane_probe", dxc=True,

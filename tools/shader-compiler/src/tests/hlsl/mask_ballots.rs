@@ -250,16 +250,55 @@ fn lanes_that_parted_are_not_counted() {
 }
 
 #[test]
-fn partial_waves_keep_the_old_translation() {
+fn a_count_in_a_partial_wave_is_refused() {
+    // s_mov_b32 s12, exec_lo; v_cmp_lt_u32 vcc, 1000, v0; s_bcnt1_i32_b32 s20, vcc_lo; v_mov_b32 v10, s20
     let words = [0xbe8c_037e, 0x7d82_00ff, 1000, 0xbe94_0f6a, 0x7e14_0214, 0xbf81_0000u32];
+    // One lane's own bit is not the count, and a lane past the group joins the
+    // console wave where the program widens EXEC.
     for (threads, whole) in [([64, 1, 1], true), ([8, 8, 1], true), ([16, 1, 1], false), ([33, 1, 1], false)] {
         let (mut ex, _, _): (ShaderExtract, _, _) = fixture::shader(32);
         ex.isa = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         ex.isa_data = ex.isa.clone();
         ex.psv_threads = Some(threads);
-        let shader = translate(&ex).unwrap();
-        assert_eq!(shader.hlsl.contains("WaveActiveBallot"), whole, "{threads:?}");
-        assert_eq!(shader.required_wave_size, whole.then_some(32), "{threads:?}");
+        match translate(&ex) {
+            Ok(shader) => {
+                assert!(whole, "{threads:?}: {}", shader.hlsl);
+                assert!(shader.hlsl.contains("WaveActiveBallot"), "{threads:?}");
+                assert_eq!(shader.required_wave_size, Some(32), "{threads:?}");
+            }
+            Err(reason) => {
+                assert!(!whole, "{threads:?}: {reason}");
+                assert_eq!(reason, "wave operation requires complete 32-lane compute waves", "{threads:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_wave64_count_in_part_of_the_wave_runs_both_halves_or_is_refused() {
+    // s_mov_b64 s[12:13], exec; v_cmp_lt_u32 vcc, 1000, v0; s_bcnt1_i32_b64 s20, vcc; v_mov_b32 v10, s20
+    let words = [0xbe8c_047e, 0x7d82_00ff, 1000, 0xbe94_106a, 0x7e14_0214, 0xbf81_0000u32];
+    // 32 to 63 threads are part of one console wave, which the two-lane form runs whole.
+    // A smaller group leaves lanes of the lower half with no host thread.
+    let shapes = [([32, 1, 1], true), ([48, 1, 1], true), ([4, 4, 1], false), ([16, 1, 1], false), ([96, 1, 1], false)];
+    for (threads, paired) in shapes {
+        let (mut ex, _, _): (ShaderExtract, _, _) = fixture::shader(64);
+        ex.isa = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        ex.isa_data = ex.isa.clone();
+        ex.psv_threads = Some(threads);
+        for (host, translated) in [("any", translate(&ex)), ("wave32", crate::hlsl::translate_for_wave32_host(&ex))] {
+            match translated {
+                Ok(shader) => {
+                    assert!(paired, "{threads:?} {host}: {}", shader.hlsl);
+                    assert!(shader.hlsl.contains("uint exec_lo = 0xffffffffu, exec_hi = "), "{threads:?} {host}");
+                    assert_eq!(shader.required_wave_size, Some(32), "{threads:?} {host}");
+                }
+                Err(reason) => {
+                    assert!(!paired, "{threads:?} {host}: {reason}");
+                    assert_eq!(reason, "wave operation requires complete 64-lane compute waves", "{threads:?} {host}");
+                }
+            }
+        }
     }
 }
 

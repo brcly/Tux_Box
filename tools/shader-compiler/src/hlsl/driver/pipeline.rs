@@ -764,15 +764,16 @@ pub(super) fn prepare_stage<'a>(
     });
     // A ballot holds the guest's own lanes, so it needs whole waves of the guest's width.
     let reductions_wave_size = required_wave_size;
-    let required_wave_size = match em.mask_ballots.as_ref().map(|b| b.width) {
-        Some(width)
-            if reductions_wave_size.is_none_or(|w| w == width)
-                && compute_group(ex)
-                    .into_iter()
-                    .try_fold(1u32, u32::checked_mul)
-                    .is_some_and(|n| n > 0 && n % width == 0) =>
-        {
-            Some(width)
+    let whole_waves = |width: u32| {
+        compute_group(ex).into_iter().try_fold(1u32, u32::checked_mul).is_some_and(|n| n > 0 && n % width == 0)
+    };
+    let required_wave_size = match em.mask_ballots.as_ref().map(|b| (b.width, b.uses.is_empty())) {
+        Some((width, _)) if reductions_wave_size.is_none_or(|w| w == width) && whole_waves(width) => Some(width),
+        // One lane's own bit is not a count of the mask. In a group that is not whole
+        // waves, the console wave also holds lanes past the group, which join it where
+        // the program widens EXEC. Only the two-lane form runs them (`paired_wave64`).
+        Some((width, false)) if reductions_wave_size.is_none_or(|w| w == width) => {
+            return Err(pixel_quad::wave_refusal(width, None));
         }
         _ => {
             em.mask_ballots = None;

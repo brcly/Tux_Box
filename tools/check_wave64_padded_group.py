@@ -16,11 +16,6 @@ run: a 16-thread group leaves lanes of the lower half of the console wave with
 no host thread. A refusal is reported as one, and passes only for the shapes
 listed in `REFUSED`. Only the translator's input and output are instrumented.
 No game data is needed.
-
-`check_translator_gpu.py` doesn't run this check yet: the translation of the
-16- and 32-thread groups counts only each lane's own bit, so it fails. Run it
-alone with the arguments that script passes to the `mask-ballots` check, and
-the `padded_group` example as the emitter.
 """
 import argparse
 import json
