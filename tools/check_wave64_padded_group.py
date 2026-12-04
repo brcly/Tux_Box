@@ -6,10 +6,12 @@ Each synthetic console program runs one 64-lane wave per group, in groups of
 v6. The wave saves EXEC, sets it to all 64 lanes, and keeps each lane's input
 only where the saved mask had the lane, so lanes past the group hold zero. It
 then counts the lanes with a nonzero value with `s_bcnt1_i32_b64` of VCC,
-restores EXEC, and every thread keeps the count. No barrier is used. Two more
-programs do the same and then something no one form runs with that count: one
-moves EXEC into a vector register, which the two-lane form refuses, and one
-exchanges lanes with `ds_bpermute_b32`, which needs 32-lane host waves.
+restores EXEC, and every thread keeps the count. No barrier is used. Three more
+programs do the same and then something else with the wave: one moves EXEC into a
+vector register, which the two-lane form refuses; one exchanges each lane's input
+within its quad with a DPP quad_perm; and one asks with `ds_bpermute_b32` for the
+input of lane 63 - L, which a console wave64 reads within the lane's own 32-lane
+half, as lane 31 - L % 32 of it. Every thread also keeps the input it received.
 
 Each program is translated twice: as for any host, and as for a host whose
 waves are at most 32 lanes. A translation must give every thread of the group
@@ -41,20 +43,26 @@ from project_tuxbox.inspect import digest  # noqa: E402
 PROGRAM = ["s_mov_b64 s[20:21], exec", "s_mov_b64 exec, -1", "v_cndmask_b32_e64 v7, 0, v6, s[20:21]",
            "v_cmp_ne_u32_e32 vcc, 0, v7", "s_bcnt1_i32_b64 s22, vcc", "s_mov_b64 exec, s[20:21]",
            "v_mov_b32_e32 v10, s22"]
+LANE = ["v_mbcnt_lo_u32_b32 v12, -1, 0", "v_mbcnt_hi_u32_b32 v12, -1, v12"]
 PROGRAMS = {"widen": PROGRAM, "exec_value": PROGRAM + ["v_mov_b32_e32 v11, exec_lo"],
-            "bpermute": PROGRAM + ["ds_bpermute_b32 v11, v0, v6", "s_waitcnt lgkmcnt(0)"]}
+            "quad": PROGRAM + ["v_mov_b32_dpp v11, v6 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf"],
+            "bpermute": PROGRAM + LANE + ["v_xor_b32_e32 v12, 63, v12", "v_lshlrev_b32_e32 v12, 2, v12",
+                                         "ds_bpermute_b32 v11, v12, v6", "s_waitcnt lgkmcnt(0)"]}
+# The lane each lane of the programs that exchange inputs reads.
+PARTNER = {"quad": lambda lane: lane ^ 1, "bpermute": lambda lane: (lane & 32) | (31 - lane % 32)}
 # name: group shape.
 SHAPES = {"4x4": (4, 4, 1), "32x1": (32, 1, 1), "8x8": (8, 8, 1)}
 HOSTS = ("any", "wave32")
 # Translations the translator may refuse: (program, shape name, host). Only a
-# host with 64-lane waves runs the whole-wave count beside an EXEC value; the
-# lane exchange and the count need host waves of different widths.
-REFUSED = {("widen", "4x4", "any"), ("widen", "4x4", "wave32"), ("exec_value", "8x8", "wave32"),
+# host with 64-lane waves runs the whole-wave count beside an EXEC value or a
+# backward permute, and only in a group of whole console waves.
+REFUSED = {*((program, "4x4", host) for program in ("widen", "quad") for host in HOSTS),
+           ("exec_value", "8x8", "wave32"), ("bpermute", "8x8", "wave32"),
            *((program, shape, host) for program in ("exec_value", "bpermute") for shape in ("4x4", "32x1")
-             for host in HOSTS),
-           *(("bpermute", "8x8", host) for host in HOSTS)}
-# The view holds 192 words: each console lane's input, then each thread's count.
-WORDS, FIRST, COUNTS = 384, 96, 64
+             for host in HOSTS)}
+# The view holds 192 words: each console lane's input, then each thread's count,
+# then the input each thread received from another lane.
+WORDS, FIRST, COUNTS, RECEIVED = 384, 96, 64, 128
 INPUT_SETS = 6
 
 
@@ -75,36 +83,49 @@ def model(shape, case):
     return [sum(1 for v in inputs(case)[:n] if v)] * n
 
 
+def received(program, shape, case):
+    """The input each thread receives from its partner lane; a lane past the group sends 0."""
+    n = threads(shape)
+    return [inputs(case)[PARTNER[program](lane)] if PARTNER[program](lane) < n else 0 for lane in range(n)]
+
+
 def seed(case):
     words = [0x76540000 + n for n in range(WORDS)]
     words[FIRST:FIRST + 64] = inputs(case)
     return words
 
 
-def verify(shape, case, words):
+def verify(shape, case, words, program="widen"):
     """Why the readback is wrong, or None."""
     if len(words) != WORDS:
         return "no readback"
     expected = seed(case)
     counts = model(shape, case)
     expected[FIRST + COUNTS:FIRST + COUNTS + len(counts)] = counts
+    if program in PARTNER:
+        expected[FIRST + RECEIVED:FIRST + RECEIVED + len(counts)] = received(program, shape, case)
     for n, (got, want) in enumerate(zip(words, expected)):
         if got != want:
             lane = n - FIRST - COUNTS
             if 0 <= lane < len(counts):
                 return f"thread {lane} counted {got:#x}, expected {want}"
+            if 0 <= lane - RECEIVED + COUNTS < len(counts):
+                return f"thread {lane - RECEIVED + COUNTS} received {got:#x}, expected {want:#x}"
             return f"word {n} changed: {got:#x}"
     return None
 
 
-def instrument(hlsl, shape):
-    """Load each thread's input into v6 and store its v10 after the program."""
+def instrument(hlsl, shape, exchanges=False):
+    """Load each thread's input into v6 and store its v10, and its v11 for a program
+    that `exchanges` inputs, after the program."""
     x, y, _ = shape
     n = threads(shape)
     start = "    v0 = gtid.x; v1 = gtid.y; v2 = gtid.z;\n"
     if hlsl.count(start) == 1:
         lane = f"(gtid.x + {x}u * gtid.y + {x * y}u * gtid.z)"
         load, stores = f"    v6 = output[{lane}];\n", f"    output[{COUNTS}u + {lane}] = v10;\n"
+        if exchanges:
+            stores += f"    output[{RECEIVED}u + {lane}] = v11;\n"
         hlsl = hlsl.replace(start, start + load)
     else:
         # Two console lanes per thread: lane `l` in one half and `l + 32` in the other.
@@ -115,6 +136,9 @@ def instrument(hlsl, shape):
         load = "".join(f"    v6__[{half}] = output[{lanes[half]}];\n" for half in (0, 1))
         stores = "".join(f"    if ({lanes[half]} < {n}u) output[{COUNTS}u + {lanes[half]}] = v10__[{half}];\n"
                          for half in (0, 1))
+        if exchanges:
+            stores += "".join(f"    if ({lanes[half]} < {n}u) output[{RECEIVED}u + {lanes[half]}] = v11__[{half}];\n"
+                              for half in (0, 1))
         hlsl = hlsl[:start.end()] + load + hlsl[start.end():]
     end = hlsl.rstrip().rfind("}")
     return "RWBuffer<uint> output : register(u0);\n" + hlsl[:end] + stores + "}\n"
@@ -144,7 +168,7 @@ def main(argv=None):
                 continue
             emitted.check_returncode()
             source = trial / f"{shader}.hlsl"
-            source.write_text(instrument(emitted.stdout, shape))
+            source.write_text(instrument(emitted.stdout, shape, program in PARTNER))
             paired = "tb_pair" in emitted.stdout
             blob = trial / f"{shader}.cso"
             subprocess.run([args.dxc, "-T", "cs_6_6", "-E", "main", *(COMPUTE_FLAGS if paired else ()), "-Fo",
@@ -156,7 +180,7 @@ def main(argv=None):
                                    wave_size=wave.group(1) if wave else "any")
             for case in range(INPUT_SETS):
                 name = f"{shader}_{case}"
-                trials[name] = shape, case
+                trials[name] = shape, case, program
                 (trial / f"{name}.seed").write_bytes(struct.pack(f"<{WORDS}I", *seed(case)))
                 (trial / f"{name}.cso").hardlink_to(blob)
                 if "[WaveSize(64)]" in emitted.stdout:
@@ -170,12 +194,12 @@ def main(argv=None):
         narrow = int(fields.get("wave_lanes_max", 0)) in range(1, 64)
         skipped = {name for name in native if narrow and fields.get(f"{name}_skipped") == "64"}
         wrong = {}
-        for name, (shape, case) in trials.items():
+        for name, (shape, case, program) in trials.items():
             if name in skipped:
                 continue
             path = trial / f"{name}.bin"
             data = path.read_bytes() if path.is_file() else b""
-            reason = verify(shape, case, struct.unpack(f"<{len(data) // 4}I", data))
+            reason = verify(shape, case, struct.unpack(f"<{len(data) // 4}I", data), program)
             if reason:
                 wrong[name] = reason
         unexpected = {name: reason for name, reason in refused.items() if translations[name] not in REFUSED}
