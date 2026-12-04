@@ -107,21 +107,32 @@ impl<'a> Emitter<'a> {
     /// memory counters around S_BARRIER. A D3D12 barrier over group memory alone
     /// does not order UAV accesses (in SPIR-V its semantics name only workgroup
     /// memory), so such a barrier must cover device memory as well.
-    /// Scalar loads of a UAV count as reads, and an atomic both reads and
-    /// writes. An op whose descriptor is selected at run time counts for every
+    /// Scalar loads of a UAV count as reads. An atomic writes, and one that
+    /// returns the old value (GLC) reads it as well. Atomics that return
+    /// nothing need no fence among themselves: each is atomic in device
+    /// memory, so only a read on one side makes their order observable. An op whose descriptor is selected at run time counts for every
     /// candidate: emission rewrites its `res` entry, so the answer would depend
     /// on how far emission has got. Heap-indexed views are not compared: their
     /// reads go through an SRV.
     fn reads_and_writes_a_uav(&self) -> bool {
         let mut read = BTreeSet::new();
         let mut written = BTreeSet::new();
+        let mut atomics = BTreeSet::new();
         for (idx, ins) in self.insns.iter().enumerate() {
             if !matches!(ins.enc, Enc::Mubuf | Enc::Mtbuf | Enc::Mimg | Enc::Flat | Enc::Smem) {
                 continue;
             }
             let m = ins.mnemonic.as_str();
             let atomic = m.contains("_atomic");
-            let (load, write) = (m.contains("_load") || atomic, m.contains("_store") || atomic);
+            let (load, write) = (m.contains("_load"), m.contains("_store"));
+            // GLC: MUBUF keeps it in the decoded flags, FLAT and MIMG in the first word.
+            let glc = if ins.enc == Enc::Mubuf {
+                ins.aux.mask & 4 != 0
+            } else if ins.enc == Enc::Flat {
+                ins.raw[0] & (1 << 16) != 0
+            } else {
+                ins.enc != Enc::Mimg || ins.raw[0] & (1 << 13) != 0
+            };
             let selected = self.bsel.get(&idx).map(|(_, c)| c).or(self.msel.get(&idx).map(|sel| &sel.tex));
             let candidates = selected.into_iter().flatten().map(|(_, res)| res);
             let resolved = if selected.is_some() { None } else { self.res.get(&idx) };
@@ -147,15 +158,19 @@ impl<'a> Emitter<'a> {
                     | Res::CbDyn(_)
                     | Res::CodeTbl => continue,
                 };
-                if load {
+                if atomic {
+                    atomics.insert(uav);
+                    if glc {
+                        read.insert(uav);
+                    }
+                } else if load {
                     read.insert(uav);
-                }
-                if write {
+                } else if write {
                     written.insert(uav);
                 }
             }
         }
-        !read.is_disjoint(&written)
+        !read.is_disjoint(&written) || !read.is_disjoint(&atomics) || !written.is_disjoint(&atomics)
     }
 
     /// Scalar operations on two sources.

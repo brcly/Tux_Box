@@ -138,3 +138,26 @@ fn a_uav_selected_at_run_time_counts_for_every_candidate() {
         assert!(!hlsl.contains("GroupMemoryBarrierWithGroupSync();"), "{hlsl}");
     }
 }
+
+#[test]
+fn atomics_alone_keep_the_group_barrier() {
+    // Each atomic is atomic in device memory, so their order across the
+    // barrier can't be observed without a plain load or store.
+    let ex = program(&[&TABLE, &[OFFSET, SEVEN, WAIT_LGKM], &ATOMIC, &[WAIT_VM, BARRIER, NEIGHBOR], &ATOMIC]);
+    for hlsl in both_forms(&ex) {
+        assert!(hlsl.contains("GroupMemoryBarrierWithGroupSync();"), "{hlsl}");
+        assert!(!hlsl.contains("AllMemoryBarrierWithGroupSync();"), "{hlsl}");
+    }
+}
+
+#[test]
+fn a_returning_atomic_reads_what_earlier_atomics_added() {
+    // Every thread adds to a word, then reads the total back with an atomic
+    // that returns the old value after the barrier.
+    const FETCH: [u32; 2] = [0xe0c85000, 0x80040201]; // buffer_atomic_add v2, v1, s[16:19], 0 offen glc
+    let ex = program(&[&TABLE, &[OFFSET, SEVEN, WAIT_LGKM], &ATOMIC, &[WAIT_VM, BARRIER, NEIGHBOR], &FETCH]);
+    for hlsl in both_forms(&ex) {
+        assert!(hlsl.contains("AllMemoryBarrierWithGroupSync();"), "{hlsl}");
+        assert!(!hlsl.contains("GroupMemoryBarrierWithGroupSync();"), "{hlsl}");
+    }
+}
