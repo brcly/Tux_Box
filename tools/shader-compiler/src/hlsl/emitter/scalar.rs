@@ -107,16 +107,19 @@ impl<'a> Emitter<'a> {
     /// memory counters around S_BARRIER. A D3D12 barrier over group memory alone
     /// does not order UAV accesses (in SPIR-V its semantics name only workgroup
     /// memory), so such a barrier must cover device memory as well.
-    /// Heap-indexed views are not compared: their reads go through an SRV.
+    /// Scalar loads of a UAV count as reads, and an atomic both reads and
+    /// writes. Heap-indexed views are not compared: their reads go through an
+    /// SRV.
     fn reads_and_writes_a_uav(&self) -> bool {
         let mut read = BTreeSet::new();
         let mut written = BTreeSet::new();
         for (idx, ins) in self.insns.iter().enumerate() {
-            if !matches!(ins.enc, Enc::Mubuf | Enc::Mtbuf | Enc::Mimg | Enc::Flat) {
+            if !matches!(ins.enc, Enc::Mubuf | Enc::Mtbuf | Enc::Mimg | Enc::Flat | Enc::Smem) {
                 continue;
             }
             let m = ins.mnemonic.as_str();
-            let (load, write) = (m.contains("_load"), m.contains("_store") || m.contains("_atomic"));
+            let atomic = m.contains("_atomic");
+            let (load, write) = (m.contains("_load") || atomic, m.contains("_store") || atomic);
             for res in self.res.get(&idx).into_iter().flatten() {
                 let uav = match *res {
                     Res::Uav(slot, _) => (0u8, slot),

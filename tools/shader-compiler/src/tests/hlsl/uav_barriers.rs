@@ -19,6 +19,8 @@ const STORE: [u32; 2] = [0xe0701000, 0x80040201]; // buffer_store_dword v2, v1, 
 const SEVEN: u32 = 0x7e040287; // v_mov_b32_e32 v2, 7
 const LDS_WRITE: [u32; 2] = [0xd8340000, 0x00000201]; // ds_write_b32 v1, v2
 const ATOMIC: [u32; 2] = [0xe0c81000, 0x80040201]; // buffer_atomic_add v2, v1, s[16:19], 0 offen
+const SCALAR_LOAD: [u32; 2] = [0xf4200588, 0xfa000000]; // s_buffer_load_dword s22, s[16:19], 0x0
+const FROM_SCALAR: u32 = 0x7e040216; // v_mov_b32_e32 v2, s22
 const END: u32 = 0xbf810000; // s_endpgm
 
 /// A 64-thread wave64 program under one table holding raw UAV u0.
@@ -94,5 +96,27 @@ fn a_barrier_over_group_memory_alone_stays_a_group_barrier() {
     for hlsl in both_forms(&ex) {
         assert!(hlsl.contains("GroupMemoryBarrierWithGroupSync();"), "{hlsl}");
         assert!(!hlsl.contains("AllMemoryBarrierWithGroupSync();"), "{hlsl}");
+    }
+}
+
+#[test]
+fn a_scalar_load_of_the_uav_counts_as_a_read() {
+    // The only read is a scalar load of the UAV that the vector store writes.
+    let ex = program(&[&TABLE, &[OFFSET], &SCALAR_LOAD, &[WAIT_LGKM, BARRIER, FROM_SCALAR], &STORE]);
+    for hlsl in both_forms(&ex) {
+        assert!(hlsl.contains("raw_ubuf0.Load("), "{hlsl}");
+        assert!(hlsl.contains("AllMemoryBarrierWithGroupSync();"), "{hlsl}");
+        assert!(!hlsl.contains("GroupMemoryBarrierWithGroupSync();"), "{hlsl}");
+    }
+}
+
+#[test]
+fn an_atomic_after_a_store_reads_the_stored_words() {
+    // No ordinary load: the atomic reads what another thread stored before
+    // the barrier.
+    let ex = program(&[&TABLE, &[OFFSET, SEVEN, WAIT_LGKM], &STORE, &[WAIT_VM, BARRIER, NEIGHBOR], &ATOMIC]);
+    for hlsl in both_forms(&ex) {
+        assert!(hlsl.contains("AllMemoryBarrierWithGroupSync();"), "{hlsl}");
+        assert!(!hlsl.contains("GroupMemoryBarrierWithGroupSync();"), "{hlsl}");
     }
 }
