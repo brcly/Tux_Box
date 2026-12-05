@@ -92,6 +92,47 @@ fn every_host_profile_receives_the_recorded_translation() {
     );
 }
 
+#[test]
+fn direct_wave32_host_pairs_a_single_wave_first_lane_loop() {
+    let &(_, threads, words) = programs::PROGRAMS.iter().find(|p| p.0 == "waterfall").unwrap();
+    let shader = program(threads, words);
+    let wide = translate_compute_dxil(&shader, false).unwrap();
+    let narrow = translate_compute_dxil(&shader, true).expect("wave32 host can run two guest lanes per thread");
+    let paired = translate_paired_wave64(&shader).unwrap().direct.unwrap();
+    assert_eq!(narrow.bytes, paired);
+    assert_ne!(wide.bytes, narrow.bytes);
+    for other_size in [32, 63, 128] {
+        assert!(!paired_wave64::single_wave_control(&program(other_size, words), other_size));
+    }
+    let mut mixed = shader;
+    mixed.fspx_config = Some([0, 0, 0, 0, 0x100001, 0, 0]);
+    assert!(!paired_wave64::single_wave_control(&mixed, threads));
+}
+
+#[test]
+fn single_guest_wave_votes_across_both_halves_on_a_wave32_host() {
+    for branch in [0xbf86_0001, 0xbf87_0001] {
+        let words = [
+            0xbe84_047e, // save wave64 EXEC
+            0x7d84_00a0, // v_cmp_eq_u32 vcc, 32, v0 (upper half only)
+            branch,      // branch on the whole VCC
+            0xbe82_0381, // s_mov_b32 s2, 1
+            0xbefe_0404, // restore EXEC
+            0xbf81_0000,
+        ];
+        let shader = program(64, &words);
+        let paired = translate_paired_wave64(&shader).unwrap().direct.unwrap();
+        let narrow = translate_compute_dxil(&shader, true).unwrap();
+        assert_eq!(narrow.bytes, paired);
+        for threads in [32, 128] {
+            assert!(!paired_wave64::single_wave_control(&program(threads, &words), threads));
+        }
+        let mut mixed = shader;
+        mixed.fspx_config = Some([0, 0, 0, 0, 0x100001, 0, 0]);
+        assert!(!paired_wave64::single_wave_control(&mixed, 64));
+    }
+}
+
 /// RDNA2 reads 0 past a group's LDS allocation and drops the writes. An HLSL
 /// groupshared index past the array is undefined and can fault on NVIDIA, so
 /// every access must be checked against the declared size.

@@ -225,7 +225,9 @@ impl QuadExec {
             // Without an empty-mask edge, scalars execute in every guest
             // wave. Stop at the first mask write; a later branch must receive
             // its own proof rather than being silently skipped here.
-            let next = l.em.insns[start + 1..].iter().find(|op| {
+            let code = &l.em.insns;
+            let next = (start + 1..code.len()).find(|&at| {
+                let op = &code[at];
                 op.dst.contains(&Opnd::ExecLo)
                     || op.enc == Enc::Exp
                     || op.enc == Enc::Sopp && !matches!(op.mnemonic.as_str(), "s_nop" | "s_waitcnt")
@@ -235,8 +237,26 @@ impl QuadExec {
             });
             // A nested compare or SAVEEXEC consumes the selected lanes as
             // its own input. Let its normal handler check the next region.
-            if !next.is_some_and(|op| {
-                op.dst == [Opnd::ExecLo]
+            if !next.is_some_and(|at| {
+                let op = &code[at];
+                // An SCC back edge confined to scalar instructions runs even
+                // with empty EXEC. The loop lowerer validates its operands and
+                // induction; the following restore uses normal mask tracking.
+                let scalar_loop = matches!(op.mnemonic.as_str(), "s_cbranch_scc0" | "s_cbranch_scc1")
+                    && code.get(at + 1).is_some_and(|restore| {
+                        restore.mnemonic == if self.narrow { "s_mov_b32" } else { "s_mov_b64" }
+                            && restore.dst == [Opnd::ExecLo]
+                            && matches!(restore.src.as_slice(), [Opnd::Sgpr(_)])
+                    })
+                    && branch::target(code, op).is_ok_and(|head| {
+                        head > start
+                            && head < at
+                            && code[head..at]
+                                .iter()
+                                .all(|ins| super::super::alu::scalar_word_alu(ins) || ins.enc == Enc::Sopc)
+                    });
+                scalar_loop
+                    || op.dst == [Opnd::ExecLo]
                     || kill::supported_comparison(op)
                     || matches!(op.mnemonic.as_str(), "s_and_saveexec_b32" | "s_and_saveexec_b64")
             }) && !super::super::terminal_exports(&l.em.insns, start + 1)

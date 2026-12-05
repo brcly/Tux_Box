@@ -944,7 +944,16 @@ const CONSTANT_COLOR: [u32; 5] = [
 ];
 
 fn element(name: &str, sysval: u32) -> crate::SigElement {
-    crate::SigElement { name: name.into(), index: 0, sysval, comp_type: 3, register: 0, mask: 15, rw_mask: 0 }
+    crate::SigElement {
+        interpolation: None,
+        name: name.into(),
+        index: 0,
+        sysval,
+        comp_type: 3,
+        register: 0,
+        mask: 15,
+        rw_mask: 0,
+    }
 }
 
 fn rooted_vertex() -> ShaderExtract {

@@ -13,6 +13,8 @@ const MAX_DECODED_BYTES: usize = 64 << 20;
 /// One element of an input, output or patch-constant signature.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SigElement {
+    /// Interpolation mode when the pipeline validation part supplies it.
+    pub interpolation: Option<u8>,
     /// Semantic name.
     pub name: String,
     /// Semantic index.
@@ -105,7 +107,16 @@ fn read_parameters(body: &[u8], layout: Layout, byte_limit: usize) -> Result<Vec
         let register = word(&mut fields)?;
         let [mask, rw_mask] = take(&mut fields)?;
         name_bytes_left -= name.len();
-        parameters.push(SigElement { name: name.to_owned(), index, sysval, comp_type, register, mask, rw_mask });
+        parameters.push(SigElement {
+            interpolation: None,
+            name: name.to_owned(),
+            index,
+            sysval,
+            comp_type,
+            register,
+            mask,
+            rw_mask,
+        });
     }
     Ok(parameters)
 }

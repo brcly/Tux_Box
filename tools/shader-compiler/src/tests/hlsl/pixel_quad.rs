@@ -35,6 +35,7 @@ fn pixel(words: &[u32]) -> crate::ShaderExtract {
         has_root_sig: false,
         input_sig: Vec::new(),
         output_sig: vec![super::super::SigElement {
+            interpolation: None,
             name: "SV_Target".into(),
             index: 0,
             sysval: 64,
@@ -81,7 +82,7 @@ fn straight_prefix_accepts_nop_setup_and_forward_masked_tail() {
     words.insert(0, 0x7e000000); // v_nop padding before entry setup.
     // The branch after the last swap skips only the masked export.
     words.insert(16, 0xbf880002);
-    assert_eq!(straight_prefix(&lowered(&words)), Some(2));
+    assert_eq!(straight_prefix(&lowered(&words), false), Some(2));
     let translated = super::super::translate(&pixel(&words)).unwrap();
     assert_eq!(translated.required_wave_size, None);
     assert_eq!(translated.profile, "ps_6_6");
@@ -98,7 +99,7 @@ fn scc_guarded_quad_exchange_translates() {
     words.insert(2, 0xbf068000); // s_cmp_eq_u32 s0, 0: a scalar result sets SCC.
     words.insert(3, 0xbf840002); // s_cbranch_scc0 +2 skips the two position conversions.
     let code = lowered(&words);
-    assert_eq!(straight_prefix(&code), None);
+    assert_eq!(straight_prefix(&code, false), None);
     assert!(per_quad_only(&code));
     assert_eq!(quad_guard(&code), None);
     let translated = super::super::translate(&pixel(&words)).unwrap();
@@ -134,11 +135,11 @@ fn non_straight_prefix_straight_line_still_lowers_per_quad() {
     // An unconditional end before either exchange leaves them unreachable.
     let mut words = axis_words();
     words[2] = 0xbf810000;
-    assert_eq!(straight_prefix(&lowered(&words)), None);
+    assert_eq!(straight_prefix(&lowered(&words), false), None);
     per_quad(&words);
     let mut words = axis_words();
     words[9] = 0xff0c0004; // Broadcast is outside the admitted axis permutations.
-    assert_eq!(straight_prefix(&lowered(&words)), None);
+    assert_eq!(straight_prefix(&lowered(&words), false), None);
     per_quad(&words);
 }
 
@@ -147,7 +148,7 @@ fn non_straight_prefix_straight_line_still_lowers_per_quad() {
 #[test]
 fn guarded_quad_exchange_is_refused() {
     let guarded = |words: &[u32]| {
-        assert_eq!(straight_prefix(&lowered(words)), None);
+        assert_eq!(straight_prefix(&lowered(words), false), None);
         let error =
             super::super::translate(&pixel(words)).err().unwrap_or_else(|| panic!("guarded exchange must be refused"));
         // The GPU control's `straight-pixel-quads` check matches this wording.
@@ -165,7 +166,7 @@ fn guarded_quad_exchange_is_refused() {
     // still only reachable by the lanes that take the branch.
     let mut axis = axis_words();
     axis[2] = 0xbf840002;
-    assert_eq!(straight_prefix(&lowered(&axis)), None);
+    assert_eq!(straight_prefix(&lowered(&axis), false), None);
     let error = guarded(&axis);
     assert!(error.contains("conditional branch s_cbranch_scc0 at 0x8"), "{error}");
 
@@ -203,7 +204,7 @@ fn straight_prefix_requires_fi_full_masks_and_axis_controls() {
         // An FI=1 exchange is quad-local whatever its permutation, so the
         // per-quad lowering takes the rest. A masked or FI=0 exchange is not.
         let per_quad = matches!(control, 0xff0c_e404 | 0xff0c_1b04);
-        assert_eq!(straight_prefix(&lowered(&words)).is_some(), straight, "{control:08x}");
+        assert_eq!(straight_prefix(&lowered(&words), false).is_some(), straight, "{control:08x}");
         let translated = super::super::translate(&pixel(&words));
         if straight || per_quad {
             let translated = translated.unwrap();
@@ -226,20 +227,20 @@ fn straight_prefix_checks_raw_and_lowered_move_provenance() {
     {
         let mut changed = code.clone();
         changed[at].raw[word] ^= mask;
-        assert_eq!(straight_prefix(&changed), None, "word={word} mask={mask:x}");
+        assert_eq!(straight_prefix(&changed, false), None, "word={word} mask={mask:x}");
     }
     let mut changed = code.clone();
     changed[at].src[0] = Opnd::Vgpr(99);
-    assert_eq!(straight_prefix(&changed), None);
+    assert_eq!(straight_prefix(&changed, false), None);
     let mut changed = code.clone();
     changed[at].dst[0] = Opnd::Vgpr(99);
-    assert_eq!(straight_prefix(&changed), None);
+    assert_eq!(straight_prefix(&changed, false), None);
     let mut changed = code.clone();
     changed[at].dwords = 1;
-    assert_eq!(straight_prefix(&changed), None);
+    assert_eq!(straight_prefix(&changed, false), None);
     let mut changed = code;
     changed[at].raw.pop();
-    assert_eq!(straight_prefix(&changed), None);
+    assert_eq!(straight_prefix(&changed, false), None);
 }
 
 /// A prefix the straight-prefix proof rejects still lowers each exchange per quad:
@@ -249,7 +250,7 @@ fn non_straight_prefix_lowers_quad_exchanges_per_quad() {
     let mut words = axis_words();
     // Diagonal permutation: outside the straight prefix's converged axis moves.
     words[9] = 0xff0c_1b04;
-    assert_eq!(straight_prefix(&lowered(&words)), None);
+    assert_eq!(straight_prefix(&lowered(&words), false), None);
     let translated = super::super::translate(&pixel(&words)).unwrap();
     assert_eq!(translated.required_wave_size, None);
     assert_eq!(translated.profile, "ps_6_6");
@@ -325,7 +326,7 @@ fn straight_prefix_preserves_independent_wave_width() {
     let mut words = axis_words();
     // DS bpermute v11, v0, v4 independently requires a wave32 mapping.
     words.splice(14..14, [0xdacc_0000, 0x0b00_0400]);
-    assert_eq!(straight_prefix(&lowered(&words)), Some(1));
+    assert_eq!(straight_prefix(&lowered(&words), false), Some(1));
     let error = super::super::translate(&pixel(&words)).err().unwrap();
     assert_eq!(error, "wave operation requires complete 32-lane compute waves");
 }
@@ -334,19 +335,19 @@ fn straight_prefix_preserves_independent_wave_width() {
 #[test]
 fn straight_prefix_checks_entry_and_implicit_exec_writes() {
     let code = lowered(&axis_words());
-    assert_eq!(straight_prefix(&code), Some(1));
+    assert_eq!(straight_prefix(&code, false), Some(1));
     for mnemonic in ["v_cmpx_eq_u32", "s_and_saveexec_b64", "s_and_wrexec_b64"] {
         let mut changed = code.clone();
         changed[3].mnemonic = mnemonic.into();
-        assert_eq!(straight_prefix(&changed), None);
+        assert_eq!(straight_prefix(&changed, false), None);
     }
     let mut late_entry = code.clone();
     late_entry.swap(1, 2);
-    assert_eq!(straight_prefix(&late_entry), None);
+    assert_eq!(straight_prefix(&late_entry, false), None);
     for mnemonic in ["s_setpc_b64", "s_swappc_b64", "s_rfe_b64", "s_call_b64"] {
         let mut indirect = code.clone();
         indirect.last_mut().unwrap().mnemonic = mnemonic.into();
-        assert_eq!(straight_prefix(&indirect), None);
+        assert_eq!(straight_prefix(&indirect, false), None);
     }
 }
 
@@ -416,7 +417,7 @@ fn counted_guard_words() -> Vec<u32> {
 fn a_guard_on_a_count_over_the_quad_is_admitted() {
     let words = counted_guard_words();
     let code = lowered(&words);
-    assert_eq!(straight_prefix(&code), None);
+    assert_eq!(straight_prefix(&code, false), None);
     assert!(per_quad_only(&code));
     assert_eq!(quad_guard(&code), None);
     let translated = super::super::translate(&pixel(&words)).expect("the counted guard translates");

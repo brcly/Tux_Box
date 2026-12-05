@@ -25,10 +25,9 @@ pub(super) fn local_rounding(code: &[Insn], start: usize, end: usize) -> bool {
         if rounding_write(ins) || m == "s_endpgm" {
             continue;
         }
-        // A pack with an explicit RTZ rounding rule and a raw half-word pack
-        // do not observe FP_ROUND16_64. Other half/double operations remain
-        // conservative, including conversions and half interpolation.
-        if (m.contains("f16") && !matches!(m, "v_cvt_pkrtz_f16_f32" | "v_pack_b32_f16"))
+        // Every binary16 value is exactly representable in binary32.
+        // Widening, explicit RTZ packing and raw packing do not read this field.
+        if (m.contains("f16") && !matches!(m, "v_cvt_f32_f16" | "v_cvt_pkrtz_f16_f32" | "v_pack_b32_f16"))
             || m.contains("f64")
             || m == "s_getreg_b32" && ins.raw[0] & 63 == 1
             || matches!(m, "s_setpc_b64" | "s_swappc_b64")

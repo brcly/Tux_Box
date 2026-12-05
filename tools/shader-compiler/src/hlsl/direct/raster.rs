@@ -99,10 +99,12 @@ fn elements(sig: &[SigElement], stage: Stage, input: bool, flat: &[u32]) -> Resu
         if stage == Stage::Pixel && !input && e.register == u32::MAX && e.index == 0 && e.mask == 1 {
             let semantic = match (e.sysval, e.comp_type) {
                 (65, 3) => 17,
+                (68, 3) => 18,
+                (67, 3) => 19,
                 (69, 1) => 20,
                 _ => return Err(format!("direct: unsupported unallocated pixel output {}", e.name)),
             };
-            if out.iter().any(|prior: &Element| prior.semantic == semantic) {
+            if out.iter().any(|prior: &Element| prior.semantic == semantic || (prior.is_depth() && semantic != 20)) {
                 return Err("direct: duplicate pixel depth or stencil output".into());
             }
             out.push(Element {
@@ -200,6 +202,14 @@ pub(in crate::hlsl) fn lower_raster(em: &Emitter) -> Result<Vec<u8>, String> {
     }
     let bary_row = half_interp::prepare(em, &mut inputs)?;
     let outputs = elements(&ex.output_sig, ex.stage, false, &ex.flat_outputs)?;
+    if outputs.iter().any(|e| matches!(e.semantic, 18 | 19)) {
+        for (input, guest) in inputs.iter_mut().zip(&ex.input_sig).filter(|(input, _)| input.semantic == 3) {
+            if guest.interpolation != Some(5) {
+                return Err("direct: conservative depth needs a verified centroid position".into());
+            }
+            input.interpolation = 5;
+        }
+    }
     let input_count = scalar_count(&inputs);
     let mut raster = Raster {
         stage: if ex.stage == Stage::Vertex { StageKind::Vertex } else { StageKind::Pixel },
@@ -222,7 +232,7 @@ pub(in crate::hlsl) fn lower_raster(em: &Emitter) -> Result<Vec<u8>, String> {
         l.body.push(0, call, None);
         l.body.push(0, Instruction::Return(None), None);
         ir::define(&mut l.dx, main, l.body);
-        return Ok(l.dx.finish_raster(main, &raster));
+        return Ok(l.dx.finish_raster(main, raster));
     }
     let one = l.dx.i32(1);
     l.body.set_initial(Reg::ExecLo, one);
@@ -604,7 +614,8 @@ pub(in crate::hlsl) fn lower_raster(em: &Emitter) -> Result<Vec<u8>, String> {
                     || forward.guards_exec(q.coverage())
                     || active_loops.last().is_some_and(|frame| frame.guards_exec(i))
             });
-            let (scope, inside) = branch::Scope::begin_guarded(&mut l, block, &state, target, guarded)?;
+            let (mut scope, inside) = branch::Scope::begin_guarded(&mut l, block, &state, target, guarded)?;
+            forward.recover_words(&l, &mut state, &mut scope, inside);
             forward.add(scope);
             block = inside;
             continue;
@@ -1027,14 +1038,14 @@ pub(in crate::hlsl) fn lower_raster(em: &Emitter) -> Result<Vec<u8>, String> {
                 if ins.aux.imm2 & 1 != 0 || ins.aux.mask == 0 || ins.aux.mask & !3 != 0 {
                     return Err("direct: unsupported raster depth/stencil export mask".into());
                 }
-                for (channel, semantic) in [17, 20].into_iter().enumerate() {
+                for channel in 0..2 {
                     if ins.aux.mask & (1 << channel) == 0 {
                         continue;
                     }
                     let row = raster
                         .outputs
                         .iter()
-                        .position(|e| e.semantic == semantic)
+                        .position(|e| if channel == 0 { e.is_depth() } else { e.semantic == 20 })
                         .ok_or("direct: missing depth/stencil signature output")?;
                     let src = ins.src.get(channel).ok_or("direct: missing depth/stencil export value")?;
                     l.check_raster_operand(src, &state.defined)?;
@@ -1138,7 +1149,7 @@ pub(in crate::hlsl) fn lower_raster(em: &Emitter) -> Result<Vec<u8>, String> {
         l.body.push(0, Instruction::Branch(first.try_into().expect("raster block")), None);
     }
     ir::define(&mut l.dx, main, l.body);
-    Ok(l.dx.finish_raster(main, &raster))
+    Ok(l.dx.finish_raster(main, raster))
 }
 
 #[cfg(test)]

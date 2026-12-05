@@ -73,6 +73,7 @@ fn shader(variant: &str) -> ShaderExtract {
         has_psv0: false,
         has_root_sig: false,
         input_sig: vec![tuxbox_xshader::meta::SigElement {
+            interpolation: None,
             name: "SV_Position".into(),
             index: 0,
             sysval: 1,
@@ -82,6 +83,7 @@ fn shader(variant: &str) -> ShaderExtract {
             rw_mask: 15,
         }],
         output_sig: vec![tuxbox_xshader::meta::SigElement {
+            interpolation: None,
             name: "SV_Target".into(),
             index: 0,
             sysval: 64,

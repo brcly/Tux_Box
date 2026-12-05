@@ -7,8 +7,9 @@
 //! before that are completed then. A phi whose operands are all one value is
 //! replaced by that value. Instructions are numbered as they are created and
 //! renumbered when the function is flattened into the module.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use tuxbox_dxil::module::{Instruction, Type, TypeId, Value};
+mod edge;
 mod mask_changes;
 mod masks;
 
@@ -356,6 +357,42 @@ impl Body {
     /// sealed. Compare the values after resolving eliminated trivial phis.
     pub(super) fn same_value(&self, left: Value, right: Value) -> bool {
         self.resolve(left) == self.resolve(right)
+    }
+
+    /// A loop can pass one unchanged value through mutually recursive phis.
+    /// Every incoming path must carry that value, and each cycle must have
+    /// an incoming definition. Incomplete loop headers cannot prove either.
+    pub(super) fn phi_matches(&self, value: Value, expected: Value) -> bool {
+        let value = self.resolve(value);
+        let expected = self.resolve(expected);
+        if value == expected {
+            return true;
+        }
+        let mut phis = HashSet::new();
+        let mut users: HashMap<Value, Vec<Value>> = HashMap::new();
+        let mut pending = vec![value];
+        while let Some(value) = pending.pop() {
+            if value == expected || !phis.insert(value) {
+                continue;
+            }
+            let Value::Result(id) = value else { return false };
+            let Instruction::Phi(_, edges) = &self.insts[id as usize].0 else { return false };
+            if edges.is_empty() {
+                return false;
+            }
+            for &(operand, _) in edges {
+                let operand = self.resolve(operand);
+                users.entry(operand).or_default().push(value);
+                pending.push(operand);
+            }
+        }
+        pending.push(expected);
+        while let Some(input) = pending.pop() {
+            if let Some(dependents) = users.remove(&input) {
+                pending.extend(dependents.into_iter().filter(|phi| phis.remove(phi)));
+            }
+        }
+        phis.is_empty()
     }
 
     /// What a value stands for once trivial phis are gone.
@@ -749,3 +786,7 @@ pub(super) fn define(dx: &mut super::dx::Dx, function: tuxbox_dxil::module::Func
     dx.m.define(function, blocks);
     dx.m.set_precise(function, precise);
 }
+
+#[cfg(test)]
+#[path = "../../tests/hlsl/constant_phi.rs"]
+mod constant_phi_tests;

@@ -1,12 +1,61 @@
 //! A saved EXEC is represented by one bit per host invocation. WQM on
 //! that value must exchange bits with the other three pixels of the quad.
 //!
-//! Boundaries: this module admits the straight-prefix optimization only when
-//! decoded instructions and raw DPP16 fields prove converged axis moves.
+//! Use native quad exchanges when the instruction selectors and guest EXEC
+//! establish which four pixels participate.
 use super::{
     Emitter, Enc, Insn, OP_QUAD_MOVE, Opnd, is_quad_exchange, is_row_move, uniform_control_flow, wave_sum,
     writes_scalar,
 };
+
+/// A horizontal DPP8 min/max/OR of a register with itself leaves both
+/// pixels in each row equal. The next DPP8 reads the left pixel of the
+/// opposite row, which is therefore exactly a vertical quad exchange.
+pub(super) fn prepare_quad_reductions(code: &mut [Insn]) {
+    let mut targets = None;
+    for at in 1..code.len() {
+        let (first, second) = (&code[at - 1], &code[at]);
+        let step = |ins: &Insn, selector: u32| {
+            let [Opnd::Raw(233 | 234), Opnd::Vgpr(src)] = ins.src[..] else { return false };
+            ins.enc == Enc::Vop2 && ins.raw.get(1) == Some(&(selector << 8 | u32::from(src)))
+        };
+        if !matches!(first.mnemonic.as_str(), "v_min_u32" | "v_max_u32" | "v_or_b32")
+            || first.mnemonic != second.mnemonic
+            || !step(first, 0xde54c1)
+            || !step(second, 0x936012)
+            || first.dst.as_slice() != &second.src[1..]
+        {
+            continue;
+        }
+        // Leave a full reduction to the existing whole-wave recognizer.
+        if code.get(at + 1).is_some_and(|next| {
+            next.enc == Enc::Vop2
+                && matches!(next.src.first(), Some(Opnd::Raw(233 | 234 | 250)))
+                && next.src.get(1) == second.dst.first()
+                && next.mnemonic == second.mnemonic
+        }) || targets.get_or_insert_with(|| super::uniform_texel::branch_targets(code)).contains(&second.offset)
+        {
+            continue;
+        }
+        for (ins, perm) in code[at - 1..=at].iter_mut().zip([0xb1, 0x4e]) {
+            super::lower_dpp_binary(ins);
+            ins.aux.imm = perm;
+        }
+    }
+}
+
+/// The normalized selector is tagged only for the matched two-instruction
+/// reduction. Other DPP8 instructions retain their full eight lane selectors.
+pub(super) fn quad_reduction_axis(ins: &Insn) -> Option<i64> {
+    if ins.op != super::OP_DPP_BINARY || !super::group_extrema::is_dpp8(ins) {
+        return None;
+    }
+    match (ins.aux.imm, *ins.raw.get(1)? >> 8) {
+        (0xb1, 0xde54c1) => Some(0),
+        (0x4e, 0x936012) => Some(1),
+        _ => None,
+    }
+}
 
 /// A guest wave skips this arm only when all of its lanes are disabled.
 /// Every write in the arm is already predicated. Keeping all host quad lanes
@@ -60,7 +109,7 @@ pub(super) fn per_quad_only(code: &[Insn]) -> bool {
     code.iter().any(is_quad_exchange)
         && code.iter().enumerate().all(|(at, ins)| {
             if is_quad_exchange(ins) {
-                !is_row_move(ins) && quad_local(ins)
+                quad_reduction_axis(ins).is_some() || !is_row_move(ins) && quad_local(ins)
             } else {
                 // A first-lane read of a value every lane shares reads the
                 // pixel's own, whichever lane the console elects.
@@ -147,16 +196,16 @@ fn observes_other_lanes(ins: &Insn) -> bool {
             "v_readfirstlane_b32" | "v_permlane16_b32" | "v_permlanex16_b32")
 }
 
-/// Return the entry WQM index for converged FI=1 axis swaps in a straight prefix.
-/// Raw DPP16 fields and lowered operands must agree before bypassing wave lane reads.
+/// Return the entry WQM index for axis swaps and proven quad reductions.
+/// Each exchange must run with a complete quad in this straight prefix.
 /// After the final swap, branches may target only instruction boundaries beyond that
 /// swap (or the program end); no tail backedge may re-enter the converged prefix.
-pub(super) fn straight_prefix(code: &[Insn]) -> Option<usize> {
+pub(super) fn straight_prefix(code: &[Insn], wave32: bool) -> Option<usize> {
     let last = code.iter().rposition(is_quad_exchange)?;
     let mut entry = None;
     for (at, ins) in code.iter().enumerate() {
         let m = ins.mnemonic.as_str();
-        if is_quad_exchange(ins) && !straight_axis_move(ins) {
+        if is_quad_exchange(ins) && !straight_axis_move(ins) && quad_reduction_axis(ins).is_none() {
             return None;
         }
         // Only resolved relative scalar branches have a known destination.
@@ -187,7 +236,8 @@ pub(super) fn straight_prefix(code: &[Insn]) -> Option<usize> {
         }
         let writes_exec = ins.dst.iter().any(|o| matches!(o, Opnd::ExecLo | Opnd::ExecHi));
         if writes_exec {
-            if entry.is_some() || m != "s_wqm_b64" || ins.dst != [Opnd::ExecLo] || ins.src != [Opnd::ExecLo] {
+            let wqm = m == "s_wqm_b64" || wave32 && m == "s_wqm_b32";
+            if entry.is_some() || !wqm || ins.dst != [Opnd::ExecLo] || ins.src != [Opnd::ExecLo] {
                 return None;
             }
             entry = Some(at);

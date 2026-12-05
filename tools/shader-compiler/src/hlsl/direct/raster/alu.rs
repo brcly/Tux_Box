@@ -284,7 +284,9 @@ impl Lowering<'_, '_> {
                 let modifiers = sd & 0x0038_e000;
                 (sd >> 8) & 7 == 6
                     && matches!((sd >> 16) & 7, 4 | 5)
-                    && (modifiers == 0 || m == "v_cvt_f32_u32" && modifiers == 0x4000)
+                    && (modifiers == 0
+                        || m == "v_cvt_f32_u32" && modifiers == 0x4000
+                        || m == "v_cvt_f32_f16" && modifiers & !0xc000 == 0)
             });
         // These integer operations and byte conversions take ordinary word
         // operands. SDWA selects their source byte or half before evaluation.

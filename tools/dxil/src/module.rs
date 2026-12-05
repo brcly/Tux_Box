@@ -499,6 +499,63 @@ impl Module {
         id
     }
 
+    /// Drop unreferenced user varyings from a packed pixel signature. Register
+    /// and column are part of the stage interface. Only the local element IDs move.
+    pub(crate) fn prune_pixel_inputs(&mut self, main: FunctionId, inputs: &mut Vec<crate::raster::Element>) {
+        // DXV regenerates signature records sorted by register and name offset.
+        // Records sharing both keys can be permuted differently by each host.
+        if !crate::raster::packed_names(inputs) {
+            return;
+        }
+        let mut keep: Vec<_> = inputs.iter().map(|e| e.semantic != 0 || e.used != 0).collect();
+        let mut reads = Vec::new();
+        let entry = main.0 as usize;
+        for (block, insts) in self.functions[entry].blocks.iter().enumerate() {
+            for (index, (inst, _)) in insts.iter().enumerate() {
+                let Instruction::Call(f, args) = inst else { continue };
+                let name = &self.functions[f.0 as usize].name;
+                if ![
+                    "dx.op.loadInput.",
+                    "dx.op.attributeAtVertex.",
+                    "dx.op.evalCentroid.",
+                    "dx.op.evalSampleIndex.",
+                    "dx.op.evalSnapped.",
+                ]
+                .iter()
+                .any(|op| name.starts_with(op))
+                {
+                    continue;
+                }
+                let Some(Value::Constant(id)) = args.get(1) else { return };
+                let Constant::Int(_, id) = self.constant_of(*id) else { return };
+                let Ok(row) = usize::try_from(*id) else { return };
+                let Some(live) = keep.get_mut(row) else { return };
+                *live = true;
+                reads.push((block, index, row));
+            }
+        }
+        if keep.iter().all(|&live| live) {
+            return;
+        }
+        let ty = self.ty(Type::Int(32));
+        let mut retained = 0;
+        let ids: Vec<_> = keep
+            .iter()
+            .map(|&live| {
+                let id = retained;
+                retained += i64::from(live);
+                self.constant(Constant::Int(ty, id))
+            })
+            .collect();
+        for (block, index, row) in reads {
+            if let Instruction::Call(_, args) = &mut self.functions[entry].blocks[block][index].0 {
+                args[1] = Value::Constant(ids[row]);
+            }
+        }
+        let mut keep = keep.into_iter();
+        inputs.retain(|_| keep.next().expect("one flag per signature element"));
+    }
+
     /// Drop declared functions nothing calls or names (the validator refuses
     /// an unused declaration), renumbering the others.
     pub fn drop_unused_declarations(&mut self) {

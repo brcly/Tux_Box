@@ -30,6 +30,7 @@ fn reads_each_format_with_relocated_parameter_table() {
         assert_eq!(
             signature(&file, &[tag]).unwrap(),
             [SigElement {
+                interpolation: None,
                 name: "Sample".into(),
                 index: 5,
                 sysval: 7,

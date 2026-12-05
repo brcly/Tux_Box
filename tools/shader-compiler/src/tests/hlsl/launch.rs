@@ -23,6 +23,7 @@ fn fssm(user: &[[u32; 5]], enabled: u32) -> Vec<u8> {
 fn pixel(words: &[u32]) -> ShaderExtract {
     let isa: Vec<u8> = words.iter().chain(&[0xbf81_0000]).flat_map(|w| w.to_le_bytes()).collect();
     let element = |name: &str, sysval, comp_type, rw_mask| SigElement {
+        interpolation: None,
         name: name.into(),
         index: 0,
         sysval,

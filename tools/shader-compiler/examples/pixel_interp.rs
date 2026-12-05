@@ -67,6 +67,7 @@ fn shader(variant: &str) -> ShaderExtract {
     };
     let isa: Vec<u8> = words.iter().chain(&[0xbf81_0000]).flat_map(|w| w.to_le_bytes()).collect();
     let attribute = |index: u32| SigElement {
+        interpolation: None,
         name: "TEXCOORD".into(),
         index,
         sysval: 0,
@@ -98,6 +99,7 @@ fn shader(variant: &str) -> ShaderExtract {
         has_root_sig: false,
         input_sig: vec![
             SigElement {
+                interpolation: None,
                 name: "SV_Position".into(),
                 index: 0,
                 sysval: 1,
@@ -110,6 +112,7 @@ fn shader(variant: &str) -> ShaderExtract {
             attribute(1),
         ],
         output_sig: vec![SigElement {
+            interpolation: None,
             name: "SV_Target".into(),
             index: 0,
             sysval: 64,

@@ -433,10 +433,8 @@ impl Lowering<'_, '_> {
         // 4 LOD, 5 bias, 6 bias and clamp, 7 LOD zero.
         let supported = if gather {
             (matches!(modi, 0 | 7) || (modi == 4 && !cmp)) && matches!(dim, 1 | 5)
-        } else if cmp {
-            matches!(modi, 0 | 7)
         } else {
-            !(matches!(modi, 2 | 3) && dim == 3)
+            !cmp || matches!(modi, 0 | 7)
         };
         if !supported {
             return refuse();
@@ -524,14 +522,14 @@ impl Lowering<'_, '_> {
         };
         let f32 = self.dx.t.f32;
         let undef_f = self.dx.undef(f32);
-        let gradients = if matches!(modi, 2 | 3) {
+        let mut gradients = if matches!(modi, 2 | 3) {
             let nder = match dim {
                 0 | 4 => 1,
-                1 | 5 => 2,
+                1 | 3 | 5 => 2,
                 _ => 3,
             };
-            let mut dx = vec![undef_f; 3];
-            let mut dy = vec![undef_f; 3];
+            let mut dx = [undef_f; 3];
+            let mut dy = [undef_f; 3];
             for slot in dx.iter_mut().take(nder) {
                 *slot = float_at(self, next)?;
                 next += 1;
@@ -569,8 +567,21 @@ impl Lowering<'_, '_> {
             && if implicit { *self.sample_loops.get(&i).ok_or("direct: missing sample loop analysis")? } else { false };
         if dim == 3 {
             // A cube is addressed by the hardware's (s, t, face) (`tb_cube_dir`).
-            let direction = self.cube_direction(block, coords[0], coords[1], coords[2]);
-            coords[..3].copy_from_slice(&direction);
+            let rounded = self.round_ne(block, coords[2]);
+            let face = self.emit_fp_to_si(block, rounded);
+            let center = self.fconst(1.5f32.to_bits());
+            let s = self.fast_sub(block, coords[0], center);
+            let t = self.fast_sub(block, coords[1], center);
+            let one = self.fconst(1.0f32.to_bits());
+            coords[..3].copy_from_slice(&self.cube_vector(block, s, t, face, one));
+            if let Some((dx, dy)) = &mut gradients {
+                // The face is fixed for each gradient: the major axis has
+                // derivative zero, and ds/dt have no center bias.
+                let zero = self.fconst(0);
+                for grad in [dx, dy] {
+                    *grad = self.cube_vector(block, grad[0], grad[1], face, zero);
+                }
+            }
         }
         let (block, texture) = match texture_res {
             Ok(slot) => (block, self.image_handle(slot, false, dim)?.0),
@@ -1135,21 +1146,21 @@ impl Lowering<'_, '_> {
         Ok(block)
     }
 
-    /// `tb_cube_dir(s, t, face)`: the direction a TextureCube sample takes
-    /// for the hardware's face coordinates, each in [1, 2].
-    fn cube_direction(&mut self, block: usize, s: Value, t: Value, face: Value) -> [Value; 3] {
-        let (half3, two) = (self.fconst(1.5f32.to_bits()), self.fconst(2.0f32.to_bits()));
-        let us = self.fast_sub(block, s, half3);
-        let u = self.fast_mul(block, us, two);
-        let vt = self.fast_sub(block, t, half3);
-        let v = self.fast_mul(block, vt, two);
-        let rounded = self.round_ne(block, face);
-        let f = self.emit_fp_to_si(block, rounded);
+    /// Orient a centered face coordinate or its derivative along the cube axes.
+    fn cube_vector(&mut self, block: usize, s: Value, t: Value, f: Value, major: Value) -> [Value; 3] {
+        let two = self.fconst(2.0f32.to_bits());
+        let u = self.fast_mul(block, s, two);
+        let v = self.fast_mul(block, t, two);
         let (nu, nv) = (self.negate_float(block, u), self.negate_float(block, v));
-        let (one, minus_one) = (self.fconst(1.0f32.to_bits()), self.fconst((-1.0f32).to_bits()));
-        let mut r = [nu, nv, minus_one];
-        let cases: [(u32, [Value; 3]); 5] =
-            [(4, [u, nv, one]), (3, [u, minus_one, nv]), (2, [u, one, v]), (1, [minus_one, nv, u]), (0, [one, nv, nu])];
+        let negative_major = self.negate_float(block, major);
+        let mut r = [nu, nv, negative_major];
+        let cases: [(u32, [Value; 3]); 5] = [
+            (4, [u, nv, major]),
+            (3, [u, negative_major, nv]),
+            (2, [u, major, v]),
+            (1, [negative_major, nv, u]),
+            (0, [major, nv, nu]),
+        ];
         for (n, value) in cases {
             let at = self.dx.i32(n);
             let here = self.compare(block, Predicate::Eq, f, at);

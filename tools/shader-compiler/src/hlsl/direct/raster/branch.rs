@@ -359,9 +359,72 @@ impl Scope {
 pub(super) struct Forward {
     pending: BTreeMap<usize, Vec<Scope>>,
     no_fallthrough: bool,
+    joined_words: Option<JoinedWords>,
+}
+
+/// Plain SGPR words present on just one edge of a pixel join.
+struct JoinedWords {
+    at: usize,
+    block: usize,
+    missing: [(usize, Vec<u8>); 2],
+}
+
+impl JoinedWords {
+    fn new(l: &Lowering, state: &State, block: usize, scope: &Scope) -> Option<Self> {
+        if l.em.ex.stage != Stage::Pixel || scope.quad_guard {
+            return None;
+        }
+        let only = |a: &State, b: &State| -> Vec<u8> {
+            a.defined
+                .iter()
+                .filter_map(|(reg, kind)| {
+                    let Reg::S(n) = reg else { return None };
+                    (*kind == Defined::Word && b.defined.get(reg) != Some(kind)).then_some(*n)
+                })
+                .collect()
+        };
+        let left = only(state, &scope.other_arm);
+        let right = only(&scope.other_arm, state);
+        (!left.is_empty() || !right.is_empty()).then_some(Self {
+            at: l.current,
+            block: scope.after,
+            missing: [(scope.other_predecessor, left), (block, right)],
+        })
+    }
 }
 
 impl Forward {
+    /// A subsequent guard can exclude the edge on which a word was missing.
+    /// Keep the normal SSA phi as its value and the original load in its arm.
+    pub fn recover_words(&mut self, l: &Lowering, state: &mut State, scope: &mut Scope, inside: usize) {
+        let Some(join) = self.joined_words.take() else { return };
+        if join.block != scope.other_predecessor {
+            return;
+        }
+        let span = &l.em.insns[join.at..l.current];
+        // Only register operations may intervene. In particular, a synthesized
+        // control-flow region can invalidate scalar provenance without writing a word.
+        if !span.iter().all(|i| {
+            matches!(i.enc, Enc::Sop1 | Enc::Sop2 | Enc::Sopc | Enc::Sopk)
+                || i.mnemonic.starts_with("v_cmp_")
+                || matches!(i.mnemonic.as_str(), "s_nop" | "s_waitcnt" | "v_mov_b32")
+        }) {
+            return;
+        }
+        for (pred, words) in join.missing {
+            if words.is_empty() {
+                continue;
+            }
+            let Some(to) = l.body.successor_on_edge(join.block, pred, |v| l.known(v)) else { continue };
+            let defined = if to == inside { &mut scope.other_arm.defined } else { &mut state.defined };
+            for word in words {
+                if !span.iter().any(|i| crate::rdna2::clobbers_scalar(i, word)) {
+                    defined.entry(Reg::S(word)).or_insert(Defined::Word);
+                }
+            }
+        }
+    }
+
     pub fn add(&mut self, scope: Scope) {
         self.pending.entry(scope.target).or_default().push(scope);
     }
@@ -388,6 +451,7 @@ impl Forward {
 
     pub fn enter(&mut self, l: &mut Lowering, mut block: usize, state: &mut State) -> Result<usize, String> {
         for edge in self.pending.remove(&l.current).into_iter().flatten() {
+            self.joined_words = if self.no_fallthrough { None } else { JoinedWords::new(l, state, block, &edge) };
             block = if self.no_fallthrough {
                 self.no_fallthrough = false;
                 edge.after_return(l, state)

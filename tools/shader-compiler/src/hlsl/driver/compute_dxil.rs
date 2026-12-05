@@ -50,6 +50,9 @@ pub fn translate_compute_dxil(ex: &ShaderExtract, wave32_host: bool) -> Result<C
         let prepared = pipeline::prepare_stage(ex, insns, None, &mut false, false, None)?
             .ok_or("direct: persistent compute lowering is not supported")?;
         if wave32_host && prepared.em.required_wave_size == Some(64) {
+            if paired_wave64::single_wave_control(ex, total) {
+                return paired_wave64::lower_paired(ex, false);
+            }
             return Err("direct: this program needs a paired wave64 lowering on a wave32 host".into());
         }
         prepared.lower()

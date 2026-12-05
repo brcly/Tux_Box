@@ -134,6 +134,8 @@ fn rounding_changes_must_be_dead_or_overwritten_after_the_guard() {
     };
     assert!(check(&[0x7e10028b, 0xbf810000])); // integer output does not read FP_ROUND16_64
     assert!(check(&[0x5e100300, 0xbf810000])); // explicit RTZ pack also ignores it
+    assert!(check(&[0x7e141709, 0xbf810000])); // f16 -> f32 is exact
+    assert!(!check(&[0x7e141709, 0x7e121508, 0xbf810000])); // widening cannot hide a later narrowing
     assert!(!check(&[0x7e121508, 0xbf810000])); // later f32 -> f16 conversion
     assert!(!check(&[0xb9000881, 0xbf810000])); // read back MODE[3:2]
     assert!(check(&[0xba800881, 3, 0x7e121508, 0xbf810000])); // unconditional overwrite

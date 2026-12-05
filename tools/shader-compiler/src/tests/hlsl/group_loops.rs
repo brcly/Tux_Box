@@ -58,8 +58,16 @@ pub(crate) fn mesh(words: &[u32]) -> ShaderExtract {
     fssm.extend((image.len() as u64).to_le_bytes());
     fssm.extend(image);
     let program = tuxbox_dxbc::fssm::decode(&fssm).unwrap();
-    let position =
-        SigElement { name: "SV_Position".into(), index: 0, sysval: 1, comp_type: 3, register: 0, mask: 15, rw_mask: 0 };
+    let position = SigElement {
+        interpolation: None,
+        name: "SV_Position".into(),
+        index: 0,
+        sysval: 1,
+        comp_type: 3,
+        register: 0,
+        mask: 15,
+        rw_mask: 0,
+    };
     ShaderExtract {
         stage: Stage::Mesh,
         shader_model: (6, 5),

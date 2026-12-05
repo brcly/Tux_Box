@@ -1106,8 +1106,8 @@ impl QuadExec {
         }
     }
 
-    /// FI=1, all rows and banks enabled. Every lane issues the quad read in
-    /// the same straight-line DXIL block, including uncovered neighbors.
+    /// All four host lanes issue the read together, including raster helpers.
+    /// A DPP reduction needs whole-quad EXEC on both guest instructions.
     pub(super) fn exchange(
         &mut self,
         l: &mut Lowering,
@@ -1122,7 +1122,15 @@ impl QuadExec {
         }
         l.check_raster_operand(&ins.src[0], initialized)?;
         let src = l.read(block, &ins.src[0])?;
-        let value = if ins.mnemonic == "ds_swizzle_b32" {
+        let value = if let Some(axis) = crate::hlsl::pixel_quad::quad_reduction_axis(ins) {
+            let other = quad_read(l, block, src, axis);
+            match ins.mnemonic.as_str() {
+                "v_min_u32" => l.pick(block, Predicate::Ult, src, other),
+                "v_max_u32" => l.pick(block, Predicate::Ugt, src, other),
+                "v_or_b32" => l.bin(block, BinOp::Or, src, other),
+                _ => return Err("direct: unsupported quad reduction".into()),
+            }
+        } else if ins.mnemonic == "ds_swizzle_b32" {
             let pattern = ins.raw[0] & 255;
             let lane = pattern & 3;
             if ins.raw[0] & 0xffff_ff00 != 0xd8d4_8000 || ins.raw[1] & 0x00ff_ff00 != 0 || pattern != lane * 0x55 {

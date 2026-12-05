@@ -2,7 +2,16 @@ use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
 fn element(register: u32, comp_type: u32, mask: u8) -> SigElement {
-    SigElement { name: "TEXCOORD".into(), index: register, sysval: 0, comp_type, register, mask, rw_mask: mask }
+    SigElement {
+        interpolation: None,
+        name: "TEXCOORD".into(),
+        index: register,
+        sysval: 0,
+        comp_type,
+        register,
+        mask,
+        rw_mask: mask,
+    }
 }
 
 fn slice(register: u32, component: usize, channel: usize, count: usize) -> Slice {

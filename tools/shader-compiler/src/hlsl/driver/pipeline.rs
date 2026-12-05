@@ -333,6 +333,9 @@ pub(super) fn prepare_stage<'a>(
     if lone_lane::on() {
         lone_lane::prepare(&mut insns)?;
     }
+    if is_ps {
+        pixel_quad::prepare_quad_reductions(&mut insns);
+    }
     if is_ps && !direct_raster {
         pixel_quad::converge_swizzle_arms(&mut insns);
     }
@@ -679,17 +682,26 @@ pub(super) fn prepare_stage<'a>(
         return Err("conflicting wave widths for ballot and reduction".into());
     }
     let register_wave_size = em.packed.as_ref().and_then(|plan| plan.register_wave_size);
-    em.straight_pixel_quad =
-        (ex.stage == Stage::Pixel && !em.pixel_heap).then(|| pixel_quad::straight_prefix(&em.insns)).flatten();
+    let quad_reduction = is_ps && em.insns.iter().any(|ins| pixel_quad::quad_reduction_axis(ins).is_some());
+    em.straight_pixel_quad = (is_ps && !em.pixel_heap)
+        .then(|| pixel_quad::straight_prefix(&em.insns, quad_reduction && crate::meta::pixel_wave32(&ex.fssm)))
+        .flatten();
+    if quad_reduction && !direct_raster && em.straight_pixel_quad.is_none() {
+        return Err("pixel DPP8 reduction needs a converged whole-quad prefix".into());
+    }
     // A prefix the straight-prefix proof rejects still lowers each quad exchange: admit it when
     // nothing else crosses lanes and each exchange is unguarded or behind a proven-uniform guard.
     let non_straight = ex.stage == Stage::Pixel && !em.pixel_heap && em.straight_pixel_quad.is_none();
     let per_quad_only = non_straight && pixel_quad::per_quad_only(&em.insns);
     let per_quad_guard = per_quad_only.then(|| pixel_quad::quad_guard(&em.insns)).flatten();
     // Direct raster tracks EXEC per instruction and requires a complete quad at
-    // each native axis move. Source emission still uses its control-flow proof.
-    let direct_axis_moves =
-        direct_raster && em.insns.iter().filter(|i| is_quad_exchange(i)).all(pixel_quad::straight_axis_move);
+    // each native axis exchange. Source emission still uses its control-flow proof.
+    let direct_axis_moves = direct_raster
+        && em
+            .insns
+            .iter()
+            .filter(|i| is_quad_exchange(i))
+            .all(|ins| pixel_quad::straight_axis_move(ins) || pixel_quad::quad_reduction_axis(ins).is_some());
     let per_quad_pixel = per_quad_only
         && (per_quad_guard.is_none() || direct_axis_moves)
         && required_wave_size.is_none()

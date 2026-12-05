@@ -34,6 +34,12 @@ impl Element {
         self.register != u8::MAX
     }
 
+    /// Ordinary and conservative pixel depth outputs all use MRTZ.X.
+    #[must_use]
+    pub fn is_depth(&self) -> bool {
+        matches!(self.semantic, 17..=19)
+    }
+
     fn signature_register(&self) -> u32 {
         if self.allocated() { u32::from(self.register) } else { u32::MAX }
     }
@@ -86,28 +92,59 @@ fn word(buf: &mut Vec<u8>, n: u32) {
     buf.extend(n.to_le_bytes());
 }
 
-fn name_offset(table: &mut Vec<u8>, name: &str) -> u32 {
-    let mut offset = 0;
-    for entry in table.split_inclusive(|&b| b == 0) {
-        if entry.strip_suffix(&[0]) == Some(name.as_bytes()) {
-            return offset;
+pub(crate) fn packed_names(elements: &[Element]) -> bool {
+    elements.iter().enumerate().any(|(i, e)| {
+        e.semantic == 0 && elements[..i].iter().any(|other| e.register == other.register && e.name == other.name)
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ValidatorVersion {
+    V1_6,
+    V1_9,
+}
+
+impl ValidatorVersion {
+    fn raster(stage: Kind, inputs: &[Element], features: u64) -> Self {
+        // In 1.6 each user row owns its name, giving packed records distinct
+        // sort keys on both hosts. LOD clamps need the newer feature accounting:
+        // validators before 1.8 do not recognize their TiledResources requirement.
+        const TILED_RESOURCES: u64 = 1 << 8;
+        if stage == Kind::Pixel && features & TILED_RESOURCES == 0 && packed_names(inputs) {
+            Self::V1_6
+        } else {
+            Self::V1_9
         }
-        offset += entry.len() as u32;
     }
-    table.extend(name.bytes());
+}
+
+fn name_offset(table: &mut Vec<u8>, e: &Element, version: ValidatorVersion) -> u32 {
+    // The 1.6 format owns a separate string for each user-defined element.
+    // DXC's DxilProgramSignatureWriter shares canonical system names in both formats.
+    if version == ValidatorVersion::V1_9 || e.semantic != 0 {
+        let mut offset = 0;
+        for entry in table.split_inclusive(|&b| b == 0) {
+            if entry.strip_suffix(&[0]) == Some(e.name.as_bytes()) {
+                return offset;
+            }
+            offset += entry.len() as u32;
+        }
+    }
+    let offset = table.len() as u32;
+    table.extend(e.name.bytes());
     table.push(0);
     offset
 }
 
-fn signature(elements: &[Element], output: bool) -> Vec<u8> {
+fn signature(elements: &[Element], output: bool, version: ValidatorVersion) -> Vec<u8> {
     let count = elements.len() as u32;
     let mut buf = Vec::new();
     word(&mut buf, count);
     word(&mut buf, 8);
     let mut names = Vec::new();
-    // Strings follow declaration order. Records are stably sorted by physical register.
-    let mut ordered: Vec<_> = elements.iter().map(|e| (e, name_offset(&mut names, &e.name))).collect();
-    ordered.sort_by_key(|(e, _)| e.register);
+    // DXIL records sort by stream (always zero here), register, then string-table offset.
+    let mut ordered: Vec<_> = elements.iter().map(|e| (e, name_offset(&mut names, e, version))).collect();
+    ordered.sort_by_key(|(e, offset)| (e.register, *offset));
     for (e, name) in ordered {
         for n in [0, 8 + 32 * count + name, e.index, e.system, u32::from(e.component), e.signature_register()] {
             word(&mut buf, n);
@@ -117,7 +154,9 @@ fn signature(elements: &[Element], output: bool) -> Vec<u8> {
         word(&mut buf, 0);
     }
     buf.extend(names);
-    buf.resize(buf.len().next_multiple_of(4), 0);
+    if version == ValidatorVersion::V1_9 {
+        buf.resize(buf.len().next_multiple_of(4), 0);
+    }
     buf
 }
 
@@ -147,14 +186,15 @@ impl Raster {
         })
     }
 
-    /// The PSV version 3 runtime info followed by strings, indices, elements
+    /// The PSV runtime info followed by strings, indices, elements
     /// and one padded dependency table for stream zero.
-    fn psv(&self, bindings: &[container::Binding]) -> Vec<u8> {
-        let mut data = vec![0; 56];
-        data[0] = 52;
+    fn psv(&self, bindings: &[container::Binding], version: ValidatorVersion) -> Vec<u8> {
+        let info_bytes = if version == ValidatorVersion::V1_6 { 48 } else { 52 };
+        let mut data = vec![0; 4 + info_bytes];
+        data[0] = info_bytes as u8;
         data[4] = u8::from(self.outputs.iter().any(|e| match self.stage {
             Kind::Vertex => e.semantic == 3,
-            Kind::Pixel => e.semantic == 17,
+            Kind::Pixel => e.is_depth(),
             Kind::Compute | Kind::Mesh | Kind::Geometry => false,
         }));
         if let Some(g) = self.geometry {
@@ -186,7 +226,7 @@ impl Raster {
         let mut records = Vec::new();
         for elements in [self.inputs.as_slice(), self.outputs.as_slice(), self.primitive_outputs()] {
             for e in elements {
-                let at = if e.semantic == 0 { name_offset(&mut names, &e.name) } else { 0 };
+                let at = if e.semantic == 0 { name_offset(&mut names, e, version) } else { 0 };
                 let index = indices.iter().position(|i| *i == e.index).unwrap_or_else(|| {
                     indices.push(e.index);
                     indices.len() - 1
@@ -205,8 +245,10 @@ impl Raster {
                 ]);
             }
         }
-        data[52..56].copy_from_slice(&(names.len() as u32).to_le_bytes());
-        names.extend(b"main\0");
+        if version == ValidatorVersion::V1_9 {
+            data[52..56].copy_from_slice(&(names.len() as u32).to_le_bytes());
+            names.extend(b"main\0");
+        }
         names.resize(names.len().next_multiple_of(4), 0);
         container::write_bindings(&mut data, bindings);
         word(&mut data, names.len() as u32);
@@ -229,7 +271,7 @@ impl Raster {
 
     /// Write the entry metadata and wrap the module in a graphics container.
     pub fn finish(
-        &self,
+        mut self,
         mut m: Module,
         main: FunctionId,
         shader_flags: u64,
@@ -237,6 +279,10 @@ impl Raster {
         resources: Option<MdId>,
         bindings: &[container::Binding],
     ) -> Vec<u8> {
+        if self.stage == Kind::Pixel {
+            m.prune_pixel_inputs(main, &mut self.inputs);
+        }
+        let version = ValidatorVersion::raster(self.stage, &self.inputs, features);
         let void = m.ty(Type::Void);
         let int = m.ty(Type::Int(32));
         let byte = m.ty(Type::Int(8));
@@ -260,7 +306,7 @@ impl Raster {
         let profile = m.metadata(Metadata::String(name.into()));
         for (name, items) in [
             ("dx.version", vec![one, six]),
-            ("dx.valver", vec![one, nine]),
+            ("dx.valver", vec![one, if version == ValidatorVersion::V1_6 { six } else { nine }]),
             ("dx.shaderModel", vec![profile, six, six]),
         ] {
             let node = m.metadata(Metadata::Node(items.into_iter().map(Some).collect()));
@@ -367,14 +413,18 @@ impl Raster {
         let bitcode = m.bitcode();
         let mut parts = vec![
             container::part(b"SFI0", &features.to_le_bytes()),
-            container::part(b"ISG1", &signature(&self.inputs, false)),
-            container::part(b"OSG1", &signature(&self.outputs, true)),
+            container::part(b"ISG1", &signature(&self.inputs, false, version)),
+            container::part(b"OSG1", &signature(&self.outputs, true, version)),
         ];
         if !self.primitive_outputs().is_empty() {
-            parts.push(container::part(b"PSG1", &signature(self.primitive_outputs(), true)));
+            parts.push(container::part(b"PSG1", &signature(self.primitive_outputs(), true, version)));
         }
-        parts.push(container::part(b"PSV0", &self.psv(bindings)));
+        parts.push(container::part(b"PSV0", &self.psv(bindings, version)));
         parts.push(container::part(b"DXIL", &container::dxil(self.stage, (6, 6), (1, 6), &bitcode)));
         container::assemble(&parts)
     }
 }
+
+#[cfg(test)]
+#[path = "tests/raster.rs"]
+mod tests;

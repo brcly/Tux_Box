@@ -5,6 +5,7 @@ fn pixel(words: &[u32]) -> ShaderExtract {
     let mut ex = pixel_wave_test_extract();
     ex.has_output_sig = true;
     ex.output_sig.push(crate::meta::SigElement {
+        interpolation: None,
         name: "SV_Target".into(),
         index: 0,
         sysval: 64,
@@ -34,6 +35,7 @@ fn interpolation_requires_both_halves_and_the_original_weights() {
     ex.fssm[..8].copy_from_slice(b"FSSM\x01\x01\0\0");
     ex.fssm[0x248] = 2; // Enable only perspective-center barycentrics.
     ex.input_sig.push(crate::meta::SigElement {
+        interpolation: None,
         name: "TEXCOORD".into(),
         index: 0,
         sysval: 0,
@@ -63,6 +65,7 @@ fn half_interpolation_exposes_only_the_defined_bits() {
     ex.fssm[..8].copy_from_slice(b"FSSM\x01\x01\0\0");
     ex.fssm[0x248] = 2;
     ex.input_sig.push(crate::meta::SigElement {
+        interpolation: None,
         name: "TEXCOORD".into(),
         index: 0,
         sysval: 0,
@@ -251,6 +254,7 @@ fn raster_binary_e64_ops_and_accumulators_have_two_encoded_inputs() {
 fn flat_p0_selects_the_constant_parameter() {
     let mut ex = pixel(&[0xc8020002, 0xf8001801, 0, 0xbf810000]);
     ex.input_sig.push(crate::meta::SigElement {
+        interpolation: None,
         name: "TEXCOORD".into(),
         index: 0,
         sysval: 0,

@@ -35,6 +35,23 @@ def program(stage, code, inputs, outputs, enabled=0, depth_control=0, wave32=Fal
     return container(stage << 16 | 0x60, data, parts)
 
 
+def conservative_position_program(mode=5, register=0):
+    # Fragment Z is the only launch VGPR. Add four times the selected low
+    # half (0.03125) and export the result in MRTZ.X.
+    code = (0x7e0202ff, 0x11112800, 0x7e0216f9, 0x48601, 0x06000300, 0xf8001881, 0, 0xbf810000)
+    position = ("SV_Position", 0, 1, 3, 0, 15, 4)
+    depth = ("SV_DepthGreaterEqual", 0, 67, 3, 0xffffffff, 1, 14)
+    psv = bytearray(validation(0))
+    psv[4] = 1  # Depth output.
+    psv[32:34] = bytes((1, 1))  # One input and one output.
+    psv[35] = 1  # One allocated input row.
+    psv.extend(struct.pack("<5I", 4, 0, 1, 0, 16))  # Strings, indices, record size.
+    psv.extend(struct.pack("<2I8B", 0, 0, 1, register, 0x44, 3, 3, mode, 0, 0))
+    psv.extend(struct.pack("<2I8B", 0, 0, 1, 0, 1, 19, 3, 0, 0, 0))
+    return container(0x60, image(5, code, inputs=1 << 10), [
+        (b"ISGN", signature([position])), (b"OSGN", signature([depth])), (b"PSV0", psv)])
+
+
 def texture_min_program(mode="full", *, wave32=False, returning=False, undefined=False, unknown_primitive=False, op="umin", dim=1, nsa=False, negative=False, wide=False, missing_high=False):
     # Integer texel coordinates and a value that crosses the initial value 17.
     code = [*SAMPLER_PIXEL_CODE[:4], 0x7e0c0f02, 0x7e0e0f03, 0x4a080cc8 if negative or wide else 0x4a080c89]
@@ -187,6 +204,18 @@ def predicate_loop_program(wave32=False, update=False, clobber=False):
                    [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x102, wave32=wave32)
 
 
+def unskipped_counter_program(wave32=False, empty=False, unbound=False):
+    # A scalar loop runs even with empty EXEC. The VGPR write before the
+    # loop is lane-predicated, and the export after the restore reads both.
+    mov = 0x0300 if wave32 else 0x0400
+    code = [0xbea8007e | mov, 0x7e0c0f02, 0x360e0c80 if empty else 0x360e0c81, 0x7e10028b,
+            0x7daa0e80, 0x7e100297, 0xbe9e0380, 0x811e811d if unbound else 0x811e811e, 0xbf06821e,
+            0xbf84fffd, 0xbefe0028 | mov, 0x7e12021e,
+            0xf800180f, 0x09080908, 0xbf810000]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x102, wave32=wave32)
+
+
 def selected_counted_loop_program(rounds=3, wave32=False, empty=False, escape=False):
     mov = 0x0300 if wave32 else 0x0400
     code = [0xbea8007e | mov, 0xbefe097e if wave32 else 0xbefe0a7e,
@@ -314,6 +343,23 @@ MASKED_SCALAR_LOOPS = tuple((f"masked_scalar_{int(narrow)}_{rounds}_{int(guarded
                             narrow, rounds, guarded, empty)
                            for narrow in (False, True) for rounds in (0, 1, 3)
                            for guarded in (False, True) for empty in (False, True))
+
+
+def quad_range_program(wave32=False, cross_quad=False, jump_into_pair=False, partial=False, different_source=False):
+    save = 0xbe88037e if wave32 else 0xbe88047e
+    expand = 0xbefe097e if wave32 else 0xbefe0a7e
+    restore = 0xbefe0308 if wave32 else 0xbefe0408
+    code = [save, *(() if partial else (expand,)), 0x7e0c0f02, 0x7e0e0f03, 0xd7460004, 0x04190907,
+            0x7e0a02ff, 0x9e3779b1, 0xd5690004, 0x02020b04]
+    # Scramble 16*y+x so unsigned extrema and OR give different answers.
+    if jump_into_pair:
+        code += [0xbf820002]
+    for dest, opcode in enumerate((0x26000000, 0x28000000, 0x38000000), 5):
+        code += [opcode | dest << 17 | (5 if different_source else 4) << 9 | 233, 0xde54c104,
+                 opcode | dest << 17 | dest << 9 | 233, (0x00092400 if cross_quad else 0x93601200) | dest]
+    code += [restore, 0xf800180f, 0x04070605, 0xbf810000]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 3)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x302, depth_control=0x1010, wave32=wave32)
 
 
 def raster_byte_pack_program(mode=0):
@@ -476,10 +522,16 @@ def descriptor_retirement_program(wave32=False):
                    bindings=SAMPLER_PIXEL_RESOURCES)
 
 
-def remaining_mask_loop_program(wave32=False, empty=False, escape=False, widen=False, undefined_driver=False):
+def remaining_mask_loop_program(wave32=False, empty=False, escape=False, widen=False, undefined_driver=False,
+                                typed_read=False):
     mov = 0x0300 if wave32 else 0x0400
     code = [0xbea8007e | mov, 0xbefe097e if wave32 else 0xbefe0a7e,
             0x7e0c0f02, 0x36120c87, 0x7e100280]
+    bindings = {}
+    if typed_read:
+        # Load the fixed t3, space2 descriptor into s[16:19] before the loop.
+        code[:0] = [0xbe890380, 0xf4080404, 0xfa000000]
+        bindings = dict(user=[[3, 0, 1, 3, 8]], used=[[0x300, 0, 3, 4, 0x804]], bindings=[[3, 2, 3, 3]])
     if not undefined_driver:
         code += [(0xbe940080 if empty else 0xbe94007e) | mov]
     code += [0xbe9e0380]
@@ -487,18 +539,25 @@ def remaining_mask_loop_program(wave32=False, empty=False, escape=False, widen=F
     code += [0xbefe0014 | mov, 0x7d84121e, 0xbe963c6a if wave32 else 0xbe96246a]
     if widen:
         code += [0xbefe0028 | mov]
-    code += [0x4a100d08, 0x801e811e, 0x8a147e14 if wave32 else 0x8a947e14, 0xbefe0014 | mov]
+    if typed_read:
+        # Read one of two elements while only the retiring lanes are active.
+        code += [0x36180c81, 0xe0002000, 0x80040c0c, 0x7e180f0c, 0x4a101908]
+    else:
+        code += [0x4a100d08]
+    code += [0x801e811e, 0x8a147e14 if wave32 else 0x8a947e14, 0xbefe0014 | mov]
     code += [0xbf850000 | ((head - len(code) - 1) & 0xffff)]
     code += [0xbefe0028 | mov]
     if escape:
         code += [0x7e10021e]
     code += [0xf800180f, 0x08080808, 0xbf810000]
     return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
-                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x102, wave32=wave32)
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x102, wave32=wave32, **bindings)
 
 
-REMAINING_MASK_LOOPS = tuple((f"remaining_mask_{int(narrow)}_{int(empty)}", narrow, empty)
-                            for narrow in (False, True) for empty in (False, True))
+REMAINING_MASK_LOOPS = tuple((f"remaining_mask_{int(narrow)}_{int(empty)}", narrow, empty, False)
+                             for narrow in (False, True) for empty in (False, True)) + (
+    ("remaining_mask_srv_0", False, False, True), ("remaining_mask_srv_1", True, False, True),
+)
 
 
 def wave32_scalar_hi_program(wave32=True):
@@ -1307,20 +1366,20 @@ def guarded_rounding_program(wave32=False, mode="odd", escape=False):
     mov = 0x300 if wave32 else 0x400
     save = 0x3c00 if wave32 else 0x2400
     code = [0xbea8007e | mov, 0xbefe097e if wave32 else 0xbefe0a7e,
-            0x7e0c0f02, 0x7e14028b, 0x7e1002ff, 0x3f801c00, 0xba800881, 3,
+            0x7e0c0f02, 0x7e1202ff, 0x3c00, 0x7e1002ff, 0x3f801c00, 0xba800881, 3,
             0x360e0c84, 0x7d8a0e80, 0xbe94006a | save, 0xbf880000]
     outer = len(code) - 1
     code += [0x360e0c81, 0x7d8a0e80 if mode == "odd" else 0x7d840e82 if mode == "empty" else 0x7d840d06,
              0xbe96006a | save, 0xbf880000]
     inner = len(code) - 1
-    code += [0xba800881, 0, 0x7e121508, 0x7e141709]
+    code += [0xba800881, 0, 0x7e121508]
     end = len(code)
     code[outer] |= end - outer - 1
     code[inner] |= end - inner - 1
     code += [0xbefe0014 | mov]
     if escape:
-        code += [0x7e121508, 0x7e141709]
-    code += [0xbefe0028 | mov, 0xf800180f, 0x0a0a0a0a, 0xbf810000]
+        code += [0x7e121508]
+    code += [0xbefe0028 | mov, 0x7e141709, 0xf800180f, 0x0a0a0a0a, 0xbf810000]
     return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
                    [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x102, wave32=wave32)
 
@@ -1476,6 +1535,46 @@ def shared_backup_program(wave32=False, empty=False, missing=False):
     return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 3)],
                    [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x302, wave32=wave32,
                    user=[[0, 0, 1, 500, 8]], used=[[2, 0, 500, 0, 0x804]], bindings=[[2, 0, 500, 500]])
+
+
+def conditional_word_program(wave32=False, mode="guarded"):
+    # The draw constant s10 chooses which load executes. On the guarded path
+    # s21 records whether s20 was initialized. The unsafe variant lies about it.
+    code = [0xbe890380, 0xf4080004, 0xfa000000, 0x7e10028b]
+    if mode in ("reuse", "unsafe_reuse"):
+        # The skipped arm keeps a table pointer in the same SGPR.
+        code += [0xbe940308]
+    if mode == "both":
+        code += [0xbf06800a, 0xbf850003, 0xf4200500, 0xfa000010,
+                 0xbf820002, 0xf4200500, 0xfa000000]
+    elif mode in ("wqm", "vote"):
+        # With whole-quad EXEC the vector flag is uniform. Without that proof,
+        # the emitted wave vote can include invocations from another edge.
+        if mode == "wqm":
+            code += [0xbea8037e, 0xbefe097e] if wave32 else [0xbea8047e, 0xbefe0a7e]
+        code += [0x7e0e0280, 0xbf06800a, 0xbf850003, 0xf4200500, 0xfa000010, 0x7e0e02c1,
+                 0x7d840ec1, 0x8a6a6a7e if wave32 else 0x8aea6a7e, 0xbf870003]
+    elif mode == "masked":
+        # Bit 1 forces the guard on the missing edge regardless of s10.
+        code += [0xbe950382, 0xbf06800a, 0xbf850003, 0xf4200500, 0xfa000010, 0xbe950380,
+                 0x8816150a, 0x87168216, 0xbf850003]
+    else:
+        code += [0xbe9503c1 if mode in ("unsafe", "unsafe_reuse") else 0xbe950380,
+                 0xbf06800a, 0xbf850003, 0xf4200500, 0xfa000010, 0xbe9503c1,
+                 0xbf068015, 0xbf850003]
+    code += [0x8714ff14, 0x100000, 0x7e100214]
+    if mode == "wqm":
+        code += [0xbefe0328 if wave32 else 0xbefe0428]
+    if mode == "escape":
+        code += [0x7e100214]  # Unconditional use after the second join.
+    code += [0xf800180f, 0x08080808, 0xbf810000]
+    return program(0, code, [], [("SV_Target", 0, 64, 1, 0, 15, 0)], wave32=wave32,
+                   user=[[3, 0, 1, 5, 8], [0, 0, 1, 500, 0x10a]],
+                   used=[[0x302, 0, 5, 0, 0x804], [2, 0, 500, 0, 0x10a04]], bindings=[[2, 1, 5, 5], [2, 0, 500, 500]])
+
+
+CONDITIONAL_WORDS = tuple((f"conditional_word_{int(narrow)}_{mode}", narrow, mode)
+                          for narrow in (False, True) for mode in ("guarded", "masked", "both", "wqm", "reuse"))
 
 
 def uniform_buffer_program(wave32=False, mode="full", varying=False, cbv=False):
@@ -2032,16 +2131,62 @@ def selected_mask_program(condition=True, invert=False, wave32=False, empty=Fals
                    [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x302, wave32=wave32)
 
 
-def guarded_cube_program():
-    sample_at = SAMPLER_PIXEL_CODE.index(0xf09c0108)
-    code = (*SAMPLER_PIXEL_CODE[:10], 0x7e000f02, 0x7e020f03, 0x2c0c0081, 0x260c0c85,
+def gradient_code(cube, clamp_register=None):
+    # With integer pixel Y in v1, bits 1, 2 and 3 independently set the
+    # clamp in v9, ds/dx in v10, and dt/dy in v11. Both cross terms are zero.
+    code = [0x2c120281, 0x36121281, 0x7e120d09,
+            0x2c140282, 0x36141481, 0x7e140d0a,
+            0x2c160283, 0x36161681, 0x7e160d0b, 0x7e180280]
+    # Nonsequential addresses: four gradients, coordinates, then optional clamp.
+    last = 0x0605 if cube else 5
+    opcode = 0xf088011c if cube else 0xf088010c
+    if clamp_register is not None:
+        last |= clamp_register << (16 if cube else 8)
+        opcode |= 1 << 18
+    return [*code, opcode, 0x00a1070a, 0x040b0c0c, last]
+
+
+def planar_gradient_clamp_program(wave32=False, clamp_register=9):
+    at = SAMPLER_PIXEL_CODE.index(0xf09c0108)
+    code = [*SAMPLER_PIXEL_CODE[:at], 0x7e020f03, *gradient_code(False, clamp_register),
+            *SAMPLER_PIXEL_CODE[at + 2:]]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 3)], [("SV_Target", 0, 64, 1, 0, 1, 0)],
+                   enabled=0x302, wave32=wave32, user=SAMPLER_PIXEL_USER, used=SAMPLER_PIXEL_USED,
+                   bindings=SAMPLER_PIXEL_RESOURCES)
+
+
+def cube_sample_program(*, heap=False, guarded=False, wave32=False, lod=False, lod_register=9, gradient=None):
+    # Pairs of pixel columns select successive faces. X and Y alternate
+    # between the four texel centers in the hardware's [1, 2] coordinates.
+    if heap:
+        descriptor = (0xbe800309, 0xbe810380, 0x8f028508, 0xf40c0100, 0x04000000)
+        user = [[0, 0, 1, 500, 8], [5, 0, 1, 0, 9]]
+        used = [[2, 0, 500, 0, 0x804], SAMPLER_PIXEL_USED[1]]
+        bindings = [[2, 0, 500, 500], SAMPLER_PIXEL_RESOURCES[1]]
+    else:
+        descriptor = SAMPLER_PIXEL_CODE[:4]
+        user, used, bindings = SAMPLER_PIXEL_USER, SAMPLER_PIXEL_USED, SAMPLER_PIXEL_RESOURCES
+    code = [*descriptor, *SAMPLER_PIXEL_CODE[4:10], 0x7e000f02, 0x7e020f03, 0x2c0c0081, 0x260c0c85,
             0x7e0c0d06, 0x36080081, 0x360a0281, 0x7e080d04, 0x7e0a0d05, 0x100808f0,
-            0x100a0af0, 0x060808ff, 0x3fa00000, 0x060a0aff, 0x3fa00000, 0xbf8cc07f,
-            0x7e0e02ff, 0x41300000, 0xbea8047e, 0x36100084, 0x7daa1080, 0xbf880002,
-            0xf09c0118, 0x00a10704, 0xbefe0428, *SAMPLER_PIXEL_CODE[sample_at + 2:])
-    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
-                   [("SV_Target", 0, 64, 1, 0, 1, 0)], enabled=0x302,
-                   user=SAMPLER_PIXEL_USER, used=SAMPLER_PIXEL_USED, bindings=SAMPLER_PIXEL_RESOURCES)
+            0x100a0af0, 0x060808ff, 0x3fa00000, 0x060a0aff, 0x3fa00000, 0xbf8cc07f]
+    if guarded:
+        code += [0x7e0e02ff, 0x41300000, 0xbea8037e if wave32 else 0xbea8047e,
+                 0x36100084, 0x7daa1080, 0xbf880000]
+        skip = len(code) - 1
+    if gradient in ("grad", "grad_cl"):
+        code += gradient_code(True, lod_register if gradient == "grad_cl" else None)
+    elif lod:
+        # Nonsequential addresses put the row-selected LOD in v9.
+        code += [0x2c120281, 0x36121281, 0x7e120d09, 0xf090011a, 0x00a10704, (lod_register << 16) | 0x0605]
+    else:
+        code += [0xf09c0118, 0x00a10704]
+    if guarded:
+        code[skip] |= len(code) - skip - 1
+        code += [0xbefe0328 if wave32 else 0xbefe0428]
+    code += SAMPLER_PIXEL_CODE[SAMPLER_PIXEL_CODE.index(0xf09c0108) + 2:]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 3)],
+                   [("SV_Target", 0, 64, 1, 0, 1, 0)], enabled=0x302, wave32=wave32,
+                   user=user, used=used, bindings=bindings, features=(1 << 25) if heap else 0)
 
 
 def unskipped_nested_program(wave32=False, empty=False, escape=False, skip_else=False, crossing=False):
@@ -2688,6 +2833,11 @@ def programs(packed=False):
         wide_vs = tuple(0xc0406000 if w == 0x3f828000 else w for w in vs)
         shaders["wide_vertex"] = program(1, wide_vs, [("SV_VertexID", 0, 6, 1, 0, 1, 1)], vs_outputs)
         shaders["half_delta"] = shaders["copy"]
+        # The guest may declare more varyings than this pixel shader reads.
+        # Leave the live packed attributes at their original registers.
+        unused = [("TEXCOORD", 2 * row + col, 0, 3, row, mask, 0)
+                  for row in range(9, 22) for col, mask in enumerate((7, 8))]
+        shaders["copy"] = program(0, ps, [*unused, *ps_inputs], [target], enabled=0x302)
         # Set FP_ROUND16_64 to RTZ, issue both P1s, then retire P2s in reverse.
         rtz = (0xba800881, 3, *ps[:6], 0xd7420009, 0x02020001, 0xd742000a, 0x02020101,
                0xd75a0006, 0x042a0301, 0xd75a0005, 0x04260201, *ps[-3:])
@@ -2828,15 +2978,18 @@ def programs(packed=False):
             shaders[name] = program(0, code, [position], [(*target[:5], 1, 0)], enabled=2,
                                     user=SAMPLER_PIXEL_USER, used=SAMPLER_PIXEL_USED, bindings=SAMPLER_PIXEL_RESOURCES)
         sample_at = SAMPLER_PIXEL_CODE.index(0xf09c0108)
-        # Pairs of pixel columns select successive cube faces. Alternating
-        # X and Y pick all four texel centers of each face.
-        cube = (*SAMPLER_PIXEL_CODE[:10], 0x7e000f02, 0x7e020f03, 0x2c0c0081, 0x260c0c85,
-                0x7e0c0d06, 0x36080081, 0x360a0281, 0x7e080d04, 0x7e0a0d05, 0x100808f0,
-                0x100a0af0, 0x060808ff, 0x3fa00000, 0x060a0aff, 0x3fa00000, 0xbf8cc07f,
-                0xf09c0118, 0x00a10704, *SAMPLER_PIXEL_CODE[sample_at + 2:])
         for name, narrow, mode, half in UNIFORM_SAMPLES:
             shaders[name] = uniform_sample_program(narrow, mode, half)
-        shaders["sample_cube_guard"] = guarded_cube_program()
+        shaders["sample_cube_guard"] = cube_sample_program(guarded=True)
+        shaders["sample_cube_lod"] = cube_sample_program(lod=True)
+        for narrow in (False, True):
+            for mode in ("grad", "grad_cl"):
+                shaders[f"sample_heap_cube_{int(narrow)}_{mode}"] = cube_sample_program(heap=True, wave32=narrow, gradient=mode)
+            shaders[f"sample_grad_cl_{int(narrow)}"] = planar_gradient_clamp_program(narrow)
+            shaders[f"sample_heap_cube_{int(narrow)}_lod"] = cube_sample_program(heap=True, wave32=narrow, lod=True)
+            for guarded in (False, True):
+                shaders[f"sample_heap_cube_{int(narrow)}_{int(guarded)}"] = cube_sample_program(
+                    heap=True, guarded=guarded, wave32=narrow)
         shaders["sample_nested_cmpx"] = nested_sample_program()
         shaders["sample_nested_save"] = nested_sample_program(saveexec=True)
         shaders["sample_nested_shared"] = nested_sample_program(shared_restore=True)
@@ -2848,8 +3001,7 @@ def programs(packed=False):
         shaders["sample_nested_lod"] = nested_sample_program(lod=True)
         shaders["sample_heap_nested"] = nested_sample_program(heap=True)
         shaders["sample_heap_nested_load"] = nested_sample_program(heap=True, descriptor_inside=True)
-        shaders["sample_cube"] = program(0, cube, [(*position[:-1], 3)], [(*target[:5], 1, 0)], enabled=0x302,
-                                         user=SAMPLER_PIXEL_USER, used=SAMPLER_PIXEL_USED, bindings=SAMPLER_PIXEL_RESOURCES)
+        shaders["sample_cube"] = cube_sample_program()
         # A one-texel X derivative gives LOD zero. A bias of one selects the
         # distinct 1x1 mip, while zero preserves the two base-level columns.
         for name, bias in (("sample_bias", 0x7e0602f2), ("sample_bias_zero", 0x7e060280)):
@@ -2972,6 +3124,17 @@ def programs(packed=False):
         shaders["sample_heap_sampler"] = program(0, code, [position], [(*target[:5], 1, 0)], enabled=2,
             user=[*SAMPLER_PIXEL_USER, [6, 0, 1, 0, 10]], used=SAMPLER_PIXEL_USED[:1],
             bindings=SAMPLER_PIXEL_RESOURCES[:1], features=1 << 26)
+        # s20 holds slot 1 across both scalar loops. Its header and latch can
+        # refer to one another in SSA even though neither loop writes s20.
+        prefix = (0xbe82030a, 0xbe830380, *SAMPLER_PIXEL_CODE[:4], 0xf4080501, 0xfa000010)
+        loops = (0xbe9e0380, 0xbe9f0380, 0x811f811f, 0xbf06831f, 0xbf84fffd,
+                 0x811e811e, 0xbf06821e, 0xbf84fff9)
+        for narrow in (False, True):
+            shaders[f"sample_heap_sampler_counter_{int(narrow)}"] = program(
+                0, (*prefix, *loops, *SAMPLER_PIXEL_CODE[SAMPLER_PIXEL_CODE.index(0x7e0802ff):]),
+                [position], [(*target[:5], 1, 0)], enabled=2, wave32=narrow,
+                user=[*SAMPLER_PIXEL_USER, [6, 0, 1, 0, 10]], used=SAMPLER_PIXEL_USED[:1],
+                bindings=SAMPLER_PIXEL_RESOURCES[:1], features=1 << 26)
         # Root constant b500 chooses one of two sampler descriptors at draw time.
         code = (0xbe82030a, 0xbe830380, 0x890e8008, 0x8f0e840e, *SAMPLER_PIXEL_CODE[:4], 0xf4080501, 0x1c000000,
                 *SAMPLER_PIXEL_CODE[SAMPLER_PIXEL_CODE.index(0x7e0802ff):])
@@ -3280,6 +3443,8 @@ def programs(packed=False):
         shaders["conditional_load"] = program(0, conditional_load, [], [target],
             user=[[3, 0, 1, 5, 8], [0, 0, 1, 500, 0x10a]],
             used=[[0x302, 0, 5, 0, 0x804], [2, 0, 500, 0, 0x10a04]], bindings=[[2, 1, 5, 5], [2, 0, 500, 500]])
+        for name, narrow, mode in CONDITIONAL_WORDS:
+            shaders[name] = conditional_word_program(narrow, mode)
         # The primitive mask follows a root table in s8. Interleave the two
         # interpolation pairs and finish them in reverse destination order.
         interp = (0xbe870309, 0xbefc0307, ps[0], ps[2], 0x7e140303, ps[3], ps[1],
@@ -3310,6 +3475,8 @@ def programs(packed=False):
         swizzle = (0xbe88047e, 0xbefe0a7e, 0x7e0c0f02, 0x7e0e0f03, 0xd7460000, 0x04190907, 0x4a000081,
                    0xd8d48000, 0x04000000, 0xd8d48055, 0x05000000, 0xd8d480aa, 0x06000000, 0xd8d480ff, 0x07000000,
                    0xbefe0408, 0xf800180f, 0x07060504, 0xbf810000)
+        for narrow in (False, True):
+            shaders[f"quad_range_{32 if narrow else 64}"] = quad_range_program(narrow)
         shaders["swizzle"] = program(0, swizzle, [(*position[:-1], 3)], [target], enabled=0x302, depth_control=0x1010)
         # Odd X lanes execute four DS reads. Inactive destinations retain 63.
         # An active destination receives zero from each disabled source lane.
@@ -3537,8 +3704,8 @@ def programs(packed=False):
         for narrow in (False, True):
             for limit in (0, 1, 3, 8):
                 shaders[f"retiring_loop_{int(narrow)}_{limit}"] = retiring_loop_program(narrow, limit)
-        for name, narrow, empty in REMAINING_MASK_LOOPS:
-            shaders[name] = remaining_mask_loop_program(narrow, empty)
+        for name, narrow, empty, typed in REMAINING_MASK_LOOPS:
+            shaders[name] = remaining_mask_loop_program(narrow, empty, typed_read=typed)
         for mode in range(4):
             shaders[f"raster_pack_{mode}"] = raster_byte_pack_program(mode)
         shaders["wave32_scalar_hi"] = wave32_scalar_hi_program()
@@ -3554,6 +3721,8 @@ def programs(packed=False):
         for narrow in (False, True):
             for update in (False, True):
                 shaders[f"predicate_loop_{int(narrow)}_{int(update)}"] = predicate_loop_program(narrow, update)
+        for narrow, empty in itertools.product((False, True), repeat=2):
+            shaders[f"unskipped_counter_{int(narrow)}_{int(empty)}"] = unskipped_counter_program(narrow, empty)
         for name, rounds, narrow, empty in SELECTED_COUNTED_LOOPS:
             shaders[name] = selected_counted_loop_program(rounds, narrow, empty)
         for name, rounds, scc1, full, explicit in COUNTED_LOOPS:
@@ -3649,6 +3818,13 @@ def programs(packed=False):
         mrtz = (0x7e0002ff, 0x3e000000, 0x7e02029d, 0xf8001883, 0x00000100, 0xbf810000)
         shaders["depth_export"] = program(0, (*mrtz[:3], 0xf8001881, 0, 0xbf810000), [], [
             ("SV_Depth", 0, 65, 3, 0xffffffff, 1, 14)])
+        # Select packed 0.25 from the high half and halve it, or select
+        # 0.3125 from the low half and double it, before exporting MRTZ.X.
+        for name, semantic, system, select in (("depth_le", "SV_DepthLessEqual", 68, 0x5c600),
+                                               ("depth_ge", "SV_DepthGreaterEqual", 67, 0x44600)):
+            shaders[name] = program(0, (0x7e0002ff, 0x34003500, 0x7e0216f9, select, 0xf8001881, 1, 0xbf810000), [], [
+                (semantic, 0, system, 3, 0xffffffff, 1, 14)])
+        shaders["depth_position"] = conservative_position_program()
         shaders["depth_stencil"] = program(0, mrtz, [], [
             ("SV_Depth", 0, 65, 3, 0xffffffff, 1, 14), ("SV_StencilRef", 0, 69, 1, 0xffffffff, 1, 14)])
 
@@ -3672,7 +3848,7 @@ def draw(args, layout):
                 if layout == "geometry":
                     if name not in ("triangle_geometry", "rooted_geometry", "e64"):
                         continue
-                elif name in ("early", "late", "keep", "depth_export", "depth_stencil"):
+                elif name in ("early", "late", "keep", "depth_export", "depth_stencil", "depth_le", "depth_ge", "depth_position"):
                     if layout != "depth":
                         continue
                 elif layout == "depth" or name.endswith("geometry") or name.startswith("sample_") != sampling:
@@ -3686,12 +3862,66 @@ def draw(args, layout):
             unsigned = trial / (name + ".dxil")
             subprocess.run([args.emitter, source, "--dxil-out", unsigned], check=True)
             subprocess.run([args.dxv, unsigned, "-o", trial / (name + ".cso")], check=True)
+            if name in ("depth_le", "depth_ge", "depth_position"):
+                semantic, value = ("SV_DepthLessEqual", 0.125) if name == "depth_le" else ("SV_DepthGreaterEqual", 0.625)
+                reference = trial / (name + "_reference.hlsl")
+                if name == "depth_position":
+                    reference.write_text("float main(noperspective centroid float4 p : SV_Position) : "
+                                         "SV_DepthGreaterEqual { return p.z + 0.125; }")
+                else:
+                    reference.write_text(f"float main() : {semantic} {{ return {value}; }}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference,
+                                "-Fo", trial / (name + "_reference.cso")], check=True)
             if name.startswith(("scheduled_kill_", "scheduled_retire_")):
                 predicate = "true" if name.endswith("_1") else "(uint(p.x) & 1) == 0"
                 reference = trial / (name + "_reference.hlsl")
                 shader = (f"if({predicate}) discard; uint v=23;" if name.startswith("scheduled_kill_")
                           else f"uint v={predicate}?23:31;")
                 reference.write_text("uint4 main(float4 p:SV_Position):SV_Target{" + shader + "return v.xxxx;}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("sample_heap_cube_"):
+                reference = trial / (name + "_reference.hlsl")
+                mip = "(y >> 1) & 1u" if name.endswith("_lod") else "0"
+                guard = "if (!(x & 4)) return asuint(11.0);" if name.endswith("_1") else ""
+                sample = f"return asuint(tex.SampleLevel(samp, dirs[face], {mip}).x);"
+                if name.endswith(("_grad", "_grad_cl")):
+                    clamp = ", (y >> 1) & 1u" if name.endswith("_grad_cl") else ""
+                    sample = f"""
+    float3 ds[6] = {{float3(0,0,-2), float3(0,0,2), float3(2,0,0),
+                    float3(2,0,0), float3(2,0,0), float3(-2,0,0)}};
+    float3 dt[6] = {{float3(0,-2,0), float3(0,-2,0), float3(0,0,2),
+                    float3(0,0,-2), float3(0,-2,0), float3(0,-2,0)}};
+    return asuint(tex.SampleGrad(samp, dirs[face], ds[face] * ((y >> 2) & 1u),
+                                 dt[face] * ((y >> 3) & 1u){clamp}).x);"""
+                reference.write_text("""
+cbuffer Choice : register(b500) { uint slot; };
+SamplerState samp : register(s0);
+uint main(float4 p : SV_Position) : SV_Target {
+    uint x = uint(p.x), y = uint(p.y);
+    """ + guard + """
+    float u = (x & 1) ? 0.5 : -0.5;
+    float v = (y & 1) ? 0.5 : -0.5;
+    float3 dirs[6] = {float3(1,-v,-u), float3(-1,-v,u), float3(u,1,v),
+                      float3(u,-1,-v), float3(u,-v,1), float3(-u,-v,-1)};
+    TextureCube<float4> tex = ResourceDescriptorHeap[slot];
+    uint face = min(x / 2, 5u);
+""" + sample + """
+}
+""")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("sample_grad_cl_"):
+                reference = trial / (name + "_reference.hlsl")
+                reference.write_text("""
+Texture2D<float4> tex : register(t0, space1);
+SamplerState samp : register(s0);
+uint main(float4 p : SV_Position) : SV_Target {
+    uint y = uint(p.y);
+    return asuint(tex.SampleGrad(samp, float2(.375,.5), float2((y >> 2) & 1u,0),
+                                 float2(0,(y >> 3) & 1u), int2(0,0), (y >> 1) & 1u).x);
+}
+""")
                 subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
                                 trial / (name + "_reference.cso")], check=True)
             if name.startswith("guarded_discard_"):
@@ -3956,7 +4186,7 @@ def draw(args, layout):
                 condition = "(x&4)&&(x&1)" if mode == "odd" else "(x&4)" if mode == "quad" else "false"
                 reference = trial / (name + "_reference.hlsl")
                 reference.write_text("uint4 main(float4 p:SV_Position):SV_Target{uint x=uint(p.x);"
-                                     f"uint value=({condition})?0x3f802000:11;return value.xxxx;" + "}")
+                                     f"uint value=({condition})?0x3f802000:0x3f800000;return value.xxxx;" + "}")
                 subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
                                 trial / (name + "_reference.cso")], check=True)
             if name.startswith(("alias_guard_", "alias_first_")):
@@ -4190,8 +4420,12 @@ def draw(args, layout):
                                 trial / (name + "_reference.cso")], check=True)
             if name.startswith("remaining_mask_"):
                 reference = trial / (name + "_reference.hlsl")
-                reference.write_text("uint4 main(float4 p:SV_Position):SV_Target {"
-                                     + ("return uint4(0,0,0,0);}" if name.endswith("_1") else "uint x=uint(p.x);return x.xxxx;}"))
+                if name.startswith("remaining_mask_srv_"):
+                    reference.write_text("Buffer<float4> data:register(t3,space2);"
+                                         "uint4 main(float4 p:SV_Position):SV_Target {return uint(data[uint(p.x)&1].x);}")
+                else:
+                    reference.write_text("uint4 main(float4 p:SV_Position):SV_Target {"
+                                         + ("return uint4(0,0,0,0);}" if name.endswith("_1") else "uint x=uint(p.x);return x.xxxx;}"))
                 subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
                                 trial / (name + "_reference.cso")], check=True)
             if name.startswith("raster_pack_") or name == "wave32_scalar_hi":
@@ -4260,6 +4494,13 @@ def draw(args, layout):
                 factor = "((x&1)?1:2)" if update else "((x&1)?3:0)"
                 reference.write_text("uint4 main(float4 p:SV_Position):SV_Target {uint x=uint(p.x);"
                                      f"uint value=x*{factor};return value.xxxx;" + "}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("unskipped_counter_"):
+                condition = "false" if name.endswith("_1") else "(uint(p.x)&1)!=0"
+                reference = trial / (name + "_reference.hlsl")
+                reference.write_text(f"uint4 main(float4 p:SV_Position):SV_Target {{uint v={condition}?23:11;"
+                                     "return uint4(v,2,v,2);}")
                 subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
                                 trial / (name + "_reference.cso")], check=True)
             if name.startswith("selected_counted_"):
@@ -4346,13 +4587,22 @@ def draw(args, layout):
                 reference.write_text(vertex_texel_reference(name))
                 subprocess.run([args.dxv.with_name("dxc"), "-T", "vs_6_6", reference, "-Fo",
                                 trial / (name + "_reference.cso")], check=True)
-            if name.startswith(("counted_", "sample_counted_", "mask_select_", "unskipped_mask_", "guarded_vcc_", "guarded_cmpk", "sample_heap_sampler_nested", "sample_nested_lod")) or name in ("swizzle_selected", "interleaved", "raw_rgb10a2", "raw_unorm8", "raw_unorm16", "raw_snorm16"):
+            if name.startswith(("quad_range_", "counted_", "sample_counted_", "mask_select_", "unskipped_mask_", "guarded_vcc_", "guarded_cmpk", "sample_heap_sampler_nested", "sample_nested_lod")) or name in ("swizzle_selected", "interleaved", "raw_rgb10a2", "raw_unorm8", "raw_unorm16", "raw_snorm16"):
                 reference = trial / (name + ".hlsl")
                 compiled = "swizzle_reference" if name == "swizzle_selected" else name + "_reference"
                 subprocess.run([args.emitter, source, "--hlsl-out", reference], check=True)
                 subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
                                 trial / (compiled + ".cso")], check=True)
-            if name == "conditional_load":
+            if name.startswith("conditional_word_"):
+                fallback = "(lo.x & 0x100000u)" if name.endswith("_both") else "11u"
+                valid = "pick && !(pick & 2u)" if name.endswith("_masked") else "pick"
+                reference = trial / (name + "_reference.hlsl")
+                reference.write_text("cbuffer Data: register(b5, space1){uint4 lo; uint4 hi;};"
+                                     "cbuffer Choice: register(b500){uint pick;};"
+                                     f"uint4 main():SV_Target{{return ({valid}) ? (hi.x & 0x100000u) : {fallback};}}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name == "conditional_load" or name.startswith("conditional_word_"):
                 # The bound CBV is valid on both draws. Check the IR as well so a
                 # speculative read followed by a select cannot pass the test.
                 listing = subprocess.check_output([args.dxv.with_name("dxc"), "-dumpbin", unsigned], text=True)
@@ -4379,6 +4629,15 @@ void main(triangle Vertex input[3], inout TriangleStream<Vertex> stream) {
             subprocess.run([args.dxv.with_name("dxc"), "-T", "gs_6_6", geometry,
                             "-Fo", trial / "reference_geometry.cso"], check=True)
         if layout == "ordinary":
+            reference = trial / "quad_range_reference.hlsl"
+            reference.write_text("""uint4 main(float4 p : SV_Position) : SV_Target {
+    uint word = (16 * uint(p.y) + uint(p.x)) * 0x9e3779b1u;
+    uint x = QuadReadAcrossX(word), y = QuadReadAcrossY(word), xy = QuadReadAcrossDiagonal(word);
+    return uint4(min(min(word, x), min(y, xy)), max(max(word, x), max(y, xy)), word | x | y | xy, word);
+}
+""")
+            subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference,
+                            "-Fo", trial / "quad_range_reference.cso"], check=True)
             vertex = trial / "clipping.hlsl"
             vertex.write_text("""struct Out { float4 pos : SV_Position; float clip : SV_ClipDistance; };
 Out main(uint id : SV_VertexID) {
@@ -4418,7 +4677,7 @@ Out main(uint id : SV_VertexID) {
             return words, max_error, depth_pixels, stencil_export
         if layout == "depth":
             stencil_export = {"0": False, "1": True}[fields["stencil_export"]]
-            depth_cases = ["early", "late", "keep", "depth_export"]
+            depth_cases = ["early", "late", "keep", "depth_export", "depth_le", "depth_ge", "depth_position"]
             if stencil_export:
                 depth_cases.append("depth_stencil")
             for name in depth_cases:
@@ -4428,10 +4687,15 @@ Out main(uint id : SV_VertexID) {
                     if len(data) != 16 * 16 * 5:
                         raise ValueError(f"{path.name} has {len(data)} bytes")
                     depth_pixels += 16 * 16
+                    if name in ("depth_le", "depth_ge", "depth_position"):
+                        reference = trial / (name + "_reference" + ("_clipped.bin" if clipped else "_full.bin"))
+                        if reference.read_bytes() != data:
+                            raise ValueError(f"{path.name} differs from DXC depth/stencil readback")
                     for i in range(16 * 16):
                         x, y = i % 16, i // 16
                         written = name != "late" and (not clipped or (3 <= x < 11 and 3 <= y < 11))
-                        depth_stencil = (0.125, 29) if name == "depth_stencil" else (0.125 if name == "depth_export" else 0.25, 7)
+                        depth = {"depth_export": 0.125, "depth_le": 0.125, "depth_ge": 0.625, "depth_position": 0.625, "depth_stencil": 0.125}.get(name, 0.25)
+                        depth_stencil = (depth, 29 if name == "depth_stencil" else 7)
                         expected = depth_stencil if written else (0.75, 3)
                         actual = (struct.unpack_from("<f", data, 4 * i)[0], data[16 * 16 * 4 + i])
                         if actual != expected:
@@ -4440,7 +4704,8 @@ Out main(uint id : SV_VertexID) {
         if layout == "sampler_heap":
             for clipped in (False, True):
                 suffix = "_clipped.bin" if clipped else "_full.bin"
-                for name in ("sample_heap_sampler", "sample_dynamic_sampler", "sample_branch_sampler", "sample_root_sampler",
+                for name in ("sample_heap_sampler", "sample_heap_sampler_counter_0", "sample_heap_sampler_counter_1",
+                             "sample_dynamic_sampler", "sample_branch_sampler", "sample_root_sampler",
                              "sample_heap_sampler_nested", "sample_heap_sampler_nested_load", "sample_heap_sampler_nested_grad"):
                     actual = [r[0] for r in struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes())]
                     sampled = 0x40000000 if clipped else 0x3fc00000
@@ -4592,6 +4857,50 @@ Out main(uint id : SV_VertexID) {
                 if guarded != expected_guarded:
                     raise ValueError(f"sample_cube_guard{suffix} selected or inactive value mismatch")
                 words += len(expected_guarded)
+                def read_red(name, draw_suffix=suffix):
+                    data = (trial / (name + draw_suffix)).read_bytes()
+                    return [r[0] for r in struct.iter_unpack("<4I", data)]
+
+                # The bound cube is the same resource as slot one on the full
+                # reference draw. Clipping affects only its covered pixels.
+                bound = read_red("sample_cube_lod")
+                lit = read_red("sample_heap_cube_0_lod_reference", "_full.bin")
+                if bound != [v if base != 17 else 17 for v, base in zip(lit, expected_cube)]:
+                    raise ValueError(f"sample_cube_lod{suffix} bound cube mip mismatch")
+                words += len(bound)
+                for narrow in (False, True):
+                    name = f"sample_grad_cl_{int(narrow)}"
+                    actual = read_red(name)
+                    expected = [17 if base == 17 else 0x41100000 if (i // 16) & 14 else 0x3fc00000
+                                for i, base in enumerate(expected_cube)]
+                    if actual != expected or actual != read_red(name + "_reference"):
+                        raise ValueError(f"{name}{suffix} mip differs from CPU or DXC")
+                    words += len(actual)
+                    for mode in ("0", "1", "lod", "grad", "grad_cl"):
+                        name = f"sample_heap_cube_{int(narrow)}_{mode}"
+                        actual, reference = read_red(name), read_red(name + "_reference")
+                        if actual != reference or len(actual) != len(expected_cube):
+                            raise ValueError(f"{name}{suffix} differs from the DXC cube draw")
+                        for i, (value, base) in enumerate(zip(actual, expected_cube)):
+                            y = i // 16
+                            if mode in ("grad_cl", "lod") and not clipped and y & 2:
+                                # Linear filtering at mip one crosses the 1x1 face's
+                                # edges. DXC checks the blend and each face is 70..75.
+                                if value != lit[i] or not 0x428c0000 <= value <= 0x42960000:
+                                    raise ValueError(f"{name}{suffix} pixel {i} did not sample mip one")
+                                continue
+                            if mode in ("grad", "grad_cl") and not clipped and y & 12:
+                                # With no clamp, the cube gradient selects a filtered
+                                # LOD. Check against both endpoints at the same texel.
+                                if not base < value <= lit[i | 32]:
+                                    raise ValueError(f"{name}{suffix} pixel {i} outside gradient mip interval")
+                                continue
+                            expected = 0x3f800000 if clipped and base != 17 else base
+                            if mode == "1" and base != 17 and not (i % 16 & 4):
+                                expected = 0x41300000
+                            if value != expected:
+                                raise ValueError(f"{name}{suffix} pixel {i}: {value:#010x} != {expected:#010x}")
+                        words += len(actual)
                 for name in ("sample_nested_lod",):
                     actual = [r[0] for r in struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes())]
                     sampled = 0x40000000 if clipped and name.startswith("sample_heap_sampler") else 0x3fc00000
@@ -4871,7 +5180,7 @@ Out main(uint id : SV_VertexID) {
                     suffix = "_clipped.bin" if clipped else "_full.bin"
                     actual = (trial / (name + suffix)).read_bytes()
                     reference = (trial / (name + "_reference" + suffix)).read_bytes()
-                    expected = [((0x3f802000 if x & 4 and (x & 1 if mode == "odd" else mode == "quad") else 11),) * 4
+                    expected = [((0x3f802000 if x & 4 and (x & 1 if mode == "odd" else mode == "quad") else 0x3f800000),) * 4
                                 if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71)
                                 for y in range(16) for x in range(16)]
                     if actual != reference or list(struct.iter_unpack("<4I", actual)) != expected:
@@ -5628,9 +5937,10 @@ Out main(uint id : SV_VertexID) {
                         raise ValueError(f"{name}{suffix} integer atomic differs from CPU or DXC")
                     words += 4 * len(pixels) + len(rows)
                 words += check_retiring_loops(trial, clipped, sampled=False)
-                for name, _, empty in REMAINING_MASK_LOOPS:
+                for name, _, empty, typed in REMAINING_MASK_LOOPS:
                     pixels = list(struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes()))
-                    expected = [(0 if empty else x,) * 4
+                    row = [(1, 5)[x & 1] if typed else (0 if empty else x) for x in range(16)]
+                    expected = [(row[x],) * 4
                                 if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71)
                                 for y in range(16) for x in range(16)]
                     reference = list(struct.iter_unpack("<4I", (trial / (name + "_reference" + suffix)).read_bytes()))
@@ -5703,6 +6013,13 @@ Out main(uint id : SV_VertexID) {
                         if pixels != expected or pixels != reference:
                             raise ValueError(f"{name}{suffix} loop predicate differs from CPU or DXC")
                         words += 4 * len(pixels)
+                for narrow, empty in itertools.product((False, True), repeat=2):
+                    name = f"unskipped_counter_{int(narrow)}_{int(empty)}"
+                    pixels = (trial / (name + suffix)).read_bytes()
+                    reference = (trial / (name + "_reference" + suffix)).read_bytes()
+                    if pixels != reference:
+                        raise ValueError(f"{name}{suffix} counter or predicated write differs from DXC")
+                    words += len(pixels) // 4
                 for name, rounds, _, empty in SELECTED_COUNTED_LOOPS:
                     pixels = list(struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes()))
                     expected = [((11 + (rounds * x if x & 1 and not empty else 0)),) * 4
@@ -5916,6 +6233,15 @@ Out main(uint id : SV_VertexID) {
                 if data != expected:
                     raise ValueError(f"conditional_load{suffix} CBV readback mismatch")
                 words += len(data) // 4
+                for name, _, mode in CONDITIONAL_WORDS:
+                    value = (0 if mode == "both" else 11) if clipped else 0x100000
+                    expected = b"".join(struct.pack("<4I", *((value,) * 4))
+                                        if not clipped or 3 <= x < 11 and 3 <= y < 11 else struct.pack("<4I", 17, 29, 43, 71)
+                                        for y in range(16) for x in range(16))
+                    data = (trial / (name + suffix)).read_bytes()
+                    if data != expected or data != (trial / (name + "_reference" + suffix)).read_bytes():
+                        raise ValueError(f"{name}{suffix} guarded scalar word readback mismatch")
+                    words += len(data) // 4
             data = (trial / "predicate_full.bin").read_bytes()
             expected = b"".join(struct.pack("<4I", *((12 if x == 0 else 3,) * 4))
                                 for _ in range(16) for x in range(16))
@@ -6065,6 +6391,20 @@ Out main(uint id : SV_VertexID) {
                     words += len(expected) // 4
             for clipped in (False, True):
                 suffix = "_clipped.bin" if clipped else "_full.bin"
+                expected = []
+                for y in range(16):
+                    for x in range(16):
+                        first = 16 * (y & ~1) + (x & ~1)
+                        quad = [((first + offset) * 0x9e3779b1) & 0xffffffff for offset in (0, 1, 16, 17)]
+                        own = quad[(x & 1) + 2 * (y & 1)]
+                        expected.append((min(quad), max(quad), quad[0] | quad[1] | quad[2] | quad[3], own)
+                                        if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71))
+                for name in ("quad_range_32", "quad_range_64", "quad_range_32_reference", "quad_range_64_reference",
+                             "quad_range_reference"):
+                    values = list(struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes()))
+                    if values != expected:
+                        raise ValueError(f"{name}{suffix} quad min/max/OR readback mismatch")
+                    words += len(values) * 4
                 data = (trial / ("swizzle" + suffix)).read_bytes()
                 expected = []
                 for y in range(16):

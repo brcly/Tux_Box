@@ -71,7 +71,11 @@ fn lower_spills_for(reason: &str) -> bool {
 /// Lower a checked compute group as pairs. A single partial wave can pad the
 /// host launch to 32 invocations and start missing guest lanes outside EXEC.
 pub(super) fn lower_taken_over(ex: &ShaderExtract, reason: &str) -> Result<Vec<u8>, String> {
-    with_paired_retries(ex, || super::direct::lower(&prepare_paired(ex, lower_spills_for(reason))?))
+    lower_paired(ex, lower_spills_for(reason))
+}
+
+pub(super) fn lower_paired(ex: &ShaderExtract, spills: bool) -> Result<Vec<u8>, String> {
+    with_paired_retries(ex, || super::direct::lower(&prepare_paired(ex, spills)?))
 }
 
 fn with_paired_retries<T>(ex: &ShaderExtract, run: impl Fn() -> Result<T, String>) -> Result<T, String> {
@@ -232,7 +236,22 @@ pub(super) fn takes_over_wave_control(ex: &ShaderExtract, threads: u32, reason: 
     let election = reason.starts_with("unverified EXEC election at ");
     let reduction =
         reason.starts_with("wave reduction at ") && reason.ends_with(" may execute in divergent control flow");
-    (election || reduction) && checked_wave64(ex, threads, false, election)
+    (election || reduction)
+        && checked_wave64(ex, threads, false, |i| {
+            i.mnemonic == "v_readlane_b32" || election && i.mnemonic == "s_ff1_i32_b64" && i.src == [Opnd::ExecLo]
+        })
+}
+
+/// A single guest wave runs one scalar PC. Each of the 32 host threads owns
+/// both its guest lanes. First-lane reads and branches on VCC see both halves.
+pub(super) fn single_wave_control(ex: &ShaderExtract, threads: u32) -> bool {
+    threads == 64
+        && checked_wave64(ex, threads, false, |i| {
+            matches!(i.mnemonic.as_str(), "s_cbranch_vccz" | "s_cbranch_vccnz")
+                || i.mnemonic == "v_readfirstlane_b32"
+                    && i.aux.sdwa.is_none()
+                    && matches!((i.dst.as_slice(), i.src.as_slice()), ([Opnd::Sgpr(_)], [Opnd::Vgpr(_)]))
+        })
 }
 
 /// A half-add tree may reach a shuffle refusal rather than an unsupported-op
@@ -260,10 +279,10 @@ fn half_reduction_safe(ex: &ShaderExtract, threads: u32, reason: &str) -> bool {
 /// no back edge enclosing it. Keep partial waves, mixed widths, indirect PC
 /// transfers and unproved read encodings on their existing refusal paths.
 fn whole_wave_safe(ex: &ShaderExtract, threads: u32, split_exec: bool) -> bool {
-    checked_wave64(ex, threads, split_exec, false)
+    checked_wave64(ex, threads, split_exec, |i| i.mnemonic == "v_readlane_b32")
 }
 
-fn checked_wave64(ex: &ShaderExtract, threads: u32, split_exec: bool, election: bool) -> bool {
+fn checked_wave64(ex: &ShaderExtract, threads: u32, split_exec: bool, read: impl Fn(&Insn) -> bool) -> bool {
     if threads == 0
         || threads > 1024
         || !threads.is_multiple_of(64)
@@ -278,7 +297,6 @@ fn checked_wave64(ex: &ShaderExtract, threads: u32, split_exec: bool, election: 
     {
         return false;
     }
-    let mut reads = 0;
     for ins in &insns {
         if matches!(
             ins.mnemonic.as_str(),
@@ -299,10 +317,8 @@ fn checked_wave64(ex: &ShaderExtract, threads: u32, split_exec: bool, election: 
         if !lane_access(ins) {
             return false;
         }
-        reads += usize::from(ins.mnemonic == "v_readlane_b32");
     }
-    (reads != 0 || election && insns.iter().any(|i| i.mnemonic == "s_ff1_i32_b64" && i.src == [Opnd::ExecLo]))
-        && barriers_on_straight_path(&insns)
+    insns.iter().any(read) && barriers_on_straight_path(&insns)
 }
 
 /// A single counted loop with its barrier immediately before the increment.

@@ -28,6 +28,7 @@ fn main() {
     ex.resources = vec![tuxbox_xshader::psv::PsvResource { res_type: 2, space: 0, lower: 500, upper: 500 }];
     ex.has_input_sig = true;
     ex.input_sig = vec![tuxbox_xshader::meta::SigElement {
+        interpolation: None,
         name: "SV_Position".into(),
         index: 0,
         sysval: 1,
@@ -38,6 +39,7 @@ fn main() {
     }];
     ex.has_output_sig = true;
     ex.output_sig = vec![tuxbox_xshader::meta::SigElement {
+        interpolation: None,
         name: "SV_Target".into(),
         index: 0,
         sysval: 64,

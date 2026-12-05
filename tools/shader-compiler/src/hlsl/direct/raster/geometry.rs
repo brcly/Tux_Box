@@ -103,7 +103,7 @@ pub(super) fn lower(em: &Emitter, inputs: Vec<Element>, outputs: Vec<Element>) -
     }
     l.body.push(0, Instruction::Return(None), None);
     ir::define(&mut l.dx, main, l.body);
-    Ok(l.dx.finish_raster(main, &raster))
+    Ok(l.dx.finish_raster(main, raster))
 }
 
 struct Stream {

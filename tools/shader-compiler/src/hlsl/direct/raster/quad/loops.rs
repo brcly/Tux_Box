@@ -351,6 +351,12 @@ impl QuadExec {
                 && ins.enc == Enc::Mimg
                 && ins.raw[1] >> 31 == 0
                 && matches!(ins.dst.as_slice(), [Opnd::Vgpr(_)]);
+            // MUBUF opcodes 0..=3 read one to four channels. A fixed SRV
+            // has one binding across trips. The buffer emitter masks the
+            // element index and preserves the old VGPR in inactive lanes.
+            let typed_srv_load = ins.enc == Enc::Mubuf
+                && ins.op <= 3
+                && matches!(l.em.res.get(&(l.current + i)).map(Vec::as_slice), Some([Res::TBuf(_, false)]));
             let scalar = matches!(ins.dst.as_slice(), [Opnd::Sgpr(_)]) && super::super::alu::scalar_word_alu(ins);
             let scalar_compare = ins.enc == Enc::Sopc && ins.mnemonic.starts_with("s_cmp_");
             let scalar_load = ins.enc == Enc::Smem
@@ -431,6 +437,7 @@ impl QuadExec {
             if l.em.epilog_pack.contains_key(&(l.current + i))
                 || !(numeric
                     || sample
+                    || typed_srv_load
                     || super::super::resources::buffer_atomic(ins)
                     || super::super::resources::texture_atomic(ins)
                     || scalar

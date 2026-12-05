@@ -123,6 +123,7 @@ fn position_read_only_as_an_accumulator_is_supplied() {
     ex.fssm = fssm;
     ex.psv_threads = None;
     let element = |name: &str, sysval, register, rw_mask| SigElement {
+        interpolation: None,
         name: name.into(),
         index: 0,
         sysval,

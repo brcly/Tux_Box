@@ -783,7 +783,7 @@ pub(in crate::hlsl) fn lower_mesh(ex: &ShaderExtract, insns: Vec<Insn>) -> Resul
         }
     }
     ir::define(&mut l.dx, main, l.body);
-    Ok(l.dx.finish_raster(main, &raster))
+    Ok(l.dx.finish_raster(main, raster))
 }
 
 struct LaneOutputs {

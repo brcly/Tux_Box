@@ -263,7 +263,7 @@ impl Dx {
         self.m.metadata(Metadata::Value(self.t.i32, c))
     }
 
-    pub(super) fn finish_raster(mut self, main: FunctionId, raster: &tuxbox_dxil::raster::Raster) -> Vec<u8> {
+    pub(super) fn finish_raster(mut self, main: FunctionId, raster: tuxbox_dxil::raster::Raster) -> Vec<u8> {
         let (metadata, bindings) = if self.resources.is_empty() {
             (None, Vec::new())
         } else {

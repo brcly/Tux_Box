@@ -104,9 +104,10 @@ struct SampleTexture {
         const bool uav = store || shader == "uav_texel";
         const bool comparison = shader == "sample_compare_zero" || shader.rfind("sample_array_compare_", 0) == 0;
         const bool array = shader.rfind("sample_array", 0) == 0;
-        const bool cube = shader == "sample_cube" || shader == "sample_cube_guard";
+        const bool cube = shader.rfind("sample_cube", 0) == 0 || shader.rfind("sample_heap_cube_", 0) == 0;
+        const bool cube_mip = cube && (shader.find("_lod") != std::string::npos || shader.find("_grad") != std::string::npos);
         const bool array_mip = shader == "sample_array_texel_mip_half" || shader.rfind("sample_array_resinfo_", 0) == 0;
-        const bool mipped = shader.rfind("sample_waterfall_lane_implicit_", 0) == 0 || shader.rfind("sample_heap_waterfall_lane_heapimplicit_", 0) == 0 || shader.rfind("sample_heap_resinfo_", 0) == 0 || shader.rfind("sample_resinfo_", 0) == 0 || shader == "sample_heap_mip" || array_mip || shader.rfind("sample_masked", 0) == 0 || shader == "sample_bias" || shader == "sample_bias_zero" || shader == "sample_lod" ||
+        const bool mipped = cube_mip || shader.rfind("sample_grad_cl_", 0) == 0 || shader.rfind("sample_waterfall_lane_implicit_", 0) == 0 || shader.rfind("sample_heap_waterfall_lane_heapimplicit_", 0) == 0 || shader.rfind("sample_heap_resinfo_", 0) == 0 || shader.rfind("sample_resinfo_", 0) == 0 || shader == "sample_heap_mip" || array_mip || shader.rfind("sample_masked", 0) == 0 || shader == "sample_bias" || shader == "sample_bias_zero" || shader == "sample_lod" ||
                             shader == "sample_grad" || shader == "sample_grad_half";
         const auto state = comparison ? D3D12_RESOURCE_STATE_DEPTH_WRITE : D3D12_RESOURCE_STATE_RENDER_TARGET;
         auto flags = comparison ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL : D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
@@ -114,7 +115,7 @@ struct SampleTexture {
         const auto format = wide ? DXGI_FORMAT_R32G32_UINT : atomic ? DXGI_FORMAT_R32_UINT : store ? DXGI_FORMAT_R32G32B32A32_FLOAT : comparison ? DXGI_FORMAT_R32_TYPELESS : DXGI_FORMAT_R32_FLOAT;
         image = target_image(device, format, flags, state, store ? side : 2, line ? 1 : store ? side : 2, mipped ? 2 : 1, volume ? 2 : cube ? 6 : array ? 2 : 1, volume, line);
         D3D12_DESCRIPTOR_HEAP_DESC heap{comparison ? D3D12_DESCRIPTOR_HEAP_TYPE_DSV : D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
-                                       cube ? 6u : array_mip ? 4u : (volume_sample || mipped || array ? 2u : 1u), D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
+                                       cube_mip ? 12u : cube ? 6u : array_mip ? 4u : (volume_sample || mipped || array ? 2u : 1u), D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
         check(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&rtv)), "sample attachment heap");
         auto attachment = rtv->GetCPUDescriptorHandleForHeapStart();
         for (UINT slice = 0; slice < (cube ? 6u : volume_sample || (comparison && array) ? 2u : 1u); ++slice) {
@@ -156,8 +157,18 @@ struct SampleTexture {
                     }
                 }
             }
+            if (cube_mip) {
+                attachment.ptr += device->GetDescriptorHandleIncrementSize(heap.Type);
+                D3D12_RENDER_TARGET_VIEW_DESC face{};
+                face.Format = format;
+                face.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
+                face.Texture2DArray = {1, slice, 1, 0};
+                device->CreateRenderTargetView(image.Get(), &face, attachment);
+                const float value[]{float(70 + slice), 0, 0, 0};
+                list->ClearRenderTargetView(attachment, value, 0, nullptr);
+            }
         }
-        if ((mipped || array) && !comparison) {
+        if ((mipped || array) && !comparison && !cube) {
             attachment.ptr += device->GetDescriptorHandleIncrementSize(heap.Type);
             D3D12_RENDER_TARGET_VIEW_DESC mip{};
             mip.Format = DXGI_FORMAT_R32_FLOAT;
@@ -198,6 +209,10 @@ struct SampleTexture {
                 one.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
                 one.Texture3D = {0, 1, 0};
             }
+            if (cube) {
+                one.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
+                one.TextureCube = {0, cube_mip ? 2u : 1u, 0};
+            }
             one.Shader4ComponentMapping = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(5, 5, 5, 5);
             if (shader.rfind("sample_heap_resinfo_", 0) == 0) {
                 heap_first = target_image(device, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE,
@@ -226,7 +241,7 @@ struct SampleTexture {
         }
         if (cube) {
             view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
-            view.TextureCube = {0, 1, 0};
+            view.TextureCube = {0, cube_mip ? 2u : 1u, 0};
         }
         view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         if (uav) {
@@ -279,6 +294,7 @@ static void draw(Context& ctx, const std::string& shader, bool clipped, UINT tar
     const bool packed_srv = shader.rfind("raw_rgb10a2", 0) == 0 || shader.rfind("raw_unorm8", 0) == 0
                          || shader.rfind("raw_unorm16", 0) == 0 || shader.rfind("raw_snorm16", 0) == 0 || shader == "raw_rgba8" || shader == "raw_rgba16";
     const bool count_srv = shader == "raw_count";
+    const bool conditional_load = shader == "conditional_load" || shader.rfind("conditional_word_", 0) == 0;
     const bool range_election = shader.rfind("wave_range_", 0) == 0;
     const bool has_srv = range_election || shader.rfind("uniform_buffer_", 0) == 0 || count_srv || packed_srv || shader == "guarded_raw" || shader == "guarded_scalar_raw" || shader == "guarded_scalar_struct" || shader == "first_buffer" || shader == "raw_table" || shader == "table_constants";
     const bool rooted_geometry = shader == "rooted_geometry";
@@ -318,14 +334,14 @@ static void draw(Context& ctx, const std::string& shader, bool clipped, UINT tar
             params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
         }
     }
-    if (shader.rfind("waterfall_lane_cbv_", 0) == 0 || shader.rfind("uniform_cbv_", 0) == 0 || shader == "scalar_cbv" || shader.rfind("counted_cbv", 0) == 0 || shader.rfind("masked_cbv", 0) == 0 || shader == "conditional_load" || shader == "indexed_cbv") {
+    if (shader.rfind("waterfall_lane_cbv_", 0) == 0 || shader.rfind("uniform_cbv_", 0) == 0 || shader == "scalar_cbv" || shader.rfind("counted_cbv", 0) == 0 || shader.rfind("masked_cbv", 0) == 0 || conditional_load || shader == "indexed_cbv") {
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
         params[0].Descriptor = {5, 1, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC};
         params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
         rd.Desc_1_1.NumParameters = 1;
         rd.Desc_1_1.pParameters = params;
     }
-    if (shader == "conditional_load") {
+    if (conditional_load) {
         params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
         params[1].Constants = {500, 0, 1};
         params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
@@ -345,7 +361,7 @@ static void draw(Context& ctx, const std::string& shader, bool clipped, UINT tar
     const bool sampler_heap = shader.rfind("sample_heap_sampler", 0) == 0 || dynamic_sampler;
     const bool sample_constant = shader.rfind("sample_private_layout_", 0) == 0 || dynamic_sampler || shader == "sample_conditional" || shader == "sample_else" || shader.rfind("sample_array", 0) == 0 ||
                                  shader == "sample_grad" || shader == "sample_grad_half";
-    const bool indexed = shader.rfind("sample_heap_load_", 0) == 0 || shader.rfind("sample_heap_waterfall_lane_", 0) == 0 || shader.rfind("sample_heap_resinfo_", 0) == 0 || shader == "sample_heap" || shader.rfind("sample_heap_nested", 0) == 0 || shader == "sample_heap_texel" || shader == "sample_heap_mip";
+    const bool indexed = shader.rfind("sample_heap_cube_", 0) == 0 || shader.rfind("sample_heap_load_", 0) == 0 || shader.rfind("sample_heap_waterfall_lane_", 0) == 0 || shader.rfind("sample_heap_resinfo_", 0) == 0 || shader == "sample_heap" || shader.rfind("sample_heap_nested", 0) == 0 || shader == "sample_heap_texel" || shader == "sample_heap_mip";
     const bool sampled = shader.rfind("sample_", 0) == 0;
     D3D12_STATIC_SAMPLER_DESC sampler{}, private_samplers[2]{};
     D3D12_DESCRIPTOR_RANGE1 range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 1, D3D12_DESCRIPTOR_RANGE_FLAG_NONE, 0};
@@ -422,7 +438,7 @@ static void draw(Context& ctx, const std::string& shader, bool clipped, UINT tar
         rd.Desc_1_1 = {1, params, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
     }
     const bool typed_store = shader.rfind("typed_store_", 0) == 0;
-    const bool typed_read = shader.rfind("typed_read_", 0) == 0;
+    const bool typed_read = shader.rfind("typed_read_", 0) == 0 || shader.rfind("remaining_mask_srv_", 0) == 0;
     const bool typed_read_uav = shader.rfind("typed_read_uav_", 0) == 0;
     if (typed_read || typed_store) {
         range = {typed_read_uav || typed_store ? D3D12_DESCRIPTOR_RANGE_TYPE_UAV : D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
@@ -649,7 +665,7 @@ static void draw(Context& ctx, const std::string& shader, bool clipped, UINT tar
             list->SetGraphicsRoot32BitConstants(1, 4, values, 0);
         }
     }
-    if (shader.rfind("waterfall_lane_cbv_", 0) == 0 || shader.rfind("uniform_cbv_", 0) == 0 || shader == "scalar_cbv" || shader.rfind("counted_cbv", 0) == 0 || shader.rfind("masked_cbv", 0) == 0 || shader == "conditional_load" || shader == "indexed_cbv") {
+    if (shader.rfind("waterfall_lane_cbv_", 0) == 0 || shader.rfind("uniform_cbv_", 0) == 0 || shader == "scalar_cbv" || shader.rfind("counted_cbv", 0) == 0 || shader.rfind("masked_cbv", 0) == 0 || conditional_load || shader == "indexed_cbv") {
         std::vector<UINT> values{1, 2, 3, 4, 0xff0022, 8, 34, 0xacab, 0xbedded};
         if (shader == "indexed_cbv") {
             values.resize(16384);
@@ -659,11 +675,11 @@ static void draw(Context& ctx, const std::string& shader, bool clipped, UINT tar
         raw = buffer(device, (size + 255) & ~255u, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
         upload(raw.Get(), values.data(), size);
         list->SetGraphicsRootConstantBufferView(0, raw->GetGPUVirtualAddress());
-        if (shader == "conditional_load") list->SetGraphicsRoot32BitConstant(1, clipped ? 0 : 1, 0);
+        if (conditional_load) list->SetGraphicsRoot32BitConstant(1, clipped ? 0 : 1, 0);
     }
     TypedPixelBuffer typed_buffer;
     if (typed_read || typed_store) typed_buffer.bind(device, list.Get(), typed_read_uav || typed_store, typed_store);
-    const bool fixed_depth = targets == 0 && shader != "depth_stencil" && shader != "depth_export";
+    const bool fixed_depth = targets == 0 && shader.rfind("depth_", 0) != 0;
     D3D12_VIEWPORT vp{0, 0, side, side, fixed_depth ? .25f : 0.f, fixed_depth ? .25f : 1.f};
     D3D12_RECT rect = clipped ? D3D12_RECT{3, 3, 11, 11} : D3D12_RECT{0, 0, side, side};
     list->RSSetViewports(1, &vp);
@@ -749,7 +765,7 @@ int main() {
                                  std::string(shader).rfind("guarded_discard_", 0) == 0 ? 2u : 1u;
             draw(ctx, shader, false, targets);
             draw(ctx, shader, true, targets);
-            if (std::string(shader).rfind("loop_complement_", 0) == 0 || std::string(shader).rfind("rotated_copy_", 0) == 0 || std::string(shader).rfind("vector_limits_", 0) == 0 || std::string(shader).rfind("typed_store_", 0) == 0 || std::string(shader).rfind("predicate_loop_", 0) == 0 || std::string(shader).rfind("alias_first_", 0) == 0 || std::string(shader).rfind("sample_array_compare_", 0) == 0 || std::string(shader).rfind("carry_guard_", 0) == 0 || std::string(shader).rfind("rotated_test_", 0) == 0 || std::string(shader).rfind("round_guard_", 0) == 0 || std::string(shader).rfind("uav_wide_", 0) == 0 || std::string(shader).rfind("nested_partial_", 0) == 0 || std::string(shader).rfind("crossing_nested_", 0) == 0 || std::string(shader).rfind("covered_alu_", 0) == 0 || std::string(shader).rfind("strongest_definition_", 0) == 0 || std::string(shader).rfind("alias_guard_", 0) == 0 || std::string(shader).rfind("joined_validity_", 0) == 0 || std::string(shader).rfind("partial_mask_", 0) == 0 || std::string(shader).rfind("sample_load_", 0) == 0 || std::string(shader).rfind("sample_heap_load_", 0) == 0 || std::string(shader).rfind("rotated_mask_", 0) == 0 || std::string(shader).rfind("sdwa_compare_", 0) == 0 || std::string(shader).rfind("carry_chain_", 0) == 0 || std::string(shader).rfind("pair_shift_", 0) == 0 || std::string(shader).rfind("waterfall_lane_", 0) == 0 || std::string(shader).rfind("sample_waterfall_lane_", 0) == 0 || std::string(shader).rfind("sample_heap_waterfall_lane_", 0) == 0 || std::string(shader).rfind("sample_private_layout_", 0) == 0 || std::string(shader).rfind("waterfall_uniform_", 0) == 0 || std::string(shader).rfind("quad_validity_", 0) == 0 || std::string(shader).rfind("accumulated_validity_", 0) == 0 || std::string(shader).rfind("narrow_compare_", 0) == 0 || std::string(shader).rfind("sample_line_", 0) == 0 || std::string(shader).rfind("sample_volume_", 0) == 0 || std::string(shader).rfind("half_convert_", 0) == 0 || std::string(shader).rfind("uniform_cbv_", 0) == 0 || std::string(shader).rfind("loop_uniform_safe_", 0) == 0 || std::string(shader).rfind("unskipped_chain_", 0) == 0 || std::string(shader).rfind("terminal_export_", 0) == 0 || std::string(shader).rfind("masked_cbv_nested_live_", 0) == 0 || std::string(shader).rfind("shared_backup_", 0) == 0 || std::string(shader).rfind("uniform_buffer_", 0) == 0 || std::string(shader).rfind("scalar_limits_", 0) == 0 || std::string(shader).rfind("sample_uniform_", 0) == 0 || std::string(shader).rfind("crossing_selection_", 0) == 0 || std::string(shader).rfind("relative_join_", 0) == 0 || std::string(shader).rfind("masked_cbv_covered_", 0) == 0 || std::string(shader).rfind("loop_parent_predicate_", 0) == 0 || std::string(shader).rfind("joined_mask_", 0) == 0 || std::string(shader).rfind("typed_read_", 0) == 0 || std::string(shader).rfind("uav_extremum_", 0) == 0 || std::string(shader).rfind("parent_predicate_", 0) == 0 || std::string(shader).rfind("sample_heap_resinfo_", 0) == 0 || std::string(shader).rfind("nested_vcc_", 0) == 0 || std::string(shader).rfind("sample_resinfo_", 0) == 0 || std::string(shader).rfind("sample_array_resinfo_", 0) == 0 || std::string(shader).rfind("sample_descriptor_loop_", 0) == 0 || std::string(shader).rfind("vcc_scratch_", 0) == 0 || std::string(shader).rfind("backward_diamond_", 0) == 0 || std::string(shader).rfind("subset_restore_", 0) == 0 || std::string(shader).rfind("typed_extremum_", 0) == 0 || std::string(shader).rfind("buffer_extremum_", 0) == 0 || std::string(shader).rfind("complement_kill_", 0) == 0 || std::string(shader).rfind("narrow_restore_", 0) == 0 || std::string(shader).rfind("aliased_saveexec_", 0) == 0 || std::string(shader).rfind("retiring_loop_", 0) == 0 || std::string(shader).rfind("sample_retiring_loop_", 0) == 0 || std::string(shader).rfind("remaining_mask_", 0) == 0 || std::string(shader).rfind("raster_pack_", 0) == 0 || std::string(shader).rfind("wave32_scalar_hi", 0) == 0 || std::string(shader).rfind("masked_scalar_", 0) == 0 || std::string(shader).rfind("nested_counted_", 0) == 0 || std::string(shader).rfind("shrinking_loop_", 0) == 0 || std::string(shader).rfind("mask_difference_", 0) == 0 || std::string(shader).rfind("selected_counted_", 0) == 0 || std::string(shader).rfind("uav_atomic_", 0) == 0 || std::string(shader).rfind("guarded_quad_", 0) == 0 || std::string(shader).rfind("guarded_combine_", 0) == 0 || std::string(shader).rfind("heap_texel_vertex", 0) == 0 || std::string(shader).rfind("counted_", 0) == 0 || std::string(shader).rfind("sample_counted_", 0) == 0 || std::string(shader).rfind("mask_select_", 0) == 0 ||
+            if (std::string(shader).rfind("loop_complement_", 0) == 0 || std::string(shader).rfind("rotated_copy_", 0) == 0 || std::string(shader).rfind("vector_limits_", 0) == 0 || std::string(shader).rfind("typed_store_", 0) == 0 || std::string(shader).rfind("predicate_loop_", 0) == 0 || std::string(shader).rfind("alias_first_", 0) == 0 || std::string(shader).rfind("sample_array_compare_", 0) == 0 || std::string(shader).rfind("carry_guard_", 0) == 0 || std::string(shader).rfind("rotated_test_", 0) == 0 || std::string(shader).rfind("round_guard_", 0) == 0 || std::string(shader).rfind("uav_wide_", 0) == 0 || std::string(shader).rfind("nested_partial_", 0) == 0 || std::string(shader).rfind("crossing_nested_", 0) == 0 || std::string(shader).rfind("covered_alu_", 0) == 0 || std::string(shader).rfind("strongest_definition_", 0) == 0 || std::string(shader).rfind("alias_guard_", 0) == 0 || std::string(shader).rfind("joined_validity_", 0) == 0 || std::string(shader).rfind("partial_mask_", 0) == 0 || std::string(shader).rfind("sample_load_", 0) == 0 || std::string(shader).rfind("sample_heap_load_", 0) == 0 || std::string(shader).rfind("rotated_mask_", 0) == 0 || std::string(shader).rfind("sdwa_compare_", 0) == 0 || std::string(shader).rfind("carry_chain_", 0) == 0 || std::string(shader).rfind("pair_shift_", 0) == 0 || std::string(shader).rfind("waterfall_lane_", 0) == 0 || std::string(shader).rfind("sample_waterfall_lane_", 0) == 0 || std::string(shader).rfind("sample_heap_waterfall_lane_", 0) == 0 || std::string(shader).rfind("sample_private_layout_", 0) == 0 || std::string(shader).rfind("waterfall_uniform_", 0) == 0 || std::string(shader).rfind("quad_validity_", 0) == 0 || std::string(shader).rfind("accumulated_validity_", 0) == 0 || std::string(shader).rfind("narrow_compare_", 0) == 0 || std::string(shader).rfind("sample_line_", 0) == 0 || std::string(shader).rfind("sample_volume_", 0) == 0 || std::string(shader).rfind("half_convert_", 0) == 0 || std::string(shader).rfind("uniform_cbv_", 0) == 0 || std::string(shader).rfind("loop_uniform_safe_", 0) == 0 || std::string(shader).rfind("unskipped_chain_", 0) == 0 || std::string(shader).rfind("terminal_export_", 0) == 0 || std::string(shader).rfind("masked_cbv_nested_live_", 0) == 0 || std::string(shader).rfind("shared_backup_", 0) == 0 || std::string(shader).rfind("uniform_buffer_", 0) == 0 || std::string(shader).rfind("scalar_limits_", 0) == 0 || std::string(shader).rfind("sample_uniform_", 0) == 0 || std::string(shader).rfind("crossing_selection_", 0) == 0 || std::string(shader).rfind("relative_join_", 0) == 0 || std::string(shader).rfind("masked_cbv_covered_", 0) == 0 || std::string(shader).rfind("loop_parent_predicate_", 0) == 0 || std::string(shader).rfind("joined_mask_", 0) == 0 || std::string(shader).rfind("typed_read_", 0) == 0 || std::string(shader).rfind("uav_extremum_", 0) == 0 || std::string(shader).rfind("parent_predicate_", 0) == 0 || std::string(shader).rfind("sample_heap_resinfo_", 0) == 0 || std::string(shader).rfind("nested_vcc_", 0) == 0 || std::string(shader).rfind("sample_resinfo_", 0) == 0 || std::string(shader).rfind("sample_array_resinfo_", 0) == 0 || std::string(shader).rfind("sample_descriptor_loop_", 0) == 0 || std::string(shader).rfind("vcc_scratch_", 0) == 0 || std::string(shader).rfind("backward_diamond_", 0) == 0 || std::string(shader).rfind("subset_restore_", 0) == 0 || std::string(shader).rfind("typed_extremum_", 0) == 0 || std::string(shader).rfind("buffer_extremum_", 0) == 0 || std::string(shader).rfind("complement_kill_", 0) == 0 || std::string(shader).rfind("narrow_restore_", 0) == 0 || std::string(shader).rfind("aliased_saveexec_", 0) == 0 || std::string(shader).rfind("retiring_loop_", 0) == 0 || std::string(shader).rfind("sample_retiring_loop_", 0) == 0 || std::string(shader).rfind("remaining_mask_", 0) == 0 || std::string(shader).rfind("raster_pack_", 0) == 0 || std::string(shader).rfind("wave32_scalar_hi", 0) == 0 || std::string(shader).rfind("masked_scalar_", 0) == 0 || std::string(shader).rfind("nested_counted_", 0) == 0 || std::string(shader).rfind("shrinking_loop_", 0) == 0 || std::string(shader).rfind("mask_difference_", 0) == 0 || std::string(shader).rfind("unskipped_counter_", 0) == 0 || std::string(shader).rfind("selected_counted_", 0) == 0 || std::string(shader).rfind("uav_atomic_", 0) == 0 || std::string(shader).rfind("guarded_quad_", 0) == 0 || std::string(shader).rfind("guarded_combine_", 0) == 0 || std::string(shader).rfind("heap_texel_vertex", 0) == 0 || std::string(shader).rfind("counted_", 0) == 0 || std::string(shader).rfind("sample_counted_", 0) == 0 || std::string(shader).rfind("mask_select_", 0) == 0 ||
                 std::string(shader).rfind("selected_first_lane_", 0) == 0 || std::string(shader).rfind("relative_vote_", 0) == 0 || std::string(shader).rfind("quad_sign_", 0) == 0 || std::string(shader).rfind("same_first_lane_", 0) == 0 || std::string(shader).rfind("uniform_subset_kill_low_", 0) == 0 || std::string(shader).rfind("unskipped_mask_", 0) == 0 || std::string(shader).rfind("guarded_vcc_", 0) == 0 || std::string(shader).rfind("guarded_cmpk", 0) == 0 || std::string(shader).rfind("sample_heap_sampler_nested", 0) == 0 || std::string(shader).rfind("sample_nested_lod", 0) == 0) {
                 const auto reference = std::string(shader) + "_reference";
                 draw(ctx, reference, false, targets);
@@ -766,7 +782,8 @@ int main() {
                 full_and_clipped((std::string(name) + "_reference").c_str());
             }
         }
-        for (const char* kind : {"buffer", "image", "or"}) for (const char* variant : {"near", "far", "bounded"}) {
+        for (const char* kind : {"buffer", "image", "or", "indexed", "clamped"})
+        for (const char* variant : {"near", "far", "bounded", "center", "lower", "upper"}) {
             const auto name = std::string("wave_range_") + kind + "_" + variant;
             if (GetFileAttributesA((name + ".cso").c_str()) != INVALID_FILE_ATTRIBUTES)
                 full_and_clipped(name.c_str());
@@ -862,6 +879,17 @@ int main() {
                     full_and_clipped((std::string("sample_uniform_") + narrow + "_" + half + "_" + mode).c_str());
             full_and_clipped("sample_cube");
             full_and_clipped("sample_cube_guard");
+            full_and_clipped("sample_cube_lod");
+            for (const char* narrow : {"0", "1"}) {
+                const auto name = std::string("sample_grad_cl_") + narrow;
+                full_and_clipped(name.c_str());
+                full_and_clipped((name + "_reference").c_str());
+            }
+            for (const char* narrow : {"0", "1"}) for (const char* mode : {"0", "1", "lod", "grad", "grad_cl"}) {
+                const auto name = std::string("sample_heap_cube_") + narrow + "_" + mode;
+                full_and_clipped(name.c_str());
+                full_and_clipped((name + "_reference").c_str());
+            }
             for (const char* shader : {"sample_nested_lod"})
                 full_and_clipped(shader);
             full_and_clipped("sample_nested_cmpx");
@@ -891,7 +919,8 @@ int main() {
             full_and_clipped("sample_texel_half");
         }
         if (GetFileAttributesA("sample_heap_sampler.cso") != INVALID_FILE_ATTRIBUTES) {
-            for (const char* shader : {"sample_heap_sampler", "sample_dynamic_sampler", "sample_branch_sampler", "sample_root_sampler",
+            for (const char* shader : {"sample_heap_sampler", "sample_heap_sampler_counter_0", "sample_heap_sampler_counter_1",
+                                       "sample_dynamic_sampler", "sample_branch_sampler", "sample_root_sampler",
                                        "sample_heap_sampler_nested", "sample_heap_sampler_nested_load", "sample_heap_sampler_nested_grad"})
                 full_and_clipped(shader);
         }
@@ -923,6 +952,11 @@ int main() {
             full_and_clipped("difference_branch");
             full_and_clipped("forward_join_low");
             full_and_clipped("forward_join_high");
+            full_and_clipped("quad_range_32");
+            full_and_clipped("quad_range_64");
+            full_and_clipped("quad_range_32_reference");
+            full_and_clipped("quad_range_64_reference");
+            full_and_clipped("quad_range_reference");
             full_and_clipped("swizzle");
             full_and_clipped("swizzle_selected");
             full_and_clipped("swizzle_reference");
@@ -944,6 +978,13 @@ int main() {
             full_and_clipped("joined_export");
             full_and_clipped("nested_branch");
             full_and_clipped("conditional_load");
+        }
+        for (const char* narrow : {"0", "1"}) for (const char* mode : {"guarded", "masked", "both", "wqm", "reuse"}) {
+            const auto name = std::string("conditional_word_") + narrow + "_" + mode;
+            if (GetFileAttributesA((name + ".cso").c_str()) != INVALID_FILE_ATTRIBUTES) {
+                full_and_clipped(name.c_str());
+                full_and_clipped((name + "_reference").c_str());
+            }
         }
         if (GetFileAttributesA("alias_guard_0_quad.cso") != INVALID_FILE_ATTRIBUTES) {
             for (const char* narrow : {"0", "1"}) for (const char* mode : {"quad", "odd", "empty"})
@@ -1096,6 +1137,8 @@ int main() {
                 full_and_clipped((std::string("retiring_loop_") + narrow + "_" + limit).c_str());
             for (const char* narrow : {"0", "1"}) for (const char* empty : {"0", "1"})
                 full_and_clipped((std::string("remaining_mask_") + narrow + "_" + empty).c_str());
+            for (const char* narrow : {"0", "1"})
+                full_and_clipped((std::string("remaining_mask_srv_") + narrow).c_str());
             for (const char* mode : {"0", "1", "2", "3"})
                 full_and_clipped((std::string("raster_pack_") + mode).c_str());
             full_and_clipped("wave32_scalar_hi");
@@ -1110,6 +1153,8 @@ int main() {
                     full_and_clipped((std::string("nested_counted_") + narrow + "_" + empty + "_" + shape).c_str());
             for (const char* narrow : {"0", "1"}) for (const char* empty : {"0", "1"})
                 full_and_clipped((std::string("mask_difference_") + narrow + "_" + empty).c_str());
+            for (const char* narrow : {"0", "1"}) for (const char* empty : {"0", "1"})
+                full_and_clipped((std::string("unskipped_counter_") + narrow + "_" + empty).c_str());
             for (const char* narrow : {"0", "1"}) for (const char* empty : {"0", "1"})
                 for (const char* rounds : {"0", "1", "3"})
                     full_and_clipped((std::string("selected_counted_") + narrow + "_" + empty + "_" + rounds).c_str());
@@ -1197,7 +1242,8 @@ int main() {
             D3D12_FEATURE_DATA_D3D12_OPTIONS options{};
             check(ctx.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options)), "stencil support");
             std::fprintf(report, "stencil_export=%u\n", unsigned(options.PSSpecifiedStencilRefSupported));
-            for (const char* shader : {"early", "late", "keep", "depth_export", "depth_stencil"}) {
+            for (const char* shader : {"early", "late", "keep", "depth_export", "depth_stencil", "depth_le", "depth_le_reference",
+                                       "depth_ge", "depth_ge_reference", "depth_position", "depth_position_reference"}) {
                 if (std::string(shader) == "depth_stencil" && !options.PSSpecifiedStencilRefSupported) continue;
                 draw(ctx, shader, false, 0);
                 draw(ctx, shader, true, 0);

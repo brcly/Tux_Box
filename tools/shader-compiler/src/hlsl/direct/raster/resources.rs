@@ -336,6 +336,7 @@ pub(super) fn lower(
                 | "image_sample_lz"
                 | "image_sample_l"
                 | "image_sample_d"
+                | "image_sample_d_cl"
                 | "image_sample_c_lz"
                 | "image_sample_b"
                 | "image_gather4_lz"
@@ -686,11 +687,18 @@ fn sample(
         return Err(format!("direct: {} requires a supported texture view and sampler", ins.mnemonic));
     };
     let line_or_volume = mesh_views::line_or_volume_sample(l, ins, view);
-    if line_or_volume.is_none() && !matches!(view, Res::Tex(_, 1 | 3 | 5) | Res::HeapTexture(_, 1 | 5)) {
+    if line_or_volume.is_none() && !matches!(dim, 1 | 3 | 5) {
         return Err(format!("direct: {} requires a supported texture view and sampler", ins.mnemonic));
     }
     let cube = *dim == 3;
-    if cube && (ins.aux.imm != 3 || ins.mnemonic != "image_sample_lz" || ins.raw[1] >> 30 != 0) {
+    if cube
+        && (ins.aux.imm != 3
+            || !matches!(
+                ins.mnemonic.as_str(),
+                "image_sample_l" | "image_sample_lz" | "image_sample_d" | "image_sample_d_cl"
+            )
+            || ins.raw[1] >> 30 != 0)
+    {
         return Err("direct: unsupported raster cube sampling operation".into());
     }
     let array = *dim == 5;
@@ -698,10 +706,18 @@ fn sample(
         && (ins.aux.imm != 5
             || !matches!(
                 ins.mnemonic.trim_end_matches("_o"),
-                "image_sample" | "image_sample_lz" | "image_sample_l" | "image_sample_d" | "image_sample_c_lz"
+                "image_sample"
+                    | "image_sample_lz"
+                    | "image_sample_l"
+                    | "image_sample_d"
+                    | "image_sample_d_cl"
+                    | "image_sample_c_lz"
             ))
     {
         return Err("direct: unsupported raster texture array operation".into());
+    }
+    if ins.mnemonic.trim_end_matches("_o") == "image_sample_d_cl" && ins.aux.imm != i64::from(*dim) {
+        return Err("direct: raster gradient clamp dimension disagrees with the view".into());
     }
     check_texture(l, *texture, view, defined)?;
     match sampler_view {
@@ -733,8 +749,11 @@ fn sample(
                 }
                 // SSA merges the slot written by each branch at the sample.
                 l.res_override = Some((i, vec![*view, Res::HeapSamplerDyn(u16::from(*sampler))]));
-            } else if l.body.read(Reg::S(*sampler), block) != l.dx.i32(*slot) {
-                return Err("direct: fixed sampler does not match its loaded slot".into());
+            } else {
+                let loaded = l.body.read(Reg::S(*sampler), block);
+                if !l.body.phi_matches(loaded, l.dx.i32(*slot)) {
+                    return Err("direct: fixed sampler does not match its loaded slot".into());
+                }
             }
         }
         Res::Samp(_) => {
@@ -760,7 +779,7 @@ fn sample(
         | Res::CbDyn(_)
         | Res::CodeTbl => return Err("direct: unresolved raster sampler".into()),
     }
-    let lod = ins.mnemonic.trim_end_matches("_o") == "image_sample_l";
+    let lod = matches!(ins.mnemonic.trim_end_matches("_o"), "image_sample_l" | "image_sample_d_cl");
     let coords = line_or_volume.unwrap_or(2 + u8::from(array || cube) + u8::from(lod));
     let result = read_image(l, block, ins, *dst, addresses, coords, defined, quad);
     l.res_override = None;
@@ -800,7 +819,7 @@ fn read_image(
         "image_sample_b" | "image_sample_c_lz" => 1,
         // Horizontal and vertical derivatives have two full-width components
         // each, including for arrays and A16 coordinates.
-        "image_sample_d" => 4,
+        "image_sample_d" | "image_sample_d_cl" => 4,
         _ => 0,
     };
     let count = words + prefix + u8::from(ins.mnemonic.ends_with("_o"));

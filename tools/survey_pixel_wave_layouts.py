@@ -3,7 +3,8 @@
 
 Read a --save-capture archive from check_pixel_wave_replay.py. Fixed partitions
 allow waves to underfill. Compact scans skip absent quads and fill consecutive
-wave slots in the resulting order. Both tests compare wave membership only.
+wave slots in the resulting order. A third model streams four Morton-ordered
+8x8 pixel tiles, checking the exact slot of every visible quad.
 """
 import argparse
 from collections import defaultdict
@@ -20,10 +21,11 @@ DRAWS = ("wave_replay_full_full", "wave_replay_full_clipped",
 CLEAR = (17, 29, 43, 71)
 
 
-def observed(pixels):
+def slot_layout(pixels):
+    """Return each single-primitive wave as a tuple of screen quads in hardware slot order."""
     if len(pixels) != 256:
         raise ValueError("expected a 16x16 pixel readback")
-    groups = defaultdict(set)
+    groups = defaultdict(dict)
     widths = set()
     for pixel, record in enumerate(pixels):
         if tuple(record) == CLEAR:
@@ -33,14 +35,59 @@ def observed(pixels):
             raise ValueError("invalid wave header")
         widths.add(width)
         x, y = pixel % 16, pixel // 16
-        groups[first].add((x // 2) | ((y // 2) << 3))
+        if lane % 4 != (x & 1) + 2 * (y & 1):
+            raise ValueError("unexpected lane inside screen quad")
+        groups[first][pixel] = lane
     if len(widths) != 1:
         raise ValueError("expected one wave width per draw")
     width = widths.pop()
-    active = set().union(*groups.values())
-    if sum(map(len, groups.values())) != len(active) or any(len(g) > width // 4 for g in groups.values()):
-        raise ValueError("quad membership is inconsistent with a single-primitive draw")
-    return width, frozenset(frozenset(group) for group in groups.values()), active
+    seen = set()
+    waves = []
+    for first, lanes in groups.items():
+        if first != min(lanes, key=lanes.get) or len(set(lanes.values())) != len(lanes):
+            raise ValueError("inconsistent first pixel or duplicate lane")
+        slots = [-1] * (width // 4)
+        for pixel, lane in lanes.items():
+            quad = (pixel % 16 // 2) | ((pixel // 32) << 3)
+            slot = lane // 4
+            if slots[slot] == -1 and quad not in seen:
+                slots[slot] = quad
+                seen.add(quad)
+            elif slots[slot] != quad:
+                raise ValueError("inconsistent screen quad or wave slot")
+        waves.append(tuple(slots))
+    return width, frozenset(waves)
+
+
+def observed(pixels):
+    width, waves = slot_layout(pixels)
+    groups = frozenset(frozenset(q for q in wave if q >= 0) for wave in waves)
+    return width, groups, set().union(*groups)
+
+
+def tile_streams(width, waves):
+    """Try all tile orders and optional flushes after each of the first three tiles."""
+    capacity = width // 4
+    active = {quad for wave in waves for quad in wave if quad >= 0}
+    tiles = []
+    for origin in (0, 4, 32, 36):
+        quads = [origin + (i & 1) + ((i & 4) >> 1) + ((i & 2) << 2) + ((i & 8) << 1) for i in range(16)]
+        tiles.append([quad for quad in quads if quad in active])
+    matches = set()
+    for order in permutations(range(4)):
+        for breaks in range(8):
+            expected = []
+            stream = []
+            for k, tile in enumerate(order):
+                stream.extend(tiles[tile])
+                if k == 3 or breaks & (1 << k):
+                    for start in range(0, len(stream), capacity):
+                        slot = stream[start:start + capacity]
+                        expected.append(tuple(slot + [-1] * (capacity - len(slot))))
+                    stream.clear()
+            if frozenset(expected) == waves:
+                matches.add((order, breaks))
+    return matches
 
 
 def partitions(rank):
@@ -87,18 +134,30 @@ def main():
     archive = json.loads(parser.parse_args().capture.read_text())
     if archive["format"] != "pixel-wave-vcc-v1":
         raise ValueError("unsupported capture format")
+    analyzed = {}
     for device in archive["devices"]:
         draws = [observed(device["draws"][name]) for name in DRAWS]
         width = draws[0][0]
         if any(w != width for w, _, _ in draws):
             raise ValueError("inconsistent wave width across draws")
         cases = [(groups, active) for _, groups, active in draws]
+        layouts = tuple(slot_layout(device["draws"][name])[1] for name in DRAWS)
+        key = (device["adapter"], width)
+        if layouts in analyzed.setdefault(key, set()):
+            print(f"{device['adapter']} wave{width}: repeat matches a previously analyzed layout in all four draws")
+            continue
+        analyzed[key].add(layouts)
         fixed = fixed_layouts(cases, width // 4)
         compact = compact_scans(cases, width // 4)
         print(f"{device['adapter']} wave{width}")
         print(f"{'Through draw':<28} {'Fixed partitions':>17} {'Compact scans':>14}")
         for name, nfixed, ncompact in zip(("Before draws", *DRAWS), fixed, compact, strict=True):
             print(f"{name:<28} {nfixed:17} {ncompact:14}")
+        matches = [tile_streams(width, layout) for layout in layouts]
+        print("Tile stream candidates by draw:", dict(zip(DRAWS, map(len, matches), strict=True)))
+        print("Tile stream candidates fitting all four draws:", len(set.intersection(*matches)))
+    for (adapter, width), layouts in analyzed.items():
+        print(f"{adapter} wave{width}: {len(layouts)} distinct sets of four measured layouts")
 
 
 if __name__ == "__main__":

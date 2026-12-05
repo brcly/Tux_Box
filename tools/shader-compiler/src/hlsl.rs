@@ -224,7 +224,7 @@ mod wave_alloc;
 mod wide_atomic_test;
 pub(crate) use crate::loop_guard;
 use params::Param;
-pub(crate) use params::{flat_registers, half_inputs};
+pub(crate) use params::{flat_registers, half_inputs, position_mode};
 mod fspx_wave;
 mod group_loops;
 mod light_grid;

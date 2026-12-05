@@ -51,6 +51,7 @@ fn nothing_fits_when_primitives_use_the_budget() {
 fn a_wide_vertex_of_narrow_elements_keeps_every_launch_vertex() {
     let mut ex = mesh(&LOOP_67);
     ex.output_sig.extend((0..18).map(|n| SigElement {
+        interpolation: None,
         name: "TEXCOORD".into(),
         index: n,
         sysval: 0,

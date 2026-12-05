@@ -390,6 +390,16 @@ fn psv_elements(psv: &[u8]) -> Option<(usize, Vec<&[u8]>)> {
     Some((inputs, elements))
 }
 
+/// The pixel position register's interpolation mode in the validation signature.
+pub(crate) fn position_mode(psv: &[u8], position: &SigElement) -> Option<u8> {
+    let (inputs, elements) = psv_elements(psv)?;
+    let mut records = elements[..inputs]
+        .iter()
+        .filter(|e| e[8] == 1 && u32::from(e[9]) == position.register && e[10] == 0x44 && e[11] == 3 && e[12] == 3);
+    let mode = records.next()?[13];
+    records.next().is_none().then_some(mode)
+}
+
 /// Registers whose elements the pipeline validation part marks as constant over a primitive:
 /// inputs, then outputs.
 pub(crate) fn flat_registers(psv: &[u8]) -> Option<(Vec<u32>, Vec<u32>)> {

@@ -5,6 +5,7 @@ fn high_half_pixel_attribute_does_not_read_the_spill_vgpr() {
     let mut ex = pixel_wave_test_extract();
     ex.input_sig = [0, 1]
         .map(|register| crate::meta::SigElement {
+            interpolation: None,
             name: "TEXCOORD".into(),
             index: register,
             sysval: 0,
@@ -15,6 +16,7 @@ fn high_half_pixel_attribute_does_not_read_the_spill_vgpr() {
         })
         .to_vec();
     ex.output_sig = vec![crate::meta::SigElement {
+        interpolation: None,
         name: "SV_Target".into(),
         index: 0,
         sysval: 64,
@@ -61,6 +63,7 @@ fn high_half_pixel_attribute_does_not_read_the_spill_vgpr() {
 fn interpolated_half_after_clip_uses_declared_signature_component() {
     let mut ex = pixel_wave_test_extract();
     let sig = |name: &str, sysval, comp_type, register, mask, rw_mask| crate::meta::SigElement {
+        interpolation: None,
         name: name.into(),
         index: 0,
         sysval,
@@ -102,6 +105,7 @@ fn interpolated_half_after_clip_uses_declared_signature_component() {
 fn full_interpolant_after_an_unused_input_keeps_its_exported_slot() {
     let mut ex = pixel_wave_test_extract();
     let sig = |name: &str, sysval, register, read| crate::meta::SigElement {
+        interpolation: None,
         name: name.into(),
         index: 0,
         sysval,
@@ -130,6 +134,7 @@ fn hardware_parameter_table_places_split_half_elements() {
     // keeps an unread float4 and the clip distance. No layout of whole registers explains it.
     let mut ex = pixel_wave_test_extract();
     let sig = |name: &str, sysval, comp_type, register, mask, rw_mask| crate::meta::SigElement {
+        interpolation: None,
         name: name.into(),
         index: 0,
         sysval,

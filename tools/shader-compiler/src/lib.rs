@@ -323,7 +323,14 @@ pub fn extract_with_root(bytes: &[u8], root: Option<&[u8]>) -> Result<ShaderExtr
         Some(_) => return Err("invalid PS09 pixel configuration".into()),
         None => None,
     };
-    let inputs = signature(&[b"ISG1", b"ISGN"])?;
+    let mut inputs = signature(&[b"ISG1", b"ISGN"])?;
+    if code.stage == Stage::Pixel
+        && let (Some(sig), Some(psv)) = (&mut inputs, validation)
+    {
+        for position in sig.iter_mut().filter(|e| e.sysval == 1) {
+            position.interpolation = hlsl::position_mode(psv, position);
+        }
+    }
     let outputs = signature(&[b"OSG1", b"OSG5", b"OSGN"])?;
     let primitive_sig = if code.stage == Stage::Mesh { signature(&[b"PSG1"])?.unwrap_or_default() } else { Vec::new() };
     let embedded = part(b"RTS0");
