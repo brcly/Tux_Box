@@ -261,3 +261,23 @@ mod gpu {
         assert!(dispatched > 0, "no mip was large enough to dispatch");
     }
 }
+
+/// The skip question `record` asks per image: the remaps in flight, indexed
+/// once, reach exactly the images whose pages they cover.
+#[test]
+fn a_queued_remap_reaches_only_the_images_its_pages_cover() {
+    let pages: Vec<Range<u64>> = vec![4 * 65536..5 * 65536, 9 * 65536..10 * 65536];
+    let unpublished = pending::Overlaps::new(pages.iter());
+    let reached = |range: Range<u64>| unpublished.of(&range).next().is_some();
+    // A texture starting partway into a remapped page is reached, ...
+    assert!(reached(4 * 65536 + 4096..4 * 65536 + 65536));
+    // ...and so is one ending inside it or spanning both remapped pages.
+    assert!(reached(4 * 65536 - 64..4 * 65536 + 64));
+    assert!(reached(4 * 65536..9 * 65536 + 16));
+    // Pages no remap covers are clear.
+    assert!(!reached(3 * 65536..4 * 65536));
+    assert!(!reached(5 * 65536 + 16..9 * 65536));
+    // With nothing in flight, every image is clear.
+    let empty = pending::Overlaps::new(Vec::new().iter());
+    assert!(empty.of(&(4 * 65536..5 * 65536)).next().is_none());
+}

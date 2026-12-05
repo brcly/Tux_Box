@@ -260,7 +260,7 @@ impl QueuedCopies {
         scratch: &QueueScratch,
         reads: &[Arc<Texture>],
         writes: &[Arc<Texture>],
-        may_skip: bool,
+        pending: Option<&[Range<u64>]>,
     ) -> Result<Self> {
         let mut holds = Self::default();
         if reads.is_empty() {
@@ -268,15 +268,48 @@ impl QueuedCopies {
         }
         let dispatches = kind != D3D12_COMMAND_LIST_TYPE_COPY;
         let writers: HashSet<_> = writes.iter().map(Arc::as_ptr).collect();
-        let may_skip = may_skip && !gather_always();
-        if may_skip && reads.iter().any(|texture| lock(&texture.gathered).is_some()) {
+        // `None` is a recording that never skips: a later ordered phase. The
+        // remaps in flight are indexed once, so each image is asked about its
+        // own pages instead of the whole batch waiting for every remap.
+        let skipping = pending.is_some() && !gather_always();
+        let unpublished = pending::Overlaps::new(pending.into_iter().flatten());
+        if skipping
+            && reads
+                .iter()
+                .any(|texture| lock(&texture.gathered).is_some() && unpublished.of(&texture.range()).next().is_none())
+        {
             // XMem's marks of CPU writes arrive with a scan.
             tracking::scan_since(tracking::arrival());
         }
         // Use one fence snapshot for this recording. A completion seen later
         // keeps overlapping textures eligible for a new gather.
         let seen = gpu_writes::begin();
-        let fresh: Vec<bool> = reads.iter().map(|texture| may_skip && unchanged(texture)).collect();
+        let mut fresh = Vec::with_capacity(reads.len());
+        let (mut written, mut skipped, mut remapped, mut stale) = (0usize, 0usize, 0usize, 0usize);
+        for texture in reads {
+            let writable = writers.contains(&Arc::as_ptr(texture));
+            let clear = unpublished.of(&texture.range()).next().is_none();
+            let is_fresh = skipping && clear && unchanged(texture);
+            if writable {
+                written += 1;
+            } else if is_fresh {
+                skipped += 1;
+            } else if !clear {
+                remapped += 1;
+            } else {
+                stale += 1;
+            }
+            fresh.push(is_fresh);
+        }
+        if skipping {
+            static RECORDS: AtomicU64 = AtomicU64::new(0);
+            let number = RECORDS.fetch_add(1, Ordering::Relaxed) + 1;
+            crate::diagnostics::log(&format!(
+                "gather #{number}: reads={} skip={skipped} remap={remapped} stale={stale} write={written} pend={}",
+                reads.len(),
+                pending.map_or(0, |pages| pages.len()),
+            ));
+        }
         // Each texture moves through scratch on its own: size it to the largest.
         let mut bytes = 0;
         for (texture, &fresh) in reads.iter().zip(&fresh) {

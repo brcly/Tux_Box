@@ -1098,11 +1098,9 @@ pub(crate) unsafe fn submit(
     if let Some(waits) = &holds {
         held::register(reader, tick, waits);
     }
-    // A gather may skip an image XMem saw no write to: a late write reaches
-    // the next batch. A queued remap can change the pages under an image, so
-    // the skip question is asked again at every label wait (queue_use).
-    let may_skip = || !device.state.gpu_mappings.bindings_pending();
-    copies.execute(&device.native, queue, access, &placements.memory, &ordered, may_skip, execute)?;
+    // A gather may skip an image nothing reached: no XMem write since, and no remap queued over its pages.
+    let pending_remaps = || device.state.gpu_mappings.pending_remaps();
+    copies.execute(&device.native, queue, access, &placements.memory, &ordered, pending_remaps, execute)?;
     if let Some((readback, ..)) = &check {
         // SAFETY: `queue` is live, and the readback list was recorded and closed for it.
         unsafe { access.trace.list(queue, "comparison readback", &readback.list, tick) };

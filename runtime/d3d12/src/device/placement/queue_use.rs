@@ -3,6 +3,7 @@
 //! A future title fence can therefore release an earlier submitted batch.
 use super::{QueueAccess, Texture, lock, queue_copies::QueuedCopies, remapped};
 use std::collections::HashSet;
+use std::ops::Range;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use windows::Win32::Foundation::{E_FAIL, E_OUTOFMEMORY, S_OK};
@@ -175,7 +176,7 @@ impl Batch {
         access: &QueueAccess,
         memory: &super::PlacementMemory,
         phases: &[Batch],
-        may_skip: impl Fn() -> bool,
+        pending_remaps: impl Fn() -> Vec<Range<u64>>,
         execute: impl FnOnce(&[super::Handoff], super::AroundWait<'_>) -> Result<()>,
     ) -> Result<()> {
         if self.reads.is_empty() {
@@ -186,20 +187,22 @@ impl Batch {
             unsafe { (queue.GetDesc().Type, device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?) };
         // Record all transfers before issuing the first guest list. A later
         // recording failure must not submit a prefix of the guest's batch.
-        let record =
-            |part: &Batch, skip| QueuedCopies::record(device, kind, &access.scratch, &part.reads, &part.writes, skip);
+        let record = |part: &Batch, pending: Option<&[Range<u64>]>| {
+            QueuedCopies::record(device, kind, &access.scratch, &part.reads, &part.writes, pending)
+        };
         let ordered = !phases.is_empty();
         // A later phase follows a handoff inside this submission: an earlier
         // phase may write its pages, and that write is not yet in flight when
         // the skip is decided here, so the image is always gathered there.
         let copies = Arc::new(if ordered {
+            let pending = pending_remaps();
             phases
                 .iter()
                 .enumerate()
-                .map(|(index, part)| record(part, may_skip() && index == 0))
+                .map(|(index, part)| record(part, (index == 0).then_some(pending.as_slice())))
                 .collect::<Result<Vec<_>>>()?
         } else {
-            vec![record(self, may_skip())?]
+            vec![record(self, Some(pending_remaps().as_slice()))?]
         });
         let handoffs = if ordered { super::handoffs::lists(&copies) } else { Vec::new() };
         let worker = Worker::for_queue(access, &memory.queue_images, &memory.failed)?;
@@ -281,12 +284,12 @@ impl Batch {
                     current = next;
                     // The wait let the title write the pages and another queue
                     // queue a remap after this gather, so ask the skip question
-                    // again here, at the wait: `unchanged` says per image
-                    // whether the gather still holds what its pages hold now,
-                    // and a remap queued since the batch started gathers every
-                    // image again. A write XMem has not marked yet reaches the
-                    // next batch, as for the first gather.
-                    let again = record(self, may_skip())?;
+                    // again here, at the wait: `unchanged` says per image whether
+                    // the gather still holds what its pages hold now, and a remap
+                    // queued over an image's pages since then gathers that image
+                    // again. A write XMem has not marked yet reaches the next
+                    // batch, as for the first gather.
+                    let again = record(self, Some(pending_remaps().as_slice()))?;
                     for list in &again.before {
                         // SAFETY: a fresh gather for this queue, retained with the segment's job.
                         unsafe { access.trace.list(queue, "texture regather", list, current.as_raw().addr() as u64) };
