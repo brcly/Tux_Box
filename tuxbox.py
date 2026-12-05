@@ -151,8 +151,8 @@ def main():
     run.add_argument("--profile-pipelines", action="store_true",
                      help="record vkd3d-proton pipeline creation times and keys beside the log file")
     graphics = run.add_mutually_exclusive_group()
-    graphics.add_argument("--graphics-menu", action="store_true", help="choose a Project Scarlett graphics profile")
-    graphics.add_argument("--graphics-profile", choices=PROFILES, help="select a Project Scarlett graphics profile")
+    graphics.add_argument("--graphics-menu", action="store_true", help="choose a console graphics profile")
+    graphics.add_argument("--graphics-profile", choices=PROFILES, help="select a console graphics profile")
     run.add_argument("--offline", action="store_true",
                      help="on Linux, launch without network access so the game cannot upload crash reports")
     preparation = run.add_mutually_exclusive_group()

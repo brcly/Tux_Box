@@ -351,11 +351,17 @@ fn record_split_dispatch(list: &List, state: &mut super::Recording, groups: [u32
     let Some((pipeline, group_base)) = state.bindings.group_base() else {
         return refuse(state, "the pipeline does not run a translated console program");
     };
-    let variant = match group_base.variant() {
-        Ok(variant) => variant,
-        Err(why) => return refuse(state, why),
+    let Ok(views) =
+        state.bindings.dispatch_views(group_base, state.descriptor_arena.as_ref(), &mut state.descriptor_leases)
+    else {
+        return refuse(state, "could not resolve the static descriptor views");
     };
-    let (split, root, slot) = (variant.pipeline.clone(), variant.root.clone(), variant.slot);
+    let variant = match group_base.variant(views, true) {
+        Ok(variant) => variant,
+        Err(why) => return refuse(state, &why),
+    };
+    let (split, root, slot) = (variant.pipeline, variant.root, variant.slot);
+    let pipeline = pipeline.clone();
     let count = parts.len();
     state.bindings.split_root = Some(root);
     // SAFETY: the active native list remains open under its recording lock.

@@ -267,6 +267,7 @@ fn translate_outputs_once_impl(
     lane_read_failed: &mut bool,
 ) -> Result<Translated, String> {
     if stencil_target.is_none()
+        && STORE_VIEW.get().is_none()
         && let Some(hlsl) = crate::independent_hlsl(ex)
     {
         let compute = ex.stage == Stage::Compute;
@@ -297,7 +298,11 @@ fn translate_outputs_once_impl(
     if ex.stage == Stage::Mesh {
         return mesh::translate(ex, feeds_ps, output_order);
     }
-    let Some(prepared) = prepare_stage(ex, disassemble(&ex.isa), feeds_ps, lane_read_failed, false, None)? else {
+    let insns = disassemble(&ex.isa);
+    if allocation_wave::selects(ex, &insns) {
+        return paired_wave64::translate_workgroup(ex);
+    }
+    let Some(prepared) = prepare_stage(ex, insns, feeds_ps, lane_read_failed, false, None)? else {
         return persistent::translate(ex);
     };
     prepared.emit(output_order, stencil_target, lane_read_failed)
@@ -1074,6 +1079,7 @@ pub(super) fn prepare_stage<'a>(
     if ex.entry.as_deref() == Some("MicropolyRasterize") && ex.stage == Stage::Compute {
         micropoly::prepare(&mut em)?;
     }
+    em.resolve_store_view()?;
     em.resolve_structured_strides();
     em.prepare_field_reads();
     em.live = em.live_in();

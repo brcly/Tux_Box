@@ -1,6 +1,6 @@
 //! Save the guest bindings displaced by an internal compute pass. Graphics
 //! root arguments other than tables and IA/OM/RS state survive the pass.
-use crate::device::compute::{ComputeTable, GroupBase, RootSource, SceneRoot, SceneSource};
+use crate::device::compute::{ComputeTable, DispatchViews, GroupBase, RootSource, SceneRoot, SceneSource};
 use crate::device::late_pipeline::Resolved;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -973,10 +973,36 @@ impl Bindings {
         }
     }
 
-    /// The bound pipeline and how it splits a dispatch, when it can.
-    pub(super) fn group_base(&self) -> Option<(ID3D12PipelineState, Arc<GroupBase>)> {
+    /// Resolve the static descriptor in the currently bound table, including paged heaps.
+    pub(super) fn dispatch_views(
+        &self,
+        base: &GroupBase,
+        arena: Option<&Arc<crate::device::descriptor_paging::Arena>>,
+        leases: &mut crate::device::descriptor_paging::DescriptorLeases,
+    ) -> Result<DispatchViews> {
+        let mut views = DispatchViews::default();
+        if let Some(binding) = base.store_binding(self.layout.as_ref()) {
+            let handle = self.table_entry(binding.table, binding.offset, arena, leases)?;
+            views.component = base.component(handle.ptr);
+        }
+        for binding in base.srv_bindings(self.layout.as_ref()) {
+            if !self.compute_args.contains_key(&binding.table) {
+                continue;
+            }
+            let handle = self.table_entry(binding.table, binding.slot, arena, leases)?;
+            if let Some(stride) = base.stride(handle.ptr)
+                && stride != binding.stride
+            {
+                views.strides.push((binding.row, stride));
+            }
+        }
+        Ok(views)
+    }
+
+    /// The bound pipeline and its dispatch variants, when available.
+    pub(super) fn group_base(&self) -> Option<(&ID3D12PipelineState, &GroupBase)> {
         match self.pipeline.as_ref() {
-            Some(Pipeline::Regular(pso, .., Some(base))) => Some((pso.clone(), base.clone())),
+            Some(Pipeline::Regular(pso, .., Some(base))) => Some((pso, base)),
             _ => None,
         }
     }

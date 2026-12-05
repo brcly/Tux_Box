@@ -13,6 +13,7 @@ sys.path.insert(0, str(ROOT))
 from frosty_shadow_instances import shadow_instances, shadow_clusters
 from check_frosty_instance_cull import scene_inputs, f32
 from build import Toolchain
+from group_sort_fixture import normalize_equal_keys, sort_inputs
 from frosty_vsm_packing import compact_views, free_pages, unordered_wave_ranges
 from check_frosty_shaders import containers, decoder, decompress, global_archive
 from project_tuxbox.host import Host
@@ -282,6 +283,8 @@ def compact_visualize_rays(entry, mode, groups):
     def bits(lane):
         if mode == "all": return flag
         if mode == "none": return flag ^ 1
+        if mode == "upper": return flag if lane % 64 >= 32 else flag ^ 1
+        if mode == "boundary": return flag if lane % 64 in (0, 31, 32, 63) else flag ^ 1
         return lane % 4
     records = [[0xabc00000 | bits(lane), 0x24680000 + lane] for lane in range(count)]
     selected = [lane for lane in range(count) if (records[lane][0] & mask) == flag]
@@ -300,7 +303,11 @@ def compact_hwrt_rays(entry, count, sparse, groups=1):
     records = [[0x12340000 + lane, 0x43210000 + lane, 0xabc00000 | (lane % 4),
                 0x24680000 + lane, 0x13570000 + lane] for lane in range(64 * groups)]
     mask, flag = {507: (1, 1), 509: (0, 0), 512: (1, 0), 513: (3, 1)}[entry]
-    selected = [lane for lane in range(64 * groups) if lane < counts[lane % 64] and (records[lane][2] & mask) == flag]
+    # The count load is BUFFER_LOAD_FORMAT_X with IDXEN=OFFEN=0, no offsets,
+    # and a regular R32_UINT view. Only counts[0] enters the comparison.
+    if sparse and count == 0:
+        counts[1:] = [64] * 63
+    selected = [lane for lane in range(64 * groups) if lane < counts[0] and (records[lane][2] & mask) == flag]
     seed = [[3] + [GUARD] * 15, [GUARD] * (5 * 150)]
     expected = [row.copy() for row in seed]
     expected[0][0] += len(selected)
@@ -310,16 +317,17 @@ def compact_hwrt_rays(entry, count, sparse, groups=1):
         "selected": selected, "count": count, "sparse_counts": sparse, "groups": groups}
 
 
-def distance_field_requests(active, count, capacity, start):
+def distance_field_requests(active, count, capacity, start, stride=16):
     cb = [0] * 64
     cb[44:46] = [count, capacity]
-    assets, requests = [0] * (64 * 9), [0] * 64
+    record_words = 9 * (stride // 4)
+    assets, requests = [0] * (64 * record_words), [0] * 64
     for lane in range(64):
         prior = 1 + lane % 3
-        assets[lane * 9] = prior << 30
+        assets[lane * record_words] = prior << 30
         requests[lane] = (prior % 3) + 1 if lane in active else prior
     # Reject a zero resident mip and a zero requested mip independently.
-    assets[5 * 9] = 0
+    assets[5 * record_words] = 0
     requests[5] = 2
     requests[6] = 0
     seed = [[GUARD] * 270]
@@ -331,7 +339,7 @@ def distance_field_requests(active, count, capacity, start):
         index = start + offset
         if index < capacity:
             expected[0][2 * index + 1:2 * index + 3] = [lane, requests[lane]]
-    return cb, [assets, requests], seed, [4], 4, 1, 1, expected, {
+    return cb, [assets, requests], seed, [4], stride, 1, 1, expected, {
         "selected": chosen, "count": count, "capacity": capacity, "initial": start}
 
 
@@ -398,9 +406,12 @@ def main():
     p.add_argument("--prefix", type=Path)
     p.add_argument("--proton", type=Path)
     p.add_argument("--xshader", type=Path)
-    p.add_argument("--entry", type=int, choices=(752, 1865, 257, 728, 248, 249, 259, 507, 509, 512, 513, 517, 1016, 1019, 1213, 1215, 1219, 1223, 1224, 1228, 1230, 1235, 1236, 1243, 1257, 1793, 2138, 3396, 3397, 3398, 3399, 3403, 3412, 3413, 3416, 3426, 3433, 3437, 3440, 3468, 3474, 3422, 3430, 3432, 3438, 3449, 3451, 3454, 3456, 3457, 3458, 3470, 3477),
-                   help="run the controls for one archive entry")
+    p.add_argument("--entry", action="append", type=int, choices=(3661, 3666, 3667, 3668, 3670, 752, 1865, 257, 728, 248, 249, 259, 507, 509, 512, 513, 517, 1016, 1019, 1213, 1215, 1219, 1223, 1224, 1228, 1230, 1235, 1236, 1243, 1257, 1793, 2138, 3396, 3397, 3398, 3399, 3403, 3412, 3413, 3416, 3426, 3433, 3437, 3440, 3468, 3474, 3422, 3430, 3432, 3438, 3449, 3451, 3454, 3456, 3457, 3458, 3470, 3477),
+                   help="run the controls for this archive entry (repeatable)")
     p.add_argument("--output", type=Path, required=True)
+    p.add_argument("--wave32-host", action="store_true", help="force the narrow-wave variant (otherwise use the GPU wave range)")
+    p.add_argument("--lowering", choices=("hlsl", "direct", "auto"), default="hlsl",
+                   help="auto tries direct DXIL before compiling HLSL with DXC")
     args = p.parse_args()
     host = Host(None, args.proton, args.prefix)
     compiler, dxc, dxv = compiler_tools()
@@ -438,11 +449,11 @@ def main():
     ):
         cases["mesh_offsets_" + name] = (728, mesh_sdf_offsets(count, groups, dispatch, zero, wrap))
     for entry in (248, 249, 259):
-        for mode, groups in (("all", 1), ("none", 1), ("mixed", 1), ("mixed", 2)):
+        for mode, groups in (("all", 1), ("none", 1), ("mixed", 1), ("mixed", 2), ("upper", 1), ("boundary", 2)):
             cases[f"visualize_{entry}_{mode}_{groups}"] = (entry, compact_visualize_rays(entry, mode, groups))
     for entry in (507, 509, 512, 513):
         for name, count, sparse, groups in (("empty", 0, False, 1), ("full", 64, False, 1),
-                                    ("partial", 33, False, 1), ("sparse", 64, True, 1),
+                                    ("partial", 33, False, 1), ("sparse", 64, True, 1), ("zero_first", 0, True, 1),
                                     ("two_groups", 128, False, 2)):
             cases[f"hwrt_{entry}_" + name] = (entry, compact_hwrt_rays(entry, count, sparse, groups))
     for name, active, count, capacity, start in (
@@ -480,9 +491,10 @@ def main():
         "partial": [i % 3 for i in range(37)],
     }.items():
         cases["commands_" + name] = (1019, command_space(counts))
-    for count, start, mode in ((449, 5, "mixed"), (449, 0, "all"), (317, 3, "none"), (0, 0, "none")):
+    for count, start, mode in ((449, 5, "mixed"), (449, 0, "all"), (317, 3, "none"), (0, 0, "none"),
+                              (323, 4, "upper"), (257, 7, "boundary")):
         cases[f"pack_{count}_{mode}"] = (1223, free_pages(count, start, mode))
-    for count, group in ((75, 0), (75, 1), (75, -1), (0, -1)):
+    for count, group in ((75, 0), (75, 1), (75, -1), (0, -1), (32, 0), (33, 0), (64, 0)):
         cases[f"views_{count}_{group}"] = (3477, compact_views(count, group))
     for entry in (1243, 1257):
         for count in (0, 1, 31, 32, 33, 64):
@@ -509,7 +521,7 @@ def main():
         for entry in (3398, 3399, 3412, 3422, 3430, 3432, 3438, 3449, 3451, 3454, 3456, 3457, 3458, 3470):
             cases[f"visibility_{entry}_" + name] = (entry, visibility_instance(
                 visible, occluders, protected, post=entry not in (3399, 3438, 3430, 3449, 3451, 3456, 3458), stats_variant=entry in (3398, 3399, 3412, 3422, 3430, 3456, 3458, 3470)))
-    if args.entry in (3413, 3416, 3426, 3433, 3437, 3440, 3468, 3474):
+    for entry in sorted(set(args.entry or ()) & {3413, 3416, 3426, 3433, 3437, 3440, 3468, 3474}):
         for name, visible, occluders, protected in (
             ("empty", [1, 31, 32, 63], [], None),
             *((f"lane{lane}", [lane], [lane], None) for lane in (1, 31, 32, 63)),
@@ -517,27 +529,48 @@ def main():
             ("full", [1, 31, 32, 63], [1, 31, 32, 63], None),
             ("protected", [1, 32], [1, 32], 1.0),
         ):
-            cases["visibility_no_hzb_" + name] = (args.entry, visibility_instance(
+            label = f"visibility_no_hzb_{entry}_" if len(args.entry) > 1 else "visibility_no_hzb_"
+            cases[label + name] = (entry, visibility_instance(
                 visible, occluders, protected, no_hzb=True,
-                stats_variant=args.entry in (3413, 3437, 3440, 3474)))
+                stats_variant=entry in (3413, 3437, 3440, 3474)))
+    for entry, tile in ((3661, 2048), (3666, 4096), (3667, 512), (3668, 256), (3670, 1024)):
+        for count in (0, 37, 135, tile, tile + 73):
+            cases[f"sort_{entry}_{count}"] = entry, sort_inputs(count, tile)
     if args.entry is not None:
-        cases = {name: case for name, case in cases.items() if case[0] == args.entry}
+        cases = {name: case for name, case in cases.items() if case[0] in args.entry}
         if not cases:
             p.error(f"no GPU fixture for archive entry {args.entry}")
     with TemporaryDirectory(dir=ROOT / "build") as tmp:
         work = Path(tmp)
+        toolchain = Toolchain()
+        obj = toolchain.compile(ROOT / "tools/reference/page-list/mappings.cpp", work, "/W4", "/WX", f"/I{ROOT / 'runtime/d3d12'}")
+        exe = work / "vsm.exe"
+        toolchain.link(exe, obj, "d3d12.lib", "dxgi.lib", "kernel32.lib")
+        probe = host.run(exe, ["--wave-range"], timeout=60, capture=True)
+        probe.check_returncode()
+        wave_max = int(dict(line.split("=", 1) for line in (work / "vsm.txt").read_text().splitlines())["wave_max"])
+        narrow = args.wave32_host or 0 < wave_max < 64
         unpack = decoder()
         for entry in sorted({entry for entry, _ in cases.values()}):
             native, source, profile, dxil = (work / f"{entry}.{ext}" for ext in ("dxbc", "hlsl", "profile", "dxil"))
             ((_, cooked, _),) = containers(decompress(data, entries[entry], unpack))
             native.write_bytes(cooked)
-            subprocess.run([compiler, native, "--hlsl-out", source, "--profile-out", profile], check=True)
-            subprocess.run([dxc, "-E", "main", "-T", profile.read_text().strip(), "-O3", "-Fo", dxil, source], check=True)
+            command = [compiler, native] + (["--wave32-host"] if narrow else [])
+            route = "hlsl"
+            if args.lowering != "hlsl":
+                direct = subprocess.run([*command, "--dxil-out", dxil])
+                if direct.returncode == 0:
+                    route = "direct"
+                elif direct.returncode != 65 or args.lowering == "direct":
+                    direct.check_returncode()
+            if route == "hlsl":
+                subprocess.run([*command, "--hlsl-out", source, "--profile-out", profile], check=True)
+                subprocess.run([dxc, "-E", "main", "-T", profile.read_text().strip(), "-O3", "-Fo", dxil, source], check=True)
             subprocess.run([dxv, dxil], check=True, stdout=subprocess.DEVNULL)
-            libraries[entry] = {"source_sha256": digest(native), "dxil_sha256": digest(dxil)}
+            libraries[entry] = {"source_sha256": digest(native), "dxil_sha256": digest(dxil), "lowering": route}
         manifest = []
-        for name, (entry, (cb, srv, buffers, strides, srv_stride, gx, gy, _, _)) in cases.items():
-            manifest.append(" ".join(map(str, [name, entry, gx, gy, srv_stride, len(strides), *strides])))
+        for name, (entry, (cb, srv, buffers, strides, srv_stride, gx, gy, _, metadata)) in cases.items():
+            manifest.append(" ".join(map(str, [name, entry, gx, gy, srv_stride, len(strides), *strides, metadata.get("first_element", 0)])))
             if entry in (1243, 1257, 1793, 3403):
                 for i, constants in enumerate(cb):
                     words(work / f"{name}.b{i}", constants)
@@ -546,15 +579,11 @@ def main():
             if entry in (752, 1865, 728, 248, 249, 259, 507, 509, 512, 513, 517, 1016, 1243, 1257, 1793, 3477, 3396, 3397, 3398, 3399, 3403, 3412, 3413, 3416, 3426, 3433, 3437, 3440, 3468, 3474, 3422, 3430, 3432, 3438, 3449, 3451, 3454, 3456, 3457, 3458, 3470):
                 for i, records in enumerate(srv):
                     words(work / f"{name}.t{i}", records)
-            else:
+            elif srv_stride:
                 words(work / (name+".srv"), srv)
             for i, initial in enumerate(buffers):
                 words(work / f"{name}.u{i}", initial)
         (work / "vsm.inputs").write_text("\n".join(manifest)+"\n")
-        toolchain = Toolchain()
-        obj = toolchain.compile(ROOT / "tools/reference/page-list/mappings.cpp", work, "/W4", "/WX", f"/I{ROOT / 'runtime/d3d12'}")
-        exe = work / "vsm.exe"
-        toolchain.link(exe, obj, "d3d12.lib", "dxgi.lib", "kernel32.lib")
         run = host.run(exe, [], timeout=60, capture=True)
         info = dict(line.split("=", 1) for line in (work / "vsm.txt").read_text().splitlines())
         results = {}
@@ -579,11 +608,14 @@ def main():
                                 array = array.copy()
                                 array[272] = actual[272]
                     if entry in (248, 249, 259) and metadata["groups"] > 1 and i in (1, 2):
-                        # Sort both outputs using the same value permutation.
+                        # Accept either group reservation order. Each reservation must
+                        # stay contiguous and its data and ray records must stay paired.
                         data_bytes = (work / f"{name}.out1.bin").read_bytes()
                         data = list(struct.unpack(f"<{len(data_bytes) // 4}I", data_bytes))
                         count = len(metadata["selected"])
-                        order = sorted(range(count), key=lambda j: data[3 + j])
+                        order = range(count)
+                        if unordered_wave_ranges(data, expected[1], 3, count) == expected[1]:
+                            order = sorted(order, key=lambda j: data[3 + j])
                         width = i
                         first = 3 * width
                         actual[first:first + count * width] = [
@@ -607,13 +639,15 @@ def main():
                             fb = struct.unpack("<f", struct.pack("<I", b))[0]
                             return abs(fa - fb) <= 2e-6
                         actual = [x if close(x, y) else y for x, y in zip(array, actual)]
+                    if "tile_records" in metadata:
+                        actual = normalize_equal_keys(actual, metadata["live_records"], metadata["tile_records"])
                     if entry == 1223:
                         actual = unordered_wave_ranges(actual, array, metadata["initial"], metadata["selected_pages"])
                     diffs.extend([i, j, x, y] for j,(x,y) in enumerate(zip(array,actual)) if x != y)
             results[name] = {**metadata, "checked_words": sum(map(len,expected)), "mismatches": len(diffs), "first_mismatches": diffs[:4]}
             passed &= not diffs
         args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(json.dumps({"gpu":info, "host":host.version, "exit":run.returncode, "libraries":libraries, "cases":results},indent=2)+"\n")
+        args.output.write_text(json.dumps({"gpu":info, "wave32_host": narrow, "host":host.version, "exit":run.returncode, "libraries":libraries, "cases":results},indent=2)+"\n")
         if not passed:
             sys.stderr.buffer.write(run.stdout[-1500:])
             return 1

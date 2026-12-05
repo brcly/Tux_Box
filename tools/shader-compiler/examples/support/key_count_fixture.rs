@@ -159,3 +159,14 @@ pub fn shader(threads: u32, words: &[u32]) -> ShaderExtract {
             params: vec![RootParam { visibility: 0, kind: RootParamKind::Table(vec![uav]) }] }),
     }
 }
+
+// Assembled with llvm-mc for gfx1030 wave64. Input word 4 + local ID supplies
+// the predicate. The first active lane adds popcount(EXEC) to its wave's
+// counter. Every selected lane writes the old counter plus its active rank.
+pub const RESERVATION: &[u32] = &[
+    0xf4080202, 0xfa000000, 0xbf8cc07f, 0x4a020084, 0xe0002000, 0x80020201, 0xbf8c3f70,
+    0x36040481, 0x7d840481, 0xbe90246a, 0xbf880016, 0xbe8c147e, 0xbe8d107e, 0xd7650003,
+    0x020100c1, 0xd7660003, 0x020206c1, 0x7d84060c, 0xbe92246a, 0x2c080086, 0x7e0a020d,
+    0xe0c86000, 0x80020504, 0xbf8c3f70, 0xbefe0412, 0x7e1c0505, 0xd7650003, 0x0201007e,
+    0xd7660003, 0x0202067f, 0x4a06060e, 0xe0102000, 0x80020301, 0xbf810000,
+];

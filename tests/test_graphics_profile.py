@@ -79,11 +79,22 @@ class SeriesSPrefixTests(unittest.TestCase):
         (self.prefix / "drive_t").mkdir()
         (self.prefix / "dosdevices").mkdir()
         (self.prefix / "dosdevices/t:").symlink_to(self.prefix / "drive_t")
-        self.executable = root / "title/game_scarlett_master.exe"
+        self.executable = root / "package/neutral.exe"
         self.executable.parent.mkdir()
         self.executable.write_bytes(b"exe")
-        self.executable.with_name("shaders.rpf").write_bytes(b"pack")
         self.host = FakeHost(self.prefix)
+
+    def test_packaged_mode_uses_the_existing_prefix_without_registry_writes(self):
+        with graphics_profile(self.executable, self.host, "packaged") as label:
+            self.assertEqual(label, "Packaged settings")
+            self.assertEqual(self.host.env["WINEPREFIX"], str(self.prefix))
+        self.assertEqual(self.host.runs, [])
+
+    def test_native_backend_rejects_the_prefix_option(self):
+        self.host.backend = "native"
+        with self.assertRaisesRegex(ValueError, "Wine or Proton"):
+            with graphics_profile(self.executable, self.host, "series-s"):
+                self.fail("unexpected native profile")
 
     def test_the_series_s_prefix_is_kept_for_the_next_launch(self):
         with patch("project_tuxbox.graphics_profile.shutil.which", return_value="/usr/bin/bwrap"):

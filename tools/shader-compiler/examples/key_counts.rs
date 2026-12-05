@@ -1,5 +1,6 @@
 //! Translate the synthetic key-count program for a GPU check.
 //! usage: key_counts <32|64> <threads> <before|inside> <all|masked> [paired]
+//! or: key_counts reservation <threads>
 //!
 //! `paired` asks for the translation a host without 64-lane waves runs.
 use tuxbox_xshader::meta::{RootParam, RootParamKind, RootRange, RootSig};
@@ -12,6 +13,13 @@ mod fixture {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let [mode, threads] = &args[..]
+        && mode == "reservation"
+    {
+        let shader = fixture::shader(threads.parse().expect("thread count"), fixture::RESERVATION);
+        print!("{}", hlsl::translate(&shader).expect("translate wave reservation").hlsl);
+        return;
+    }
     let [width, threads, valid, lanes, rest @ ..] = &args[..] else { panic!("width, threads, mask and lanes") };
     let wide = match width.as_str() {
         "32" => false,

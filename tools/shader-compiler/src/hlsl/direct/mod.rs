@@ -1015,7 +1015,9 @@ impl<'e, 'a> Lowering<'e, 'a> {
                 self.code_flat_load(i, block)
             }
             _ if ins.enc == Enc::Ds => self.lds_access(ins, block),
-            "s_barrier" if ins.enc == Enc::Sopp && ins.op == 0x0a => Ok(self.barrier(block)),
+            "s_barrier" if ins.enc == Enc::Sopp && ins.op == 0x0a => {
+                Ok(self.group_fence(block, em.barrier_orders_uav(i)))
+            }
             _ if ins.enc == Enc::Mimg && !em.packed.as_ref().is_some_and(|p| p.wide_images.contains(&i)) => {
                 self.image(i, block)
             }

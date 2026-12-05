@@ -3,6 +3,7 @@
 import argparse
 import json
 from pathlib import Path
+import re
 import shutil
 import struct
 import sys
@@ -340,11 +341,15 @@ def dispatch(original, host, adapter, trial, entry):
         if result.returncode or line != f"instance-cull PASS pci={adapter} cases={len(cases)}":
             sys.stderr.buffer.write(result.stdout[-4000:])
             raise ValueError(f"InstanceCull GPU test failed: {line}, compilation: {compiled}")
-        if compiled != [f"Compiled Xbox shader {fingerprint}"]:
+        messages = [m for m in compiled if not re.fullmatch(r"Xbox shader worker: up to [1-9]\d* concurrent requests", m)]
+        base = f"Compiled Xbox shader {fingerprint}"
+        if sorted(messages) not in ([base], [base, base + "_w32"]):
             raise ValueError(f"Unexpected runtime compilation: {compiled}")
         dxil = digest(session / (fingerprint + ".cso"))
+        wave32_dxil = digest(session / (fingerprint + "_w32.cso")) if base + "_w32" in messages else None
     return dict(entry=entry, visibility_format="R32G32_UINT" if words == 2 else "R32_UINT",
                 source_sha256=fingerprint, dxil_sha256=dxil,
+                wave32_dxil_sha256=wave32_dxil,
                 cases={name: verify(trial / name, case) for name, case in cases.items()})
 
 

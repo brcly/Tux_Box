@@ -37,6 +37,10 @@ pub mod rdna2;
 pub mod rootsig;
 mod signature;
 #[cfg(feature = "native-bindings")]
+pub mod store_view;
+#[cfg(feature = "native-bindings")]
+pub mod structured_srv;
+#[cfg(feature = "native-bindings")]
 pub mod xdat;
 
 pub use container::{Chunk, Dxbc};

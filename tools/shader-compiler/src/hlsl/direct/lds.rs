@@ -378,11 +378,16 @@ impl Lowering<'_, '_> {
         self.when(block, active, then)
     }
 
-    /// `s_barrier`: `GroupMemoryBarrierWithGroupSync`.
+    /// Group-shared memory and group execution fence.
     pub(super) fn barrier(&mut self, block: usize) -> usize {
+        self.group_fence(block, false)
+    }
+
+    pub(super) fn group_fence(&mut self, block: usize, uav: bool) -> usize {
         let (void, i32) = (self.dx.t.void, self.dx.t.i32);
         let f = self.dx.op("dx.op.barrier", void, &[i32], &[Attr::NoDuplicate, Attr::NoUnwind]);
-        let mode = self.dx.i32(9);
+        // DXIL SyncThreadGroup | TGSMFence, plus UAVFenceGlobal for AllMemoryBarrierWithGroupSync.
+        let mode = self.dx.i32(if uav { 11 } else { 9 });
         let call = self.dx.call(f, 80, &[mode]);
         self.body.push(block, call, Some(void));
         block

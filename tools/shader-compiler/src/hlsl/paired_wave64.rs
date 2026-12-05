@@ -17,6 +17,10 @@ use std::collections::BTreeSet;
 
 use super::*;
 
+#[path = "paired_prologue.rs"]
+mod paired_prologue;
+pub(super) use paired_prologue::prologue;
+
 /// Runaway watchdog shared by paired HLSL and direct DXIL loops.
 pub(super) const PAIRED_ITERATION_LIMIT: u32 = 1 << 24;
 
@@ -121,16 +125,29 @@ fn prepare_paired(ex: &ShaderExtract, spills: bool) -> Result<Emitter<'_>, Strin
     if em.packed.is_none() && !em.uav_uint.is_empty() {
         em.resolve_wide_image_atomics()?;
     }
+    em.resolve_store_view()?;
     em.resolve_structured_strides();
     em.prepare_field_reads();
     em.live = em.live_in();
     Ok(em)
 }
 
+pub(super) fn translate_workgroup(ex: &ShaderExtract) -> Result<Translated, String> {
+    let mut em = prepare_paired(ex, false)?;
+    em.workgroup_wave = true;
+    em.required_wave_size = None;
+    let translated = emit_paired(em)?;
+    if translated.hlsl.len() > MAX_HLSL_BYTES {
+        return Err("workgroup wave64 allocator exceeds the HLSL size limit".into());
+    }
+    Ok(translated)
+}
+
 fn emit_paired(mut em: Emitter<'_>) -> Result<Translated, String> {
     let ex = em.ex;
     // The same prepared program, lowered straight to DXIL where that is ported.
-    let direct = super::direct::lower(&em);
+    let direct =
+        if em.workgroup_wave { Err(allocation_wave::DIRECT_REFUSAL.into()) } else { super::direct::lower(&em) };
     em.emit_body(false)?;
     em.body = super::paired_runs::merge(&em.body);
     // The console differences the four lanes of a quad. In a group that is one row those
@@ -156,7 +173,7 @@ fn emit_paired(mut em: Emitter<'_>) -> Result<Translated, String> {
         packed_dot_product: false,
         typed_int64_atomics: !em.wide_visibility_uavs.is_empty()
             || em.packed.as_ref().is_some_and(|p| !p.wide_images.is_empty()),
-        required_wave_size: Some(32),
+        required_wave_size: em.required_wave_size,
         portable_compute_group: None,
         ps_input_interp: InputInterp::default(),
         direct,
@@ -183,7 +200,7 @@ pub(super) fn part_wave(threads: u32) -> bool {
 }
 
 /// Whether the program keeps EXEC in two words, as only a 64-lane console wave does.
-fn console_wave64(insns: &[Insn]) -> bool {
+pub(super) fn console_wave64(insns: &[Insn]) -> bool {
     let exec = |i: &&Insn| {
         i.mnemonic.starts_with("s_")
             && (i.mnemonic.contains("saveexec")
@@ -412,7 +429,7 @@ pub(super) fn barriers_on_straight_path(insns: &[Insn]) -> bool {
 /// than one b64 move. Both halves are explicit constants and no branch may
 /// enter between them. This is not a wave32 save-EXEC, predicate or partial
 /// mask calculation: all of those still make the width unproved here.
-fn split_exec_wave64(insns: &[Insn]) -> bool {
+pub(super) fn split_exec_wave64(insns: &[Insn]) -> bool {
     let touches = |i: &Insn| {
         i.mnemonic.starts_with("s_")
             && (i.mnemonic.contains("saveexec")
@@ -481,74 +498,6 @@ pub(super) fn branch_condition(op: u32) -> Option<&'static str> {
         9 => "(exec_lo | exec_hi) != 0u",
         _ => return None,
     })
-}
-
-/// The compute prologue: registers, the two lanes this thread runs, and the host group.
-pub(super) fn prologue(em: &Emitter<'_>, header: &mut String, group_register: usize) {
-    let [x, y, z] = compute_group(em.ex);
-    let threads = x * y * z;
-    // Part of a console wave is one whole host wave. Its upper lanes past the group start
-    // inactive.
-    let (host, upper) = if part_wave(threads) {
-        match (1u32 << (threads - HALF_WAVE)) - 1 {
-            0 => (HALF_WAVE, "0u".to_owned()),
-            mask => (HALF_WAVE, format!("{mask:#x}u")),
-        }
-    } else {
-        (threads / 2, "0xffffffffu".to_owned())
-    };
-    let _ = writeln!(header, "[WaveSize(32)]\n[numthreads({host}, 1, 1)]");
-    let _ = writeln!(header, "void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {{");
-    let _ = writeln!(
-        header,
-        "    uint exec_lo = 0xffffffffu, exec_hi = {upper}, vcc_lo = 0u, vcc_hi = 0u, scc = 0u, m0 = 0u, nul = 0u;"
-    );
-    em.heap_sampler_locals(header);
-    // A register-relative move picks its register at run time, so such a program
-    // keeps every vector register in one table.
-    let table = em.insns.iter().any(relative_move);
-    let mut names = Vec::new();
-    for register in &em.regs {
-        if is_vector_register(register) {
-            if !table {
-                names.push(format!("{register}__[2] = {{0u, 0u}}"));
-            }
-        } else if register == "tb_fp_mode" {
-            names.push(format!("{register} = 0xc0u"));
-        } else {
-            names.push(format!("{register} = 0u"));
-        }
-    }
-    let _ = writeln!(header, "    uint {};", names.join(", "));
-    if table {
-        let _ = writeln!(header, "    uint tb_v[256][2] = (uint[256][2])0;");
-        for n in 0..256 {
-            let _ = writeln!(header, "#define v{n}__ tb_v[{n}]");
-        }
-    }
-    // Full subgroups follow the thread index, so each run of 32 threads is one wave.
-    let _ = writeln!(header, "    uint tb_pair = WaveGetLaneIndex(), tb_first = (gtid.x / 32u) * 64u;");
-    // A program that takes derivatives in a group with rows has its threads two by two:
-    // lanes 4k to 4k+3 are the block k, left to right and then down.
-    let blocks = em.compute_derivatives && y > 1;
-    for lane in 0..2 {
-        let flat = format!("(tb_first + tb_pair + {}u)", 32 * lane);
-        if blocks {
-            let across = x / 2;
-            let _ = writeln!(
-                header,
-                "    v0__[{lane}] = 2u * (({flat} / 4u) % {across}u) + ({flat} & 1u); v1__[{lane}] = 2u * (({flat} / 4u) / {across}u) + (({flat} >> 1u) & 1u); v2__[{lane}] = 0u;"
-            );
-            continue;
-        }
-        let _ = writeln!(
-            header,
-            "    v0__[{lane}] = {flat} % {x}u; v1__[{lane}] = ({flat} / {x}u) % {y}u; v2__[{lane}] = {flat} / {}u;",
-            x * y
-        );
-    }
-    let g = group_register;
-    let _ = writeln!(header, "    s{} = gid.x; s{} = gid.y; s{} = gid.z;", g, g + 1, g + 2);
 }
 
 /// `code` with each vector register replaced by the copy of it that lane `tb_h` holds.
@@ -696,10 +645,11 @@ fn read_lane(em: &mut Emitter<'_>, destination: &Opnd, source: &Opnd, leader: &s
     em.touch(destination);
     em.touch(source);
     let to = name(destination)?;
+    let read = pair_read(em);
     let value = match source {
-        Opnd::Vgpr(n) => format!(
-            "{to} = tb_leader < 32u ? WaveReadLaneAt(v{n}__[0], tb_leader) : WaveReadLaneAt(v{n}__[1], tb_leader - 32u);"
-        ),
+        Opnd::Vgpr(n) => {
+            format!("{to} = tb_leader < 32u ? {read}(v{n}__[0], tb_leader) : {read}(v{n}__[1], tb_leader - 32u);")
+        }
         other @ (Opnd::Sgpr(_)
         | Opnd::VccLo
         | Opnd::VccHi
@@ -731,11 +681,16 @@ const MOVED: u16 = 60000;
 
 /// Statements that set `{prefix}{lane}` to vector register `v{register}` as console lane
 /// `partner` (an expression in `tb_from`) holds it. Both host reads run in every thread.
-fn from_lane(register: u32, prefix: &str, lane: u32, partner: &str) -> [String; 3] {
+fn pair_read(em: &Emitter<'_>) -> &'static str {
+    if em.workgroup_wave { "tb_pair_read" } else { "WaveReadLaneAt" }
+}
+
+fn from_lane(em: &Emitter<'_>, register: u32, prefix: &str, lane: u32, partner: &str) -> [String; 3] {
+    let read = pair_read(em);
     [
         format!("uint tb_from{lane} = {partner};"),
         format!(
-            "uint tb_low{lane} = WaveReadLaneAt(v{register}__[0], tb_from{lane} & 31u), tb_high{lane} = WaveReadLaneAt(v{register}__[1], tb_from{lane} & 31u);"
+            "uint tb_low{lane} = {read}(v{register}__[0], tb_from{lane} & 31u), tb_high{lane} = {read}(v{register}__[1], tb_from{lane} & 31u);"
         ),
         format!("uint {prefix}{lane} = tb_from{lane} < 32u ? tb_low{lane} : tb_high{lane};"),
     ]
@@ -757,7 +712,7 @@ fn dpp8(em: &mut Emitter<'_>, ins: &Insn, fetch_inactive: bool) -> Result<Vec<St
     for lane in 0..2u32 {
         let me = format!("(tb_pair + {}u)", 32 * lane);
         let partner = format!("({me} & ~7u) | (({selectors:#x}u >> (3u * ({me} & 7u))) & 7u)");
-        lines.extend(from_lane(register, "tbd_", lane, &partner));
+        lines.extend(from_lane(em, register, "tbd_", lane, &partner));
         if !fetch_inactive {
             lines.push(format!("if (!({})) tbd_{lane} = 0u;", source_active(lane)));
         }
@@ -794,7 +749,7 @@ fn dpp16(em: &mut Emitter<'_>, ins: &Insn) -> Result<Vec<String>, String> {
             0x160..=0x16f => (format!("{me} ^ {count}u"), "true".to_string()),
             _ => return Err(format!("paired wave64: DPP16 control {select:#x}")),
         };
-        lines.extend(from_lane(register, "tbd_", lane, &partner));
+        lines.extend(from_lane(em, register, "tbd_", lane, &partner));
         let valid =
             if fetch_inactive { format!("({inside})") } else { format!("({inside}) && {}", source_active(lane)) };
         lines.push(format!("bool tbo_{lane} = {valid};"));
@@ -826,7 +781,7 @@ fn permlane(em: &mut Emitter<'_>, ins: &Insn) -> Result<(), String> {
         let me = format!("(tb_pair + {}u)", 32 * lane);
         let selector = format!("((({me} & 8u) != 0u ? {high} : {low}) >> (4u * ({me} & 7u))) & 15u");
         let partner = format!("(({me} & ~15u){across}) | ({selector})");
-        for line in from_lane(u32::from(*from), "tbp_", lane, &partner) {
+        for line in from_lane(em, u32::from(*from), "tbp_", lane, &partner) {
             em.line(&line);
         }
     }
@@ -865,7 +820,7 @@ fn ds_swizzle(em: &mut Emitter<'_>, ins: &Insn) -> Result<(), String> {
         } else {
             format!("({me} & ~31u) | ((({me} & {}u) | {}u) ^ {}u)", mode & 31, (mode >> 5) & 31, (mode >> 10) & 31)
         };
-        for line in from_lane(u32::from(*from), "tbs_", lane, &partner) {
+        for line in from_lane(em, u32::from(*from), "tbs_", lane, &partner) {
             em.line(&line);
         }
         em.line(&format!("if (!({})) tbs_{lane} = 0u;", source_active(lane)));
@@ -881,6 +836,9 @@ fn ds_swizzle(em: &mut Emitter<'_>, ins: &Insn) -> Result<(), String> {
 
 pub(super) fn emit(em: &mut Emitter<'_>, idx: usize, ins: &Insn, is_ps: bool, br: Option<usize>) -> Result<(), String> {
     let m = ins.mnemonic.as_str();
+    if em.workgroup_wave && ins.enc == Enc::Ds {
+        em.line("GroupMemoryBarrierWithGroupSync();");
+    }
     if !per_lane(ins.enc) {
         let start = em.body.len();
         em.emit_insn_body(idx, ins, is_ps, br)?;
@@ -1186,11 +1144,26 @@ pub(super) fn emit(em: &mut Emitter<'_>, idx: usize, ins: &Insn, is_ps: bool, br
             em.body.push_str(" \\\n");
         }
         em.line("}");
-        em.line(&format!("{prefix}{idx}(0u) {prefix}{idx}(1u)"));
+        if em.workgroup_wave && m == "ds_add_rtn_u32" {
+            // A valid increasing-lane serialization preserves each returned old value.
+            for half in 0..2 {
+                em.line("[loop] for (uint turn = 0u; turn < 32u; ++turn) {");
+                em.line(&format!("if (tb_pair == turn) {{ {prefix}{idx}({half}u) }}"));
+                em.line("GroupMemoryBarrierWithGroupSync(); }");
+            }
+        } else {
+            em.line(&format!("{prefix}{idx}(0u) {prefix}{idx}(1u)"));
+        }
     }
     for [low, high] in &written {
         // Inactive lanes write zero. A compare into EXEC already includes the old mask.
-        let (a, b) = (format!("WaveActiveBallot(tbm_{low}[0]).x"), format!("WaveActiveBallot(tbm_{low}[1]).x"));
+        let [a, b] = [0, 1].map(|half| {
+            if em.workgroup_wave {
+                format!("tb_wave_ballot(tbm_{low}[{half}], tb_pair)")
+            } else {
+                format!("WaveActiveBallot(tbm_{low}[{half}]).x")
+            }
+        });
         em.line(&format!("{low} = {a} & tbx_exec_lo[0]; {high} = {b} & tbx_exec_lo[1];"));
     }
     em.line("}");

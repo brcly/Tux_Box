@@ -265,6 +265,14 @@ impl<T: HeldPages> CommandImports<T> {
 // An address-only descriptor can be the sole owner of its backing resource.
 #[derive(Clone)]
 pub(crate) enum DescriptorBacking {
+    StructuredSrv {
+        owner: Option<std::sync::Arc<DescriptorBacking>>,
+        stride: u32,
+    },
+    TextureStore {
+        _owner: Option<std::sync::Arc<DescriptorBacking>>,
+        component: tuxbox_dxbc::store_view::Component,
+    },
     ConstantBuffer {
         _address: Option<std::sync::Arc<TextureAddress>>,
         access: Option<super::shader_buffers::BufferUse>,
@@ -293,6 +301,26 @@ pub(crate) enum DescriptorBacking {
 }
 
 impl DescriptorBacking {
+    fn srv(
+        owner: Option<Self>,
+        access: Option<super::shader_buffers::BufferUse>,
+        view: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>,
+    ) -> Option<Self> {
+        let backing = Self::buffer(owner, access, None);
+        if let Some(view) = view
+            && view.ViewDimension == D3D12_SRV_DIMENSION_BUFFER
+            && view.Format == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN
+        {
+            // SAFETY: the dimension selects the buffer arm.
+            let buffer = unsafe { view.Anonymous.Buffer };
+            let stride = buffer.StructureByteStride;
+            if buffer.Flags == D3D12_BUFFER_SRV_FLAG_NONE && (4..=2048).contains(&stride) && stride.is_multiple_of(4) {
+                return Some(Self::StructuredSrv { owner: backing.map(std::sync::Arc::new), stride });
+            }
+        }
+        backing
+    }
+
     fn buffer(
         owner: Option<Self>,
         access: Option<super::shader_buffers::BufferUse>,
@@ -306,12 +334,21 @@ impl DescriptorBacking {
 
     pub(in crate::device) fn shader_uses(&self, uses: &mut super::shader_buffers::ShaderBuffers) {
         match self {
+            Self::StructuredSrv { owner, .. } => {
+                if let Some(owner) = owner {
+                    owner.shader_uses(uses);
+                }
+            }
             Self::ShaderBuffer { access, counter, .. } => {
                 uses.uses.insert(*access);
                 uses.uses.extend(counter.iter().copied());
             }
             Self::ConstantBuffer { access, .. } => uses.uses.extend(access.iter().copied()),
-            Self::Registered { .. } | Self::BufferAlias { .. } | Self::Placed { .. } | Self::Resource { .. } => {}
+            Self::TextureStore { .. }
+            | Self::Registered { .. }
+            | Self::BufferAlias { .. }
+            | Self::Placed { .. }
+            | Self::Resource { .. } => {}
         }
     }
 }

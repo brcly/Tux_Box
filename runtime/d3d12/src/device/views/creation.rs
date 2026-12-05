@@ -2,6 +2,24 @@
 use super::super::shader_buffers::BufferUse;
 use super::*;
 
+fn single_component(
+    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+) -> Option<tuxbox_dxbc::store_view::Component> {
+    use tuxbox_dxbc::store_view::Component;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    match format {
+        DXGI_FORMAT_R8_UINT | DXGI_FORMAT_R16_UINT | DXGI_FORMAT_R32_UINT => Some(Component::Uint),
+        DXGI_FORMAT_R8_SINT | DXGI_FORMAT_R16_SINT | DXGI_FORMAT_R32_SINT => Some(Component::Sint),
+        DXGI_FORMAT_R16_FLOAT
+        | DXGI_FORMAT_R32_FLOAT
+        | DXGI_FORMAT_R8_UNORM
+        | DXGI_FORMAT_R16_UNORM
+        | DXGI_FORMAT_R8_SNORM
+        | DXGI_FORMAT_R16_SNORM => Some(Component::Float),
+        _ => None,
+    }
+}
+
 /// Keep a new view's console buffer stride for heap-indexed IDXEN accesses:
 /// by native handle for later copies, and by guest slot in a paged heap.
 pub(super) fn record_stride(
@@ -127,7 +145,9 @@ pub(in super::super) unsafe extern "system" fn srv(
     let backing = alias
         .map(|(native, original)| DescriptorBacking::BufferAlias { native, original })
         .or_else(|| view_backing(proxy, resource, None, None));
-    device.state.imported_views.store(handle.ptr, DescriptorBacking::buffer(backing, access, None));
+    // SAFETY: the description is null or readable for this call.
+    let backing = DescriptorBacking::srv(backing, access, unsafe { desc.as_ref() });
+    device.state.imported_views.store(handle.ptr, backing);
 }
 
 /// # Safety
@@ -298,7 +318,24 @@ pub(in super::super) unsafe extern "system" fn uav(
         .as_ref()
         .map(|(alias, original)| DescriptorBacking::BufferAlias { native: alias.clone(), original: original.clone() })
         .or_else(|| view_backing(proxy, buffer, counter_proxy, counter));
-    device.state.imported_views.store(handle.ptr, DescriptorBacking::buffer(backing, access, counter_access));
+    // An implicit UAV inherits the resource format. An explicit view can reinterpret a typeless resource.
+    // SAFETY: desc is null or the live view passed to this call. GetDesc reads a live resource.
+    let format = match unsafe { desc.as_ref() } {
+        Some(view) if view.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE3D => Some(view.Format),
+        None => buffer.and_then(|r| {
+            // SAFETY: buffer is a borrowed live D3D12 resource.
+            let resource = unsafe { r.GetDesc() };
+            (resource.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D).then_some(resource.Format)
+        }),
+        _ => None,
+    };
+    let backing = match format.and_then(single_component) {
+        Some(component) => {
+            Some(DescriptorBacking::TextureStore { _owner: backing.map(std::sync::Arc::new), component })
+        }
+        None => DescriptorBacking::buffer(backing, access, counter_access),
+    };
+    device.state.imported_views.store(handle.ptr, backing);
     if let Some(pair) =
         // SAFETY: `object` is null or a live COM object (`# Safety`), and the owner is this device, as
         // `resource_proxy` requires.

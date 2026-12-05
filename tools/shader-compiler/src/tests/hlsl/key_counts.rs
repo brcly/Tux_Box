@@ -200,3 +200,39 @@ fn a_loop_the_whole_wave_mode_translates_is_not_rewritten() {
         }
     }
 }
+
+#[test]
+fn elected_atomic_with_guest_prefix_preserves_both_exec_words_on_either_host() {
+    for count in [64, 256] {
+        let mut shader = fixture::shader(count, fixture::RESERVATION);
+        shader.entry = None;
+        for result in [translate(&shader), translate_for_wave32_host(&shader)] {
+            let result = result.expect("guest election can run at either host wave width");
+            assert!(result.hlsl.contains("tb_guest_wave("), "election lost guest wave membership");
+            assert_eq!(result.required_wave_size, None);
+        }
+    }
+}
+
+#[test]
+fn serial_guest_waves_require_independent_progress_and_a_known_width() {
+    let selects = |n, words: &[u32]| {
+        let shader = fixture::shader(n, words);
+        allocation_wave::selects(&shader, &disassemble(&shader.isa))
+    };
+    // A multiwave rendezvous, shared LDS or a poll could depend on another wave.
+    for prefix in [&[0xbf8a0000u32][..], &[0xd8340000, 0x01000000], &[0xbf85ffff]] {
+        let words = [prefix, fixture::RESERVATION].concat();
+        assert!(!selects(128, &words));
+    }
+    assert!(!selects(96, fixture::RESERVATION));
+    let mut no_return = fixture::RESERVATION.to_vec();
+    *no_return.iter_mut().find(|word| **word == 0xe0c86000).unwrap() &= !0x4000;
+    assert!(!selects(64, &no_return));
+    let mut invalid_shape = fixture::shader(128, fixture::RESERVATION);
+    invalid_shape.psv_threads = Some([1, 1, 128]);
+    assert!(!allocation_wave::selects(&invalid_shape, &disassemble(&invalid_shape.isa)));
+    let mut shader = fixture::shader(64, fixture::RESERVATION);
+    shader.fspx_config = Some([0, 0, 0, 0, 0x100001, 0, 0]);
+    assert!(!allocation_wave::selects(&shader, &disassemble(&shader.isa)));
+}

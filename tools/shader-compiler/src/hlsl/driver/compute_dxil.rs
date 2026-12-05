@@ -46,6 +46,9 @@ pub fn translate_compute_dxil(ex: &ShaderExtract, wave32_host: bool) -> Result<C
     if !ex.isa.len().is_multiple_of(4) || !insns.iter().any(|ins| ins.mnemonic == "s_endpgm") {
         return Err("direct: incomplete compute instruction stream".into());
     }
+    if allocation_wave::selects(ex, &insns) {
+        return Err(allocation_wave::DIRECT_REFUSAL.into());
+    }
     let lower = |insns| {
         let prepared = pipeline::prepare_stage(ex, insns, None, &mut false, false, None)?
             .ok_or("direct: persistent compute lowering is not supported")?;

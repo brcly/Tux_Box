@@ -79,6 +79,7 @@ impl<'a> Emitter<'a> {
             insns,
             res: HashMap::new(),
             cb_size: BTreeMap::new(),
+            in_place_buffer: Default::default(),
             zero_buffer_offsets: Default::default(),
             ordinary_bit_sites: Default::default(),
             smem_constants: Default::default(),
@@ -95,6 +96,7 @@ impl<'a> Emitter<'a> {
             tbuf: BTreeSet::new(),
             tbuf_uint: BTreeSet::new(),
             tbuf_ty: BTreeMap::new(),
+            bound_store: None,
             img_ty: BTreeMap::new(),
             uses_heap_sampler: false,
             resource_heap_base: sampler_heap::resource_base(ex)
@@ -236,6 +238,7 @@ impl<'a> Emitter<'a> {
             single_wave32: false,
             resolve_wave32: false,
             paired: false,
+            workgroup_wave: false,
             wave32_compare_masks,
             exec_hi_read,
             vcc_hi_read,

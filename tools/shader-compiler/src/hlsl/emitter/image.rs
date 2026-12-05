@@ -433,6 +433,20 @@ impl<'a> Emitter<'a> {
                 }
                 return self.emit_uint_image_atomic(ins, &target, vd);
             }
+            if let Some((_, component)) = self.bound_store.filter(|(s, _)| is_uav && *s == slot) {
+                if !store || d16 || dim != 2 || ins.aux.mask & 1 == 0 {
+                    return Err("bound store view requires a scalar 3D store".into());
+                }
+                let value = Opnd::Vgpr(vd);
+                self.touch(&value);
+                let value = match component {
+                    tuxbox_dxbc::store_view::Component::Uint => r(&value)?,
+                    tuxbox_dxbc::store_view::Component::Sint => format!("asint({})", r(&value)?),
+                    tuxbox_dxbc::store_view::Component::Float => f(&value)?,
+                };
+                self.line(&format!("if (exec_lo & 1u) uav{slot}[uint3({})] = {value};", c.join(", ")));
+                return Ok(());
+            }
             if store && as_uint {
                 let value = if d16 {
                     self.d16_store_component(vd, 0, false, false)?
@@ -826,84 +840,10 @@ impl<'a> Emitter<'a> {
         }
         if gather {
             // gather4: dmask picks the channel; the four texels fill vdata..vdata+3.
-            // These hierarchical depth passes convert their chosen integer mip to
-            // f32 before issuing four red gathers on the same texture and sampler.
-            let tslot = match rs.first().copied() {
-                Some(Res::Tex(tslot, _)) => tslot,
-                Some(Res::HeapTexture(..)) if modi != 4 && !cmp => u32::MAX,
+            match rs.first() {
+                Some(Res::Tex(..)) => {}
+                Some(Res::HeapTexture(..)) if modi != 4 && !cmp => {}
                 _ => return Err("unsupported direct heap gather".into()),
-            };
-            let depth_gather = match (self.ex.entry.as_deref(), tslot) {
-                (Some("VirtualSmInvalidateInstancePagesCS"), 4) => {
-                    self.wave_cull || packed_root::matches_program(&self.ex.isa, 7304, 0x8a6c22fd0266c12c)
-                }
-                (Some("GenerateConservativeDepthBufferCS"), 0) => {
-                    packed_root::matches_program(&self.ex.isa, 812, 0xe3633db262ecebf9)
-                }
-                _ => false,
-            };
-            if modi == 4
-                && dim == 1
-                && !cmp
-                && !has_off
-                && !d16
-                && !a16
-                && !unorm
-                && ins.aux.mask == 1
-                && sslot == Some(0)
-                && ((self.is_cs
-                    && (matches!(
-                        (self.ex.entry.as_deref(), tslot),
-                        (Some("InstanceCull" | "InstanceCullVSM"), 3) | (Some("PersistentClusterCull"), 3 | 5)
-                    ) || (self.wave_cull
-                        && self.ex.entry.as_deref() == Some("CullPerPageDrawCommandsCs")
-                        && tslot == 0)
-                        || depth_gather
-                        || (self.ex.entry.as_deref() == Some("InstanceCullBuildInstanceIdBufferCS")
-                            && tslot == 4
-                            && [
-                                (7072, 0x1fe3061314fe6030),
-                                (9944, 0x41f68c7d6b4a40ec),
-                                (4492, 0x21c1b76c01e1b9ff),
-                                (7428, 0x94a6f79d724d3e25),
-                                (7480, 0xf939a9961a9370bf),
-                                (10112, 0x056954bb8a896632),
-                                (4372, 0x8279f28dabfc3ed1),
-                                (7008, 0xa4b009faa821ebab),
-                                (6952, 0x54a23d7bfe154e74),
-                                (4316, 0xc0486c5c6f4e7160),
-                                (7536, 0x6ae08e11efe46334),
-                                (7372, 0x17c731ece44188a8),
-                                (10052, 0xf857b533d91c99c5),
-                                (4436, 0x7d6788e101f4109b),
-                                (10008, 0x8685661900d8e524),
-                                (6912, 0x9381ab449cbbb186),
-                            ]
-                            .into_iter()
-                            .any(|(size, hash)| packed_root::matches_program(&self.ex.isa, size, hash)))))
-                    || (self.ex.stage == Stage::Pixel
-                        && tslot == 0
-                        && self.ex.entry.as_deref() == Some("HZBTestPS")
-                        && packed_root::matches_program(&self.ex.isa, 2108, 0x49d7bcccdaa0f843)))
-                && matches!(ins.raw.first(), Some(0xf1100108 | 0xf110010a))
-            {
-                // This HZB program supplies an integer mip and a point sampler.
-                // Gather around floor(uv * size - 0.5) in D3D component order.
-                // Sampling texel centres preserves the bound sampler's edge mode.
-                let lod = lod.as_ref().ok_or("missing HZB gather mip")?;
-                self.line(&format!("uint w{t}, h{t}, mips{t}; {tex}.GetDimensions(0u, w{t}, h{t}, mips{t});"));
-                self.line(&format!("uint l{t} = (uint)clamp({lod}, 0.0, float(max(1u, mips{t}) - 1u));"));
-                self.line(&format!(
-                    "{tex}.GetDimensions(l{t}, w{t}, h{t}, mips{t}); float2 sz{t} = max(float2(w{t},h{t}), 1.0);"
-                ));
-                self.line(&format!("float2 base{t} = floor({cvec} * sz{t} - 0.5) + 0.5;"));
-                let taps = ["0,1", "1,1", "1,0", "0,0"]
-                    .map(|xy| format!("{tex}.SampleLevel({smp}, (base{t} + float2({xy}))/sz{t}, l{t}).r"));
-                self.line(&format!("float4 t{t} = float4({});", taps.join(", ")));
-                for (k, channel) in (0u8..).zip(XYZW) {
-                    self.wv(&Opnd::Vgpr(vd + k), &format!("asuint(t{t}.{channel})"))?;
-                }
-                return Ok(());
             }
             if modi == 4 && zref.is_none() && matches!(dim, 1 | 5) {
                 // gather4_l: SM 6.x Gather has no LOD operand. Sample the four texel

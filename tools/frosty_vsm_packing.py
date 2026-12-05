@@ -57,6 +57,8 @@ def free_pages(page_count, initial, mode):
     metadata, free = [], []
     for page in range(512):
         available = (page >= page_count or mode == "all" or
+                     (mode == "upper" and page % 64 >= 32) or
+                     (mode == "boundary" and page % 64 in (0, 31, 32, 63)) or
                      (mode == "mixed" and ((page % 5 == 2 and page // 64 != 3) or page % 89 == 0)))
         metadata.extend((0 if available else 0x80000000 | page, 0x80000001 if available else 0))
         if available and page < page_count:

@@ -51,8 +51,21 @@ pub struct StrideGuess {
 }
 
 thread_local! {
+    static STORE_VIEW: std::cell::Cell<Option<(u32, u32, tuxbox_dxbc::store_view::Component)>> = const { std::cell::Cell::new(None) };
     static STRIDE_HINTS: std::cell::RefCell<BTreeMap<(bool, u32, u32), u32>> = const { std::cell::RefCell::new(BTreeMap::new()) };
     static STRIDE_REPORT: std::cell::RefCell<BTreeMap<(bool, u32, u32), StrideGuess>> = const { std::cell::RefCell::new(BTreeMap::new()) };
+}
+
+/// Use the static image UAV descriptor supplied for this compilation.
+pub fn with_store_view<T>(view: Option<(u32, u32, tuxbox_dxbc::store_view::Component)>, run: impl FnOnce() -> T) -> T {
+    struct Reset(Option<(u32, u32, tuxbox_dxbc::store_view::Component)>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            STORE_VIEW.set(self.0);
+        }
+    }
+    let _reset = Reset(STORE_VIEW.replace(view));
+    run()
 }
 
 /// Real view strides in bytes, by (UAV, host register, host space), for this thread's translations.
@@ -225,6 +238,7 @@ mod wide_atomic_test;
 pub(crate) use crate::loop_guard;
 use params::Param;
 pub(crate) use params::{flat_registers, half_inputs, position_mode};
+mod allocation_wave;
 mod fspx_wave;
 mod group_loops;
 mod light_grid;
@@ -414,6 +428,7 @@ struct Emitter<'a> {
     insns: Vec<Insn>,
     res: HashMap<usize, Vec<Res>>, // per-instruction resolved resources
     cb_size: BTreeMap<u32, u32>,   // slot -> dwords
+    in_place_buffer: std::cell::OnceCell<bool>,
     zero_buffer_offsets: std::cell::OnceCell<BTreeSet<(usize, u8)>>,
     ordinary_bit_sites: std::cell::OnceCell<BTreeSet<usize>>,
     smem_constants: std::cell::OnceCell<BTreeMap<(usize, u8), u32>>,
@@ -437,6 +452,7 @@ struct Emitter<'a> {
     tbuf_ty: BTreeMap<(bool, u32), u8>,
     /// Inferred integer texel type of textures read with texel fetches / written with image
     /// stores: (is_uav, slot) -> 1 uint, 2 sint. Absent = float (the default).
+    bound_store: Option<(u32, tuxbox_dxbc::store_view::Component)>,
     img_ty: BTreeMap<(bool, u32), u8>,
     uses_heap_sampler: bool,
     resource_heap_base: Option<u8>,
@@ -564,6 +580,7 @@ struct Emitter<'a> {
     resolve_wave32: bool,
     /// Each host thread runs two lanes of a console wave64 (see `paired_wave64`).
     paired: bool,
+    workgroup_wave: bool,
     wave32_compare_masks: bool,
     exec_hi_read: bool,
     vcc_hi_read: bool,

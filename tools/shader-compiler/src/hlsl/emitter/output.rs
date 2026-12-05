@@ -514,10 +514,18 @@ uint tb_fmac_half(uint a, uint b, uint c) {
         }
         for (slot, dim) in &self.uav {
             // Textures used with image atomics hold one uint per texel.
-            let e = match self.img_ty.get(&(true, *slot)) {
-                Some(2) => "int4",
-                Some(_) => "uint4",
-                None => "float4",
+            let e = if let Some((_, component)) = self.bound_store.filter(|(s, _)| s == slot) {
+                match component {
+                    tuxbox_dxbc::store_view::Component::Uint => "uint",
+                    tuxbox_dxbc::store_view::Component::Sint => "int",
+                    tuxbox_dxbc::store_view::Component::Float => "float",
+                }
+            } else {
+                match self.img_ty.get(&(true, *slot)) {
+                    Some(2) => "int4",
+                    Some(_) => "uint4",
+                    None => "float4",
+                }
             };
             let ty = match (dim, self.uav_uint.contains(slot)) {
                 (0, false) => format!("RWTexture1D<{e}>"),
@@ -628,6 +636,9 @@ uint tb_fmac_half(uint a, uint b, uint c) {
                 self.note_unsupplied(&h);
                 h.push_str(&self.body);
                 h.push_str("}\n");
+                if self.workgroup_wave {
+                    allocation_wave::entry(tx * ty_ * tz, &mut h);
+                }
                 return Ok(h);
             }
             if self.compute_swizzle || self.indexed_lane {

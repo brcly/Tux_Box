@@ -615,8 +615,36 @@ impl Recording {
 
     pub(super) fn compute_dispatch(&mut self, list: &List, dispatch: impl FnOnce(&ID3D12GraphicsCommandList)) {
         let timed = self.timer_begin();
-        self.compute_dispatch_untimed(list, dispatch);
+        // The split path binds its own specialized pipeline inside the dispatch.
+        let variant = if self.bindings.split_root.is_none() { self.static_view_pipeline() } else { Ok(None) };
+        match variant {
+            Ok(Some((original, specialized))) => self.compute_dispatch_untimed(list, |native| {
+                // SAFETY: both live pipeline objects belong to this open list's device.
+                unsafe { native.SetPipelineState(&specialized) };
+                dispatch(native);
+                // SAFETY: restore the guest pipeline while the same list is open.
+                unsafe { native.SetPipelineState(&original) };
+            }),
+            Ok(None) => self.compute_dispatch_untimed(list, dispatch),
+            Err(reason) => {
+                crate::diagnostics::recording_error(format_args!("static compute descriptor: {reason}"));
+                self.error = E_INVALIDARG;
+            }
+        }
         self.timer_end(timed);
+    }
+
+    fn static_view_pipeline(&mut self) -> Result<Option<(ID3D12PipelineState, ID3D12PipelineState)>, String> {
+        let Some((original, base)) = self.bindings.group_base() else { return Ok(None) };
+        let views = self
+            .bindings
+            .dispatch_views(base, self.descriptor_arena.as_ref(), &mut self.descriptor_leases)
+            .map_err(|e| format!("could not resolve the descriptor ({:#010x})", e.code().0))?;
+        if views.component.is_none() && views.strides.is_empty() {
+            return Ok(None);
+        }
+        let variant = base.variant(views, false)?;
+        Ok(Some((original.clone(), variant.pipeline)))
     }
 
     fn compute_dispatch_untimed(&mut self, list: &List, dispatch: impl FnOnce(&ID3D12GraphicsCommandList)) {

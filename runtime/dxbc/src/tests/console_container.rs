@@ -188,3 +188,48 @@ fn finds_a_double_add_in_any_program_of_a_container() {
     assert!(!float64::adds_f64(b"DXBC not a container"));
     assert!(!float64::adds_f64(&[]));
 }
+
+#[test]
+fn bound_stride_uses_only_the_static_structured_srv_row() {
+    use crate::structured_srv::{apply, bindings, request};
+    let bytes = |words: &[u32]| words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>();
+    let mut program = program(&Shader { words: &[0xe0302000, 0x80000100], entry: None });
+    // Leave the fixed resource directory free by moving the stage record after the ISA.
+    let stage = program.len() - 16;
+    program.extend_from_within(16 + DESCRIPTOR..16 + DESCRIPTOR + 0x68);
+    let at = 16 + 8 + 8 * STAGE_SLOT;
+    program[at..at + 8].copy_from_slice(&(stage as u64).to_le_bytes());
+    let user = program.len() - 16;
+    program.extend(bytes(&[3, 32, 1, 7, 4]));
+    let used = program.len() - 16;
+    program.extend(bytes(&[0x300, 32, 7, 16, 0x404]));
+    let size = (program.len() - 16) as u64;
+    for (at, value) in [(8, size), (0xe8, user as u64), (0xf0, used as u64)] {
+        program[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    program[0xf8..0x100].copy_from_slice(&bytes(&[1, 1]));
+    let root = bytes(&[2, 1, 24, 0, 0, 0, 0, 0, 36, 1, 44, 0, 1, 7, 3, 0, 4]);
+    let psv = bytes(&[0, 1, 24, 5, 3, 7, 7, 12, 0]);
+    let mut dxil = bytes(&[5 << 16, 0, 0, 0, 0, 0]);
+    dxil.extend(xdat_container(&[(NATIVE_PROGRAM, xbch(&program))]));
+    let make = |root: &[u8]| container_with(&[(b"RTS0", root), (b"DXIL", &dxil), (b"PSV0", &psv)]);
+    let shader = make(&root);
+    let found = bindings(&shader, &root).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!((found[0].table, found[0].slot, found[0].row, found[0].stride), (0, 4, 0, 16));
+    for stride in [4, 28, 2048] {
+        let mut result = program.clone();
+        apply(&request(&shader, &[(0, stride)]).unwrap(), &mut result).unwrap();
+        let mut expected = program.clone();
+        expected[16 + used + 12..16 + used + 16].copy_from_slice(&stride.to_le_bytes());
+        assert_eq!(result, expected);
+    }
+    for changes in [vec![(0, 2)], vec![(0, 2052)], vec![(0, 4), (1, 8)], vec![(0, 4), (0, 8)]] {
+        let mut result = program.clone();
+        assert!(apply(&request(&shader, &changes).unwrap(), &mut result).is_err());
+        assert_eq!(result, program);
+    }
+    let mut volatile = root;
+    volatile[60..64].copy_from_slice(&1u32.to_le_bytes());
+    assert!(bindings(&make(&volatile), &volatile).unwrap().is_empty());
+}

@@ -374,12 +374,18 @@ fn run() -> Result<(), Error> {
         let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         tuxbox_xshader::hlsl::set_stride_hints(parse_stride_hints(&text)?);
     }
+    tuxbox_dxbc::structured_srv::apply(&source_bytes, &mut shader.fssm)?;
+    let store_view = tuxbox_dxbc::store_view::requested(&source_bytes)?;
     let direct = |shader: &ShaderExtract| {
         if consumer.is_some() || stencil_target.is_some() {
             return Err("direct: linked raster signatures and stencil redirection are unsupported".into());
         }
         tuxbox_xshader::rdna2::with_source_isa(source_isa, || {
-            let run = || tuxbox_xshader::translate_dxil(shader, wave32_host);
+            let run = || {
+                tuxbox_xshader::hlsl::with_store_view(store_view, || {
+                    tuxbox_xshader::translate_dxil(shader, wave32_host)
+                })
+            };
             if f64_host { tuxbox_xshader::hlsl::with_host_f64(run) } else { run() }
         })
     };
@@ -415,7 +421,11 @@ fn run() -> Result<(), Error> {
     let group_base = tuxbox_xshader::group_base::take(&mut shader);
     let translate_shader = || {
         tuxbox_xshader::rdna2::with_source_isa(source_isa, || {
-            let run = || translate(&shader, consumer.as_deref(), pixel_order.as_deref(), stencil_target, wave32_host);
+            let run = || {
+                tuxbox_xshader::hlsl::with_store_view(store_view, || {
+                    translate(&shader, consumer.as_deref(), pixel_order.as_deref(), stencil_target, wave32_host)
+                })
+            };
             // The host runs IEEE-754 doubles (D3D12 DoublePrecisionFloatShaderOps).
             if f64_host { tuxbox_xshader::hlsl::with_host_f64(run) } else { run() }
         })

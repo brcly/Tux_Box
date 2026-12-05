@@ -90,6 +90,33 @@ impl Dxbc {
     }
 }
 
+#[cfg(feature = "native-bindings")]
+pub(crate) fn append_part(shader: &[u8], tag: &[u8; 4], payload: &[u8]) -> Option<Vec<u8>> {
+    let c = Dxbc::parse(shader).ok()?;
+    if c.total_size as usize != shader.len() || c.chunk(tag).is_some() {
+        return None;
+    }
+    let end = 32 + 4 * c.chunks.len();
+    let at = (shader.len() + 4).next_multiple_of(4);
+    let size = u32::try_from(at.checked_add(8 + payload.len())?).ok()?;
+    let mut out = Vec::with_capacity(size as usize);
+    out.extend_from_slice(shader.get(..24)?);
+    out[4..20].fill(0);
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(&u32::try_from(c.chunks.len() + 1).ok()?.to_le_bytes());
+    // Inserting one directory entry shifts every existing part header forward by four bytes.
+    for part in c.chunks {
+        out.extend_from_slice(&u32::try_from(part.offset - 4).ok()?.to_le_bytes());
+    }
+    out.extend_from_slice(&u32::try_from(at).ok()?.to_le_bytes());
+    out.extend_from_slice(shader.get(end..)?);
+    out.resize(at, 0);
+    out.extend_from_slice(tag);
+    out.extend_from_slice(&u32::try_from(payload.len()).ok()?.to_le_bytes());
+    out.extend_from_slice(payload);
+    Some(out)
+}
+
 #[cfg(test)]
 #[path = "tests/container.rs"]
 pub(crate) mod tests;

@@ -24,9 +24,7 @@ impl<'a> Emitter<'a> {
             Enc::Sopp if matches!(ins.mnemonic.as_str(), "s_incperflevel" | "s_decperflevel") => Ok(()),
             Enc::Sopp if ins.op == 0x10 => self.emit_sendmsg(ins),
             Enc::Sopp if ins.op == 0x0a && self.group_lds() => {
-                if self.packed.as_ref().is_some_and(|p| p.device_sync_barriers.contains(&idx))
-                    || *self.uav_barriers.get_or_init(|| self.uav_accesses_conflict())
-                {
+                if self.barrier_orders_uav(idx) || *self.uav_barriers.get_or_init(|| self.uav_accesses_conflict()) {
                     self.line("AllMemoryBarrierWithGroupSync();");
                 } else {
                     self.line("GroupMemoryBarrierWithGroupSync();");

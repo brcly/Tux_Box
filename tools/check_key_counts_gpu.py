@@ -9,7 +9,9 @@ with the number of lanes that hold its key, whatever the host's wave width.
 Keys are random, with repeats, keys no lane holds and lanes that do not count.
 The programs are 64-lane ones: a 32-lane program keeps the wave together for
 the loop's lane reads instead, and check_lockstep_gpu.py covers that form.
-Only the translator's input is instrumented. No game data is needed.
+The per-key program instruments its input. The reservation program reads its
+predicates from a typed UAV and writes the active-lane ranks back through it.
+Both programs use synthetic inputs.
 """
 import argparse
 import json
@@ -88,6 +90,35 @@ def prepare(trial, emitter, dxc, dxv):
         (trial / f"{name}.cso").hardlink_to(trial / f"{program}.cso")
         with (trial / "cases.txt").open("a") as listing:
             listing.write(f"{name} 0 uint {groups}\n")
+    # This program reads its predicates from the bound UAV and writes its ranks
+    # there. No register instrumentation is needed. Seed the two wave counters
+    # differently so a broadcast from a neighboring guest wave is observable.
+    for threads in (64, 128):
+        program = f"reserve-{threads}"
+        source, blob = trial / f"{program}.hlsl", trial / f"{program}.cso"
+        source.write_bytes(subprocess.check_output([emitter, "reservation", str(threads)], timeout=30))
+        subprocess.run([dxc, "-T", "cs_6_6", "-E", "main", "-Fo", blob, source], check=True, timeout=30)
+        subprocess.run([dxv, blob], check=True, capture_output=True, timeout=30)
+        shaders[program] = dict(hlsl_sha256=digest(source), dxil_sha256=digest(blob))
+        for pattern, selected in (("empty", ()), ("upper", range(32, 64)), ("edges", (0, 31, 32, 63)),
+                                  ("full", range(64)), ("last", (63,))):
+            name = f"{program}-{pattern}"
+            seed = [(0x1000 + 2*i) for i in range(WORDS)]
+            seed[FIRST:FIRST+2] = [17, 93]
+            want = seed.copy()
+            for lane in range(threads):
+                # Reverse the predicate for the second wave.
+                if (lane % 64 in selected) != (lane >= 64):
+                    slot = FIRST + 4 + lane
+                    seed[slot] |= 1
+                    counter = FIRST + lane // 64
+                    want[slot] = want[counter]
+                    want[counter] += 1
+            trials[name] = want
+            (trial / f"{name}.seed").write_bytes(struct.pack(f"<{WORDS}I", *seed))
+            (trial / f"{name}.cso").hardlink_to(blob)
+            with (trial / "cases.txt").open("a") as listing:
+                listing.write(f"{name} 0 uint 1\n")
     return shaders, trials
 
 
@@ -121,7 +152,7 @@ def main(argv=None):
             if found:
                 wrong[name] = found
         passed = status == 0 and fields.get("adapter") == args.adapter and not wrong
-        report = dict(passed=passed, scope="Synthetic per-key lane counts added to a uint UAV",
+        report = dict(passed=passed, scope="Synthetic per-key counts and per-wave reservations in a uint UAV",
                       adapter=fields.get("adapter"), wave_lanes_max=fields.get("wave_lanes_max"),
                       guest_exit=status, cases=len(trials), compared_words=len(trials) * WORDS, wrong=wrong,
                       shaders=shaders, emitter_sha256=digest(args.emitter), guest_sha256=digest(exe))

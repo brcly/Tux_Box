@@ -7,7 +7,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{GUID, HRESULT, Interface};
 
 pub(crate) use super::compute_scene::{RootSource, SceneRoot, SceneSource};
-pub(crate) use super::compute_split::GroupBase;
+pub(crate) use super::compute_split::{DispatchViews, GroupBase};
 pub(crate) use super::compute_table::ComputeTable;
 
 static ROOT: Slots<8> = child_slots::<ID3D12RootSignature, RootSource, 8>();
@@ -589,6 +589,7 @@ unsafe fn create_pipeline_x_inner(
             desc.NodeMask,
             desc.Flags,
             waves,
+            &this.state.imported_views,
         ))
     });
     let source = super::shader_cache::source_digest(bytes);

@@ -2,15 +2,6 @@
 //! single structured UAV. Native load/store fields follow AMD's GFX10 ISA.
 //! The FSSM tables below are read from Series X compute programs.
 
-mod compact_hwrt_rays;
-mod compact_views;
-mod compact_visualize_rays;
-mod distance_field_requests;
-mod lumen_update_tiles;
-mod material_sort;
-mod mesh_sdf_offsets;
-pub(crate) mod page_list;
-mod visualize_tiles;
 mod voxel_indirect_setup;
 
 use std::fmt::Write;
@@ -274,34 +265,7 @@ pub(super) fn hlsl(shader: &ShaderExtract) -> Option<String> {
         let cap = crate::loop_guard::define(crate::Stage::Compute);
         return Some(cap + include_str!("compute_hlsl/card_direct_shadow.hlsl"));
     }
-    if let Some(source) = lumen_update_tiles::translate(shader) {
-        return Some(source);
-    }
     if let Some(source) = voxel_indirect_setup::translate(shader) {
-        return Some(source);
-    }
-    if let Some(source) = distance_field_requests::translate(shader) {
-        return Some(source);
-    }
-    if let Some(source) = compact_hwrt_rays::translate(shader) {
-        return Some(source);
-    }
-    if let Some(source) = compact_visualize_rays::translate(shader) {
-        return Some(source);
-    }
-    if let Some(source) = material_sort::translate(shader) {
-        return Some(source);
-    }
-    if let Some(source) = mesh_sdf_offsets::translate(shader) {
-        return Some(source);
-    }
-    if let Some(source) = visualize_tiles::translate(shader) {
-        return Some(source);
-    }
-    if let Some(source) = compact_views::translate(shader) {
-        return Some(source);
-    }
-    if let Some(source) = page_list::pack_free_pages(shader) {
         return Some(source);
     }
     if dims != [1, 1, 1] {

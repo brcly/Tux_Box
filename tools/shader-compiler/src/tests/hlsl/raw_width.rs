@@ -64,6 +64,25 @@ fn raw_buffer_transfers_are_emitted_one_dword_at_a_time() {
     }
 }
 
+#[test]
+fn guest_barrier_orders_an_in_place_uav_access_across_the_group() {
+    use super::Res;
+    // An indexed dword load, s_barrier and an indexed dword store.
+    let ex = compute_extract(&[0xe030_2000, 0x8002_0400, 0xbf8a_0000, 0xe070_2000, 0x8002_0400]);
+    for (input, output, expected) in [
+        (Res::Buf(0, true), Res::Buf(0, true), "AllMemoryBarrierWithGroupSync"),
+        (Res::Buf(0, false), Res::Buf(0, true), "GroupMemoryBarrierWithGroupSync"),
+        (Res::Buf(0, true), Res::Buf(1, true), "GroupMemoryBarrierWithGroupSync"),
+    ] {
+        let ops = disassemble(&ex.isa);
+        let mut em = Emitter::new(&ex, ops.clone());
+        em.res.insert(0, vec![input]);
+        em.res.insert(2, vec![output]);
+        em.emit_insn(1, &ops[1], false, None).unwrap();
+        assert_eq!(em.body.lines().last().unwrap().trim(), format!("{expected}();"));
+    }
+}
+
 /// The lines that read `buffer` without testing the lane's EXEC bit first.
 fn loads_outside_exec(hlsl: &str, buffer: &str) -> Vec<String> {
     reads_outside_exec(hlsl, &format!("{buffer}.Load("))
@@ -660,6 +679,23 @@ fn a_one_of_n_buffer_is_selected_once_for_both_lanes() {
 }
 
 #[test]
+fn two_word_srv_uses_the_bound_stride_regardless_of_entry_name() {
+    use std::collections::BTreeMap;
+    let mut shader = compute_extract(&[0xbf81_0000]);
+    for entry in [None, Some("InstanceCullBuildInstanceIdBufferCS")] {
+        shader.entry = entry.map(String::from);
+        let mut em = Emitter::new(&shader, disassemble(&shader.isa));
+        em.sbuf.insert((false, 0), 2);
+        for bytes in [8, 16, 24] {
+            super::set_stride_hints(BTreeMap::from([((false, 0, 0), bytes)]));
+            let words = em.sbuf_words((false, 0));
+            super::set_stride_hints(BTreeMap::new());
+            assert_eq!(words * 4, bytes, "stride changed for {entry:?}");
+        }
+    }
+}
+
+#[test]
 fn stride_hints_replace_valid_guesses_and_report_refusals() {
     use std::collections::BTreeMap;
     let ex = compute_extract(&[0xbf81_0000]);
@@ -703,6 +739,20 @@ fn stride_hints_replace_valid_guesses_and_report_refusals() {
     );
 
     super::set_stride_hints(BTreeMap::new());
+}
+
+#[test]
+fn typed_count_load_uses_the_lane_address_only_when_idxen_is_set() {
+    // GDK controls loading counts[0] and counts[SV_GroupIndex] differ in IDXEN.
+    // Both encodings have v0 in VADDR and load a regular typed SRV.
+    for (opcode, address) in [(0xe000_0000, "0u"), (0xe000_2000, "v0")] {
+        let ex = compute_extract(&[opcode, 0x8001_0100]);
+        let ops = disassemble(&ex.isa);
+        let mut em = Emitter::new(&ex, ops.clone());
+        em.res.insert(0, vec![super::Res::TBuf(0, false)]);
+        em.emit_mubuf(0, &ops[0]).unwrap();
+        assert!(em.body.contains(&format!("stb0[{address}]")), "{}", em.body);
+    }
 }
 
 #[test]

@@ -1,4 +1,4 @@
-"""Opt-in Project Scarlett launch profiles for Linux graphics comparisons."""
+"""Opt-in console graphics profiles for Wine and Proton launches."""
 from contextlib import contextmanager
 from pathlib import Path
 import shutil
@@ -18,7 +18,7 @@ def choose_profile(env):
     zenity = shutil.which("zenity", path=env.get("PATH"))
     if zenity and (env.get("DISPLAY") or env.get("WAYLAND_DISPLAY")):
         result = subprocess.run(
-            [zenity, "--list", "--radiolist", "--title=Project Scarlett graphics",
+            [zenity, "--list", "--radiolist", "--title=TuxBox graphics",
              "--text=Series S mode uses a separate copy of the Wine prefix.",
              "--column=Select", "--column=Profile", "--column=ID",
              "--hide-column=3", "--print-column=3",
@@ -74,10 +74,8 @@ def clone_prefix(prefix, target):
 
 @contextmanager
 def graphics_profile(executable, host, selected, *, menu=False):
-    if (host.backend not in ("proton", "wine")
-            or executable.name.casefold() != "game_scarlett_master.exe"
-            or not executable.with_name("shaders.rpf").is_file()):
-        raise ValueError("The graphics profiles require Project Scarlett on Linux with Wine or Proton")
+    if host.backend not in ("proton", "wine"):
+        raise ValueError("The graphics profiles require Wine or Proton")
     if menu:
         selected = choose_profile(host.env)
     if selected != "series-s":

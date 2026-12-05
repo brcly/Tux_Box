@@ -595,7 +595,7 @@ pub(in super::super) unsafe extern "system" fn address_srv(
             false,
         )
     });
-    device.state.imported_views.store(handle.ptr, DescriptorBacking::buffer(owner, access, None));
+    device.state.imported_views.store(handle.ptr, DescriptorBacking::srv(owner, access, Some(&view)));
     device.state.blas.views.store(handle.ptr, None);
     device.state.placements.views.set(handle.ptr, placed.as_ref(), false);
     let native = existing

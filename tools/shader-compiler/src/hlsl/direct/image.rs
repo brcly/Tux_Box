@@ -61,7 +61,16 @@ impl Lowering<'_, '_> {
             6 => 3,
             _ => return Err(format!("direct: image dim {dim} not ported")),
         };
-        let (component, count) = if uav && self.em.uav_uint.contains(&slot) {
+        let (component, count) = if let Some((_, component)) = self.em.bound_store.filter(|(s, _)| uav && *s == slot) {
+            (
+                match component {
+                    tuxbox_dxbc::store_view::Component::Uint => 5,
+                    tuxbox_dxbc::store_view::Component::Sint => 4,
+                    tuxbox_dxbc::store_view::Component::Float => 9,
+                },
+                1,
+            )
+        } else if uav && self.em.uav_uint.contains(&slot) {
             (5, 1)
         } else {
             match self.em.img_ty.get(&(uav, slot)) {
@@ -297,7 +306,13 @@ impl Lowering<'_, '_> {
             }
             let zero = if float { self.fconst(0) } else { self.dx.i32(0) };
             let mut values = [zero; 4];
-            if as_uint {
+            if em.bound_store.is_some_and(|(s, _)| s == slot) {
+                if mask & 1 == 0 || dim != 2 || d16 {
+                    return Err("direct: bound store view requires a scalar 3D store".into());
+                }
+                let bits = self.body.read(self.vreg(vd), block);
+                values = [if float { self.as_float(block, bits) } else { bits }; 4];
+            } else if as_uint {
                 values = [self.body.read(self.vreg(vd), block); 4];
             } else {
                 let mut n = 0u8;

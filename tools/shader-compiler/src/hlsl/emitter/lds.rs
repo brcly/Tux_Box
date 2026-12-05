@@ -8,6 +8,29 @@ impl<'a> Emitter<'a> {
         self.is_cs || self.ex.stage == Stage::Mesh
     }
 
+    /// A guest group barrier also orders waves reading and overwriting the same UAV.
+    /// Compiler-inserted lane exchanges only touch LDS and keep their local fence.
+    pub(in crate::hlsl) fn barrier_orders_uav(&self, idx: usize) -> bool {
+        self.packed.as_ref().is_some_and(|p| p.device_sync_barriers.contains(&idx))
+            || *self.in_place_buffer.get_or_init(|| {
+                let mut reads = BTreeSet::new();
+                let mut writes = BTreeSet::new();
+                for (&i, resources) in &self.res {
+                    let Some(Res::Buf(slot, true) | Res::Raw(slot, true) | Res::TBuf(slot, true)) = resources.first()
+                    else {
+                        continue;
+                    };
+                    let op = &self.insns[i].mnemonic;
+                    if op.starts_with("buffer_load") {
+                        reads.insert(*slot);
+                    } else if op.starts_with("buffer_store") {
+                        writes.insert(*slot);
+                    }
+                }
+                !reads.is_disjoint(&writes)
+            })
+    }
+
     /// The words of group memory a compute program's own accesses need: the console's
     /// allocation, rounded up to a 128-dword granule (inferred: AMD's public compiler encodes
     /// `LDS_SIZE` in 512-byte units from GFX7 on). The console returns 0 for a read past

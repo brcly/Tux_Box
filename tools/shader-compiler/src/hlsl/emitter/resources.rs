@@ -328,6 +328,21 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    pub(in crate::hlsl) fn resolve_store_view(&mut self) -> Result<(), String> {
+        let Some((register, space, component)) = STORE_VIEW.get() else { return Ok(()) };
+        let mut slots = self.uav.iter().filter(|&(slot, dim)| {
+            *dim == 2
+                && self.register_of(1, *slot) == register
+                && self.binding_spaces.get(&(1, *slot)).copied().unwrap_or(0) == space
+        });
+        let Some((&slot, _)) = slots.next() else { return Err("bound store view does not match a 3D UAV".into()) };
+        if slots.next().is_some() {
+            return Err("ambiguous bound store view".into());
+        }
+        self.bound_store = Some((slot, component));
+        Ok(())
+    }
+
     /// Shaders may read only one field of a padded instance or view record.
     /// Array indexing and byte-offset loads both need the complete native stride.
     pub(in crate::hlsl) fn resolve_structured_strides(&mut self) {
@@ -462,17 +477,6 @@ impl<'a> Emitter<'a> {
         let raw = self.sbuf.get(&key).copied().unwrap_or(1).max(1);
         if self.persistent_queue || self.micropoly_vote.is_some() || self.reflected_strides.contains(&key) {
             return raw;
-        }
-        // Unreal's instance-culling work item packs two uints per record. Both
-        // the single-instance and general permutations index those words using
-        // the descriptor's 8-byte stride. Rounding this SRV to a float4 skips
-        // every other work item and leaves part of the visible-instance list unwritten.
-        if raw == 2
-            && !key.0
-            && !self.sbuf_flat.contains(&key)
-            && self.ex.entry.as_deref() == Some("InstanceCullBuildInstanceIdBufferCS")
-        {
-            return 2;
         }
         let guess = match raw {
             1 => 1,

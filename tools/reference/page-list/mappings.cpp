@@ -3,6 +3,7 @@
 
 using namespace shader_control;
 #include "instance_hzb.h"
+#include <sstream>
 
 static std::vector<char> read_file(const std::string &name) {
     std::ifstream file(name, std::ios::binary);
@@ -11,7 +12,7 @@ static std::vector<char> read_file(const std::string &name) {
 }
 
 static void dispatch(Context &ctx, const std::string &name, UINT entry, UINT groups_x, UINT groups_y,
-                     UINT srv_stride, const std::vector<UINT> &strides) {
+                     UINT srv_stride, const std::vector<UINT> &strides, UINT first_element) {
     auto dev = ctx.device.Get();
     auto cooked = read_file(std::to_string(entry) + ".dxbc"), code = read_file(std::to_string(entry) + ".dxil");
     ComPtr<ID3D12RootSignature> root;
@@ -51,7 +52,7 @@ static void dispatch(Context &ctx, const std::string &name, UINT entry, UINT gro
                                            : entry == 728 ? std::vector<UINT>{4, 4}
                                            : (entry == 248 || entry == 249 || entry == 259) ? std::vector<UINT>{4, 8}
                                            : (entry == 507 || entry == 509 || entry == 512 || entry == 513) ? std::vector<UINT>{4, 20}
-                                           : entry == 517 ? std::vector<UINT>{4, 4}
+                                           : entry == 517 ? std::vector<UINT>{srv_stride, 4}
                                            : entry == 1016 ? std::vector<UINT>{8, 4, 4}
                                            : entry == 2138 ? std::vector<UINT>{16}
                                            : cached ? std::vector<UINT>{4, 4, 4, 8, 4, 4}
@@ -63,7 +64,7 @@ static void dispatch(Context &ctx, const std::string &name, UINT entry, UINT gro
         D3D12_CONSTANT_BUFFER_VIEW_DESC cb{bound.back()->GetGPUVirtualAddress(), static_cast<UINT>(bytes.size())};
         dev->CreateConstantBufferView(&cb, cpu(64 + i));
     }
-    for (UINT i = 0; i < srvs.size(); ++i) {
+    for (UINT i = 0; srv_stride && i < srvs.size(); ++i) {
         auto bytes = read_file(name + (srvs.size() > 1 ? ".t" + std::to_string(i) : ".srv"));
         if (depth_cull && i == 3) { hzb.bind(dev, list.Get(), cpu(i), bytes); continue; }
         bound.push_back(source(bytes));
@@ -137,7 +138,9 @@ static void dispatch(Context &ctx, const std::string &name, UINT entry, UINT gro
         transition(list.Get(), outputs[i].Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
         u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-        u.Buffer.NumElements = sizes[i] / strides[i];
+        if (first_element > sizes[i] / strides[i]) throw std::runtime_error("invalid fixture UAV range");
+        u.Buffer.FirstElement = first_element;
+        u.Buffer.NumElements = sizes[i] / strides[i] - first_element;
         if (entry == 1865) {
             u.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
             u.Buffer.NumElements = sizes[i] / 16;
@@ -182,20 +185,33 @@ static void dispatch(Context &ctx, const std::string &name, UINT entry, UINT gro
         write_buffer(readbacks[i].Get(), name + ".out" + std::to_string(i), sizes[i]);
 }
 
-int main() {
+int main(int argc, char** argv) {
     FILE *receipt{};
     if (fopen_s(&receipt, "vsm.txt", "wb")) return 2;
     int status = 0;
     try {
         Context ctx(receipt);
+        if (argc == 2 && std::string(argv[1]) == "--wave-range") {
+            D3D12_FEATURE_DATA_D3D12_OPTIONS1 waves{};
+            check(ctx.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &waves, sizeof(waves)), "wave range");
+            std::fprintf(receipt, "wave_max=%u\n", waves.WaveLaneCountMax);
+            return std::fclose(receipt) ? 1 : 0;
+        }
         std::ifstream manifest("vsm.inputs");
         std::string name;
         UINT entry, gx, gy, srv, count;
-        while (manifest >> name >> entry >> gx >> gy >> srv >> count) {
+        std::string line;
+        while (std::getline(manifest, line)) {
+            std::istringstream row(line);
+            if (!(row >> name >> entry >> gx >> gy >> srv >> count)) throw std::runtime_error("invalid VSM fixture");
             std::vector<UINT> strides(count);
-            for (UINT &x : strides) manifest >> x;
-            if (!manifest) throw std::runtime_error("incomplete VSM fixture");
-            dispatch(ctx, name, entry, gx, gy, srv, strides);
+            for (UINT &x : strides) row >> x;
+            if (!row) throw std::runtime_error("incomplete VSM fixture");
+            UINT first_element = 0;
+            // Older manifests bind from the start of the buffer.
+            row >> std::ws;
+            if (!row.eof() && !(row >> first_element)) throw std::runtime_error("invalid fixture UAV offset");
+            dispatch(ctx, name, entry, gx, gy, srv, strides, first_element);
         }
     } catch (const std::exception &err) { std::fprintf(receipt, "error=%s\n", err.what()); status = 1; }
     std::fclose(receipt);

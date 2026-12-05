@@ -105,6 +105,13 @@ const CASES: &[Case] = &[
         "1,3,1 2,3,1 2,2,1 1,2,1",
         words!(set(0, CORNER_U), set(1, CORNER_V), set(2, ONE), [0xf110_0108, 0x0082_0c04]),
     ),
+    (
+        "gather4-l-fractional",
+        "float",
+        "v12 v13 v14 v15",
+        "1,3,1 2,3,1 2,2,1 1,2,1",
+        words!(set(0, CORNER_U), set(1, CORNER_V), set(2, 0x3f40_0000), [0xf110_0108, 0x0082_0c04]),
+    ),
     // The _o forms take a packed texel offset first: one texel to the right.
     (
         "gather4-lz-o",
@@ -260,6 +267,41 @@ fn program(kind: &str, words: &[u32]) -> ShaderExtract {
             params: vec![table(range_type), table(3)],
         }),
     }
+}
+
+#[test]
+fn explicit_gather_mip_is_independent_of_entry_name() {
+    let words = words!(set(0, CORNER_U), set(1, CORNER_V), set(2, 0x3f40_0000), [0xf110_0108, 0x0082_0c04]);
+    let mut shader = program("float", words);
+    // The descriptor loads select t3 and s0. Only the debug entry name changes.
+    for data in [&mut shader.isa, &mut shader.isa_data] {
+        data[4..8].copy_from_slice(&0xfa00_0060u32.to_le_bytes());
+        data[12..16].copy_from_slice(&0xfa00_0000u32.to_le_bytes());
+    }
+    for entry in [None, Some("UnrelatedKernel"), Some("InstanceCull")] {
+        shader.entry = entry.map(String::from);
+        let hlsl = super::translate(&shader).unwrap().hlsl;
+        assert!(hlsl.contains("clamp(round("), "mip selection changed for {entry:?}");
+    }
+}
+
+#[test]
+fn scalar_store_uses_the_bound_class_only_for_its_register_and_space() {
+    use crate::hlsl::{translate_compute_dxil, with_store_view};
+    use tuxbox_dxbc::store_view::Component;
+    let shader = program("uint", words!(set(0, 0), set(1, 0), set(2, 0), set(3, ONE), [0xf020_1110, 0x0002_0704]));
+    let mut outputs = std::collections::BTreeSet::new();
+    for (class, ty) in [(Component::Uint, "uint"), (Component::Sint, "int"), (Component::Float, "float")] {
+        with_store_view(Some((1, 0, class)), || {
+            let hlsl = super::translate(&shader).unwrap().hlsl;
+            assert!(hlsl.contains(&format!("RWTexture3D<{ty}>")), "{hlsl}");
+            assert!(outputs.insert(translate_compute_dxil(&shader, false).unwrap().bytes));
+        });
+    }
+    with_store_view(Some((1, 1, Component::Sint)), || {
+        assert!(translate_compute_dxil(&shader, false).is_err());
+    });
+    assert!(super::translate(&shader).unwrap().hlsl.contains("RWTexture3D<float4>"));
 }
 
 /// The programs `tools/check_image_ops.py` runs on the GPU.
