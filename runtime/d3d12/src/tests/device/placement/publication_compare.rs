@@ -417,7 +417,7 @@ fn the_fence_follows_skipped_and_stored_publications_in_order() {
             rig.queue.ExecuteCommandLists(&[Some(readback.list.clone())]);
             rig.queue.Signal(&ready, tick).unwrap();
         }
-        worker.enqueue(Some(readback), None, &ready, tick).unwrap();
+        worker.enqueue(Some(readback), None, &ready, tick, rig.queue.as_raw().addr()).unwrap();
         unsafe { title.SetEventOnCompletion(tick, HANDLE::default()).unwrap() };
         assert_eq!(rig.title(&texture)[at..at + 8], expected[..], "publication {tick}");
         assert_eq!(failed.load(std::sync::atomic::Ordering::Acquire), 0);
@@ -533,7 +533,7 @@ fn publications_in_flight_share_one_buffer() {
                 rig.queue.ExecuteCommandLists(&[Some(readback.list.clone())]);
                 rig.queue.Signal(&reader, tick).unwrap();
             }
-            worker.enqueue(Some(readback), None, &reader, tick).unwrap();
+            worker.enqueue(Some(readback), None, &reader, tick, rig.queue.as_raw().addr()).unwrap();
             unsafe { rig.queue.Wait(&worker.published, tick).unwrap() };
         }
         buffers.sort_unstable();
