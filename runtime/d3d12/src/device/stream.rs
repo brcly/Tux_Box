@@ -295,7 +295,7 @@ pub(super) unsafe fn create(
     }
     let guest_pixel = original[1].map(|(pixel, _)| pixel);
     pipeline.draw_trace = crate::diagnostics::RasterDraw::trace(
-        original[0].map(|(vertex, _)| vertex),
+        original[0].map(|(vs, _)| ("VS", vs)).or_else(|| original[7].map(|(ms, _)| ("MS", ms))),
         guest_pixel,
         shader_cache::source_digest,
     );
@@ -1111,6 +1111,7 @@ unsafe fn null_pipeline(
     let result = unsafe { host.CreatePipelineState::<ID3D12PipelineState>(desc) };
     if result.is_ok() {
         // A stand-in is not the program whose accesses were corroborated.
+        state.draw_trace = None;
         state.reflected = None;
         state.reads_image_before_buffer_store = false;
         if crate::diagnostics::display::enabled() {

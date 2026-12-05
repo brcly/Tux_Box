@@ -24,11 +24,33 @@ struct Entry {
 #[derive(Default)]
 struct History {
     issued: u64,
+    observed: u64,
     pending: VecDeque<Entry>,
     reported: Option<u64>,
     retired: Option<Entry>,
 }
 impl History {
+    /// A removed fence no longer provides progress. Keep the last confirmed
+    /// completion separate from work that might have run since that sample.
+    fn loss_context(&self) -> String {
+        let completed = self.observed / 2;
+        let describe = |entry: &Entry| format!(" {} list={:#x} tag={:#x}", entry.kind, entry.list, entry.batch);
+        let last = self.retired.as_ref().filter(|entry| entry.id == completed).map_or_else(String::new, describe);
+        let mut context =
+            format!("last observed fence={} completed #{completed}{last} issued={}", self.observed, self.issued);
+        if completed < self.issued {
+            let next = completed + 1;
+            let details = self
+                .pending
+                .front()
+                .filter(|entry| entry.id == next)
+                .map_or_else(|| " (description unavailable)".to_owned(), describe);
+            let stage = if self.observed.is_multiple_of(2) { "" } else { " (entry observed)" };
+            context.push_str(&format!("; first unconfirmed #{next}{details}{stage}"));
+        }
+        context
+    }
+
     fn submit(&mut self, kind: &'static str, list: usize, batch: u64) -> u64 {
         self.issued += 1;
         if self.pending.len() < KEEP {
@@ -37,6 +59,10 @@ impl History {
         self.issued
     }
     fn front(&mut self, done: u64) -> Option<(&Entry, &'static str)> {
+        // The watcher and submitter may acquire the lock in a different order
+        // from their fence reads. A stale sample cannot undo observed progress.
+        self.observed = self.observed.max(done);
+        let done = self.observed;
         while self.pending.front().is_some_and(|entry| entry.id <= done / 2) {
             self.retired = self.pending.pop_front();
         }
@@ -86,6 +112,27 @@ impl Track {
         Ok(track)
     }
 
+    fn report_loss(&self, reason: &str) {
+        let mut history = self.history.lock().unwrap_or_else(|e| e.into_inner());
+        if history.reported == Some(u64::MAX) {
+            return;
+        }
+        history.reported = Some(u64::MAX);
+        let context = history.loss_context();
+        let first = history
+            .pending
+            .front()
+            .filter(|entry| entry.id == history.observed / 2 + 1)
+            .map(|entry| (entry.id, entry.lists.clone()));
+        drop(history);
+        super::log(&format!("copy trace: queue={:#x} type={} {reason}; {context}", self.queue, self.kind));
+        if let Some((id, lists)) = first {
+            for (index, list) in lists.iter().enumerate() {
+                list.report(self.queue, id, index);
+            }
+        }
+    }
+
     fn report(&self) {
         if self.failed.load(Ordering::Relaxed) {
             return;
@@ -93,16 +140,19 @@ impl Track {
         let mut history = self.history.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: the track owns this fence through the read.
         let done = unsafe { self.fence.GetCompletedValue() };
+        if done == u64::MAX {
+            drop(history);
+            self.report_loss("device removed");
+            return;
+        }
         let issued = history.issued;
-        if history.reported == Some(done) && (done == u64::MAX || done / 2 == issued) {
+        if history.reported == Some(u64::MAX) || (history.reported == Some(done) && done / 2 == issued) {
             return;
         }
         let repeated = history.reported == Some(done);
         history.reported = Some(done);
         let mut lists = None;
-        let status = if done == u64::MAX {
-            "device removed".to_owned()
-        } else if let Some((entry, stage)) = history.front(done) {
+        let status = if let Some((entry, stage)) = history.front(done) {
             if repeated && stage == "entered" && !entry.lists.is_empty() {
                 lists = Some((entry.id, entry.lists.clone()));
             }
@@ -176,10 +226,15 @@ impl QueueTrace {
         // SAFETY: this track owns the diagnostic fence; no production work waits on it.
         let done = unsafe { track.fence.GetCompletedValue() };
         if done == u64::MAX {
+            track.report_loss("device removed");
             return execute();
         }
         let id = {
             let mut history = track.history.lock().unwrap_or_else(|e| e.into_inner());
+            if history.reported == Some(u64::MAX) {
+                drop(history);
+                return execute();
+            }
             history.front(done);
             let id = history.submit(kind, list, batch);
             if let Some(entry) = history.pending.back_mut().filter(|e| e.id == id) {
@@ -189,9 +244,11 @@ impl QueueTrace {
         };
         let signal = |value| {
             // SAFETY: this queue and its private fence are live. Signals from this trace are serialized.
-            if let Err(error) = unsafe { queue.Signal(&track.fence, value) } {
-                track.failed.store(true, Ordering::Relaxed);
+            if let Err(error) = unsafe { queue.Signal(&track.fence, value) }
+                && !track.failed.swap(true, Ordering::Relaxed)
+            {
                 super::log(&format!("copy trace: queue={:#x} signal {value} failed: {error}", track.queue));
+                track.report_loss("progress signal failed");
             }
         };
         signal(2 * id - 1);

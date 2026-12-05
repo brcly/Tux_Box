@@ -201,13 +201,14 @@ impl<T> Seen<T> {
 pub(crate) struct RasterDraw {
     first: Once,
     samples: std::sync::atomic::AtomicUsize,
-    vertex: String,
+    stage: &'static str,
+    producer: String,
     pixel: String,
 }
 
 impl RasterDraw {
     pub(crate) fn trace(
-        vertex: Option<&[u8]>,
+        producer: Option<(&'static str, &[u8])>,
         pixel: Option<&[u8]>,
         digest: impl Fn(&[u8]) -> Option<String>,
     ) -> Option<std::sync::Arc<Self>> {
@@ -217,10 +218,12 @@ impl RasterDraw {
         if !*ENABLED {
             return None;
         }
+        let (stage, program) = producer?;
         Some(std::sync::Arc::new(Self {
             first: Once::new(),
             samples: Default::default(),
-            vertex: digest(vertex?)?,
+            stage,
+            producer: digest(program)?,
             pixel: digest(pixel?)?,
         }))
     }
@@ -237,7 +240,9 @@ impl RasterDraw {
     }
 
     pub(crate) fn recorded(&self, detail: impl FnOnce() -> String) {
-        log_once(&self.first, || format!("recorded raster draw VS={} PS={}{}", self.vertex, self.pixel, detail()));
+        log_once(&self.first, || {
+            format!("recorded raster draw {}={} PS={}{}", self.stage, self.producer, self.pixel, detail())
+        });
     }
 }
 

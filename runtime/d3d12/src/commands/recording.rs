@@ -804,7 +804,7 @@ impl Recording {
             }
         }
         let trace = |state: &mut Self| {
-            if let Some(trace) = &state.bindings.draw_trace {
+            if rasterizes && let Some(trace) = &state.bindings.draw_trace {
                 trace.recorded(|| {
                     state.bindings.raster_inputs(
                         state.resource_heap.as_ref(),

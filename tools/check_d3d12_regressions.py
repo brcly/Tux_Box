@@ -145,6 +145,11 @@ def validate(case, adapter, status, output):
                 return False, passes[0]
         if stated.get("root-srv-past") not in ("next", "zero", "mixed"):
             return False, passes[0]
+    if case in ("mesh", "stream"):
+        stage = "MS" if case == "mesh" else "VS"
+        pairs = set(re.findall(rf"(?m)^TuxBox d3d12_xs: recorded raster draw {stage}=([0-9a-f]{{64}}) PS=([0-9a-f]{{64}})\b", output))
+        if len(pairs) < (2 if case == "mesh" else 1):
+            return False, passes[0]
     if case == "alias-deferred":
         times = re.findall(r"(?m)^alias deferred observed ms=([0-9]+)$", output)
         if len(times)!=1 or int(times[0])>1000:
@@ -245,6 +250,8 @@ def main(argv=None):
                  "TUXBOX_NULL_PIPELINES":"1" if case=="null-usage" else "0",
                  "TUXBOX_REQUIRE_BUFFER_IMPORT":"1" if case.startswith("buffer-") else "0",
                  "TUXBOX_TRACE_BUFFER_BACKING":"1" if case.startswith("buffer-") or case=="root-cbv-window" else "0"}
+            if case in ("mesh", "stream"):
+                env["TUXBOX_TRACE_RASTER_DRAWS"]="1"
             settings,failure={},None
             if case in MEASURED:
                 # vkd3d-proton names its descriptor model at this level.
