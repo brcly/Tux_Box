@@ -159,12 +159,49 @@ fn two_uav_registers_may_view_one_buffer() {
 
 #[test]
 fn atomics_alone_keep_the_group_barrier() {
-    // Each atomic is atomic in device memory, so their order across the
-    // barrier can't be observed without a plain load or store.
+    // Two adds commute, so their order across the barrier can't change the
+    // result.
     let ex = program(&[&TABLE, &[OFFSET, SEVEN, WAIT_LGKM], &ATOMIC, &[WAIT_VM, BARRIER, NEIGHBOR], &ATOMIC]);
     for hlsl in both_forms(&ex) {
         assert!(hlsl.contains("GroupMemoryBarrierWithGroupSync();"), "{hlsl}");
         assert!(!hlsl.contains("AllMemoryBarrierWithGroupSync();"), "{hlsl}");
+    }
+}
+
+#[test]
+fn an_exchange_and_an_add_do_not_commute() {
+    // Each thread exchanges 7 into its word, then adds 1 to its neighbor's
+    // after the barrier: every word must end as 8, so the exchange must land
+    // first although neither atomic returns a value.
+    const SWAP: [u32; 2] = [0xe0c0_1000, 0x8004_0201]; // buffer_atomic_swap v2, v1, s[16:19], 0 offen
+    let ex = program(&[&TABLE, &[OFFSET, SEVEN, WAIT_LGKM], &SWAP, &[WAIT_VM, BARRIER, NEIGHBOR], &ATOMIC]);
+    for hlsl in both_forms(&ex) {
+        assert!(hlsl.contains("InterlockedExchange("), "{hlsl}");
+        assert!(hlsl.contains("AllMemoryBarrierWithGroupSync();"), "{hlsl}");
+        assert!(!hlsl.contains("GroupMemoryBarrierWithGroupSync();"), "{hlsl}");
+    }
+}
+
+#[test]
+fn stores_on_both_sides_of_a_barrier_are_ordered() {
+    // Each thread stores its word, then its neighbor's: the second store must
+    // land last.
+    let ex = program(&[&TABLE, &[OFFSET, SEVEN, WAIT_LGKM], &STORE, &[WAIT_VM, BARRIER, NEIGHBOR], &STORE]);
+    for hlsl in both_forms(&ex) {
+        assert!(hlsl.contains("AllMemoryBarrierWithGroupSync();"), "{hlsl}");
+        assert!(!hlsl.contains("GroupMemoryBarrierWithGroupSync();"), "{hlsl}");
+    }
+}
+
+#[test]
+fn one_store_in_a_loop_meets_itself_across_the_barrier() {
+    // The store runs before the barrier in one pass and after it in the
+    // previous one: s_cmp_eq_u32 s20, 0; s_cbranch_scc0 back to the store.
+    const LOOP: [u32; 5] = [WAIT_VM, BARRIER, NEIGHBOR, 0xbf06_8014, 0xbf84_fff9];
+    let ex = program(&[&TABLE, &[OFFSET, SEVEN, WAIT_LGKM], &STORE, &LOOP]);
+    for hlsl in both_forms(&ex) {
+        assert!(hlsl.contains("AllMemoryBarrierWithGroupSync();"), "{hlsl}");
+        assert!(!hlsl.contains("GroupMemoryBarrierWithGroupSync();"), "{hlsl}");
     }
 }
 
