@@ -64,6 +64,7 @@ pub(crate) fn start() {
                     ));
                     dump();
                     crate::commands::queue_trace_report();
+                    crate::device::placement::worker_report::report();
                     dumps += 1;
                     since = Instant::now();
                 }

@@ -11,6 +11,8 @@ use windows::core::Result;
 /// One batch's publication: the textures it read back itself, and those its
 /// heap write bitmaps name, published before one signal of `published`.
 struct Job {
+    /// The native queue this job's reader fence belongs to, for the report.
+    queue: usize,
     readback: Option<Readback>,
     deferred: Option<Deferred>,
     ready: ID3D12Fence,
@@ -34,8 +36,9 @@ impl Worker {
         deferred: Option<Deferred>,
         ready: &ID3D12Fence,
         tick: u64,
+        queue: usize,
     ) -> Result<()> {
-        self.send(readback, deferred, ready, tick, None)
+        self.send(readback, deferred, ready, tick, None, queue)
     }
 
     /// Has a copy compared with what its textures `held`. The worker's fence
@@ -46,8 +49,9 @@ impl Worker {
         held: super::narrowed::Held,
         ready: &ID3D12Fence,
         tick: u64,
+        queue: usize,
     ) -> Result<()> {
-        self.send(Some(readback), None, ready, tick, Some(held))
+        self.send(Some(readback), None, ready, tick, Some(held), queue)
     }
 
     fn send(
@@ -57,8 +61,9 @@ impl Worker {
         ready: &ID3D12Fence,
         tick: u64,
         check: Option<super::narrowed::Held>,
+        queue: usize,
     ) -> Result<()> {
-        let job = Job { readback, deferred, ready: ready.clone(), tick, check };
+        let job = Job { queue, readback, deferred, ready: ready.clone(), tick, check };
         // Losing the worker is fatal to this queue. Keep the recording alive
         // until the driver retires the already-issued work.
         if let Err(error) = self.sender.send(job) {
@@ -124,6 +129,7 @@ impl QueueAccess {
                 let copy_spares = Arc::<super::writeback::Spares>::default();
                 let ready = crate::diagnostics::WorkerFenceWait::new();
                 for job in jobs {
+                    super::worker_report::note_readback(job.queue, job.tick, &job.ready);
                     let _ = ready.wait("texture_readback", &job.ready, job.tick);
                     // Event registration can fail or wake spuriously. Never complete
                     // readback or release the pool buffer while the GPU still owns it.
@@ -131,6 +137,7 @@ impl QueueAccess {
                     while unsafe { job.ready.GetCompletedValue() } < job.tick {
                         std::thread::sleep(std::time::Duration::from_millis(2));
                     }
+                    super::worker_report::clear_readback(job.queue);
                     // SAFETY: the job's fence is live; the call only reads its value.
                     if unsafe { job.ready.GetCompletedValue() } == u64::MAX {
                         crate::diagnostics::gpu_trace::flush_on_device_lost("fence signaled UINT64_MAX (device lost)");
