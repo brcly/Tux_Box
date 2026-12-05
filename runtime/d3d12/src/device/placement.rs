@@ -277,8 +277,9 @@ pub(crate) struct Texture {
     /// The GPU's newest bytes are not yet in title memory, whose pages are
     /// inaccessible until something touches them (`lazy`).
     deferred: AtomicBool,
-    /// The frame plus one when a bindless program last read it (`read_residency`).
+    /// The frame plus one and the millis since start of the last bindless read (`read_residency`).
     read_frame: AtomicU64,
+    read_at: AtomicU64,
 }
 
 /// Frames presented so far.
@@ -549,6 +550,7 @@ impl Texture {
             checked_frame: AtomicU64::new(0),
             deferred: AtomicBool::new(false),
             read_frame: AtomicU64::new(0),
+            read_at: AtomicU64::new(0),
             cached_not_xmem: AtomicBool::new(false),
             cached_not_xmem_state: AtomicU64::new(0),
         }
