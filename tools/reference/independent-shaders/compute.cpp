@@ -6,7 +6,8 @@ using namespace shader_control;
 static void dispatch(Context &ctx, FILE *receipt, const std::string &name, UINT stride, const std::string &view, UINT groups) {
     ID3D12Device *device = ctx.device.Get();
     constexpr UINT first_byte = 384;
-    const UINT view_bytes = view == "raw-wide" ? 4096 : 768;
+    const bool raw = view == "raw" || view == "raw-wide" || view == "raw-large";
+    const UINT view_bytes = view == "raw-large" ? 65536 : view == "raw-wide" ? 4096 : 768;
     const UINT words = (2 * first_byte + view_bytes) / sizeof(UINT);
     const UINT data_bytes = words * sizeof(UINT);
     D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 0};
@@ -54,10 +55,10 @@ static void dispatch(Context &ctx, FILE *receipt, const std::string &name, UINT 
     if (view == "structured" && stride) uav.Format = DXGI_FORMAT_UNKNOWN;
     else if (view == "uint" && !stride) uav.Format = DXGI_FORMAT_R32_UINT;
     else if (view == "float" && !stride) uav.Format = DXGI_FORMAT_R32_FLOAT;
-    else if ((view == "raw" || view == "raw-wide") && !stride) uav.Format = DXGI_FORMAT_R32_TYPELESS;
+    else if (raw && !stride) uav.Format = DXGI_FORMAT_R32_TYPELESS;
     else throw std::runtime_error("invalid UAV format");
     uav.Buffer = {first_byte / element_size, view_bytes / element_size, stride, 0,
-                  (view == "raw" || view == "raw-wide") ? D3D12_BUFFER_UAV_FLAG_RAW : D3D12_BUFFER_UAV_FLAG_NONE};
+                  raw ? D3D12_BUFFER_UAV_FLAG_RAW : D3D12_BUFFER_UAV_FLAG_NONE};
     device->CreateUnorderedAccessView(out.Get(), nullptr, &uav, heap->GetCPUDescriptorHandleForHeapStart());
     D3D12_COMMAND_QUEUE_DESC qd{};
     ComPtr<ID3D12CommandAllocator> allocator;

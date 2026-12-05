@@ -425,6 +425,9 @@ struct Emitter<'a> {
     reflected_strides: BTreeSet<(bool, u32)>,
     /// PersistentClusterCull's validated buffer layout and cross-group UAV queue.
     persistent_queue: bool,
+    /// Whether group barriers must fence device memory (`uav_accesses_conflict`),
+    /// worked out at the first barrier.
+    uav_barriers: std::cell::OnceCell<bool>,
     raw: BTreeSet<(bool, u32)>,
     // Native sites with a proven byte-stride-one linear descriptor.
     raw_byte_index: BTreeSet<usize>,
@@ -993,3 +996,7 @@ mod codegen_opt_tests;
 #[cfg(test)]
 #[path = "tests/loop_guard.rs"]
 mod loop_guard_tests;
+
+#[cfg(test)]
+#[path = "tests/hlsl/uav_barriers.rs"]
+mod uav_barrier_tests;

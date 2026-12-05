@@ -78,6 +78,7 @@ CHECKS = {
                         capture=("direct_lds_waits_for_the_gpu_check", "--direct")),
     "image-cmpswap": Check("check_image_cmpswap_gpu", emitter="image_cmpswap", llvm=True, dxc=True),
     "paired-wave64": Check("check_paired_wave64", emitter="paired_wave64", llvm=True, dxc=True),
+    "lds-histogram-sort": Check("check_lds_histogram_sort", emitter="xshader", llvm=True, dxc=True),
     "descriptor-waterfall": Check("check_descriptor_waterfall", emitter="descriptor_waterfall", llvm=True, dxc=True),
     "mask-ballots": Check("check_mask_ballots_gpu", emitter="mask_ballots", llvm=True, dxc=True),
     "float-compares": Check("check_float_compares_gpu", emitter="mask_ballots", llvm=True, dxc=True),

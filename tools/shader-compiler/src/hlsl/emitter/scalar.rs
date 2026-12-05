@@ -24,7 +24,9 @@ impl<'a> Emitter<'a> {
             Enc::Sopp if matches!(ins.mnemonic.as_str(), "s_incperflevel" | "s_decperflevel") => Ok(()),
             Enc::Sopp if ins.op == 0x10 => self.emit_sendmsg(ins),
             Enc::Sopp if ins.op == 0x0a && self.group_lds() => {
-                if self.packed.as_ref().is_some_and(|p| p.device_sync_barriers.contains(&idx)) {
+                if self.packed.as_ref().is_some_and(|p| p.device_sync_barriers.contains(&idx))
+                    || *self.uav_barriers.get_or_init(|| self.uav_accesses_conflict())
+                {
                     self.line("AllMemoryBarrierWithGroupSync();");
                 } else {
                     self.line("GroupMemoryBarrierWithGroupSync();");
@@ -97,6 +99,87 @@ impl<'a> Emitter<'a> {
             | Enc::Exp
             | Enc::Unknown => Err("unsupported encoding".into()),
         }
+    }
+
+    /// Whether two of the program's UAV accesses may conflict across a group
+    /// barrier: a read and a write, two writes, or two atomics whose order
+    /// changes the result. Threads on either side of the barrier may then touch
+    /// the same word. The console orders those accesses with its waits on the
+    /// memory counters around S_BARRIER. A D3D12 barrier over group memory alone
+    /// does not order UAV accesses (in SPIR-V its semantics name only workgroup
+    /// memory), and interlocked operations are no fence, so such a barrier must
+    /// cover device memory as well.
+    /// Any two UAV views may describe the same memory: two registers, two heap
+    /// entries, or a register and a heap entry can view one buffer, so views
+    /// aren't told apart. Scalar loads of a UAV count as reads. An atomic
+    /// writes, and one that returns the old value (GLC) reads it as well. Two
+    /// atomics that return nothing conflict unless they commute (two adds, two
+    /// ORs). One instruction conflicts with itself only in a program with a
+    /// backward branch, where it may run on both sides of a barrier. An op
+    /// whose descriptor is selected at run time counts for every candidate:
+    /// emission rewrites its `res` entry, so the answer would depend on how far
+    /// emission has got.
+    fn uav_accesses_conflict(&self) -> bool {
+        let mut accesses = Vec::new();
+        let mut loops = false;
+        for (idx, ins) in self.insns.iter().enumerate() {
+            if ins.enc == Enc::Sopp && Emitter::branch_cond(ins.op).is_some() && ins.aux.imm < 0 {
+                loops = true;
+            }
+            if !matches!(ins.enc, Enc::Mubuf | Enc::Mtbuf | Enc::Mimg | Enc::Flat | Enc::Smem) {
+                continue;
+            }
+            let selected = self.bsel.get(&idx).map(|(_, c)| c).or(self.msel.get(&idx).map(|sel| &sel.tex));
+            let candidates = selected.into_iter().flatten().map(|(_, res)| res);
+            let resolved = if selected.is_some() { None } else { self.res.get(&idx) };
+            let uav = resolved.into_iter().flatten().chain(candidates).any(|res| match *res {
+                Res::Uav(..)
+                | Res::Buf(_, true)
+                | Res::Raw(_, true)
+                | Res::TBuf(_, true)
+                | Res::HeapBuffer(_)
+                | Res::HeapRaw(_)
+                | Res::HeapTexture(..) => true,
+                Res::Buf(_, false)
+                | Res::Raw(_, false)
+                | Res::TBuf(_, false)
+                | Res::HeapLoad(_)
+                | Res::Cb(_)
+                | Res::Tex(..)
+                | Res::Samp(_)
+                | Res::HeapSampler(_)
+                | Res::HeapSamplerLoad(_)
+                | Res::HeapSamplerDyn(_)
+                | Res::CbDyn(_)
+                | Res::CodeTbl => false,
+            });
+            if !uav {
+                continue;
+            }
+            let m = ins.mnemonic.as_str();
+            // GLC: MUBUF keeps it in the decoded flags, FLAT and MIMG in the first word.
+            let glc = if ins.enc == Enc::Mubuf {
+                ins.aux.mask & 4 != 0
+            } else if ins.enc == Enc::Flat {
+                ins.raw[0] & (1 << 16) != 0
+            } else {
+                ins.enc != Enc::Mimg || ins.raw[0] & (1 << 13) != 0
+            };
+            if let Some((_, op)) = m.split_once("_atomic_") {
+                if glc {
+                    accesses.push((idx, UavAccess::Read));
+                }
+                accesses.push((idx, UavAccess::Atomic(commuting_class(op))));
+            } else if m.contains("_load") {
+                accesses.push((idx, UavAccess::Read));
+            } else if m.contains("_store") {
+                accesses.push((idx, UavAccess::Store));
+            }
+        }
+        accesses
+            .iter()
+            .enumerate()
+            .any(|(i, &(op, a))| accesses[i..].iter().any(|&(other, b)| (loops || op != other) && a.conflicts_with(b)))
     }
 
     /// Scalar operations on two sources.
@@ -656,4 +739,54 @@ impl<'a> Emitter<'a> {
         self.line(&format!("scc = {c} ? 1u : 0u;"));
         Ok(())
     }
+}
+
+/// A UAV access as the barrier scan sees it.
+#[derive(Clone, Copy)]
+enum UavAccess {
+    Read,
+    Store,
+    /// An atomic, by the class of operations it commutes with; `None` for one
+    /// that commutes with nothing (exchange, compare-exchange, wrapping
+    /// increment and decrement, clamped subtract).
+    Atomic(Option<&'static str>),
+}
+
+impl UavAccess {
+    fn conflicts_with(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Read, Self::Read) => false,
+            (Self::Atomic(Some(a)), Self::Atomic(Some(b))) => a != b,
+            (Self::Read | Self::Store | Self::Atomic(_), _) => true,
+        }
+    }
+}
+
+/// The class of atomic operations `op` (a mnemonic after `_atomic_`) commutes
+/// with: adds and subtracts of one width together, each other operation with
+/// itself.
+fn commuting_class(op: &str) -> Option<&'static str> {
+    Some(match op {
+        "add" | "sub" => "add",
+        "add_x2" | "sub_x2" => "add_x2",
+        "and" => "and",
+        "and_x2" => "and_x2",
+        "or" => "or",
+        "or_x2" => "or_x2",
+        "xor" => "xor",
+        "xor_x2" => "xor_x2",
+        "smin" => "smin",
+        "smin_x2" => "smin_x2",
+        "umin" => "umin",
+        "umin_x2" => "umin_x2",
+        "smax" => "smax",
+        "smax_x2" => "smax_x2",
+        "umax" => "umax",
+        "umax_x2" => "umax_x2",
+        "fmin" => "fmin",
+        "fmin_x2" => "fmin_x2",
+        "fmax" => "fmax",
+        "fmax_x2" => "fmax_x2",
+        _ => return None,
+    })
 }
