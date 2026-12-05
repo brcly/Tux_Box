@@ -1058,3 +1058,9 @@ pub(crate) unsafe fn wrap_command_queue(
 pub(crate) fn queue_trace_report() {
     queue_trace::report();
 }
+
+/// Log, for every held memory wait, where the writes that would release it
+/// are (`memory_wait`), for diagnostics.
+pub(crate) fn held_writers_report() {
+    memory_wait::report_writers_held();
+}

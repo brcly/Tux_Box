@@ -535,19 +535,20 @@ pub(crate) fn notify_waiters() {
     }
 }
 
-/// Waits the queue workers are polling right now: queue type, label, comparison, target.
-static ACTIVE: std::sync::Mutex<Vec<(i32, u64, Comparison, u64)>> = std::sync::Mutex::new(Vec::new());
+/// Waits the queue workers are polling right now: the queue each gates, its
+/// type, the label, the comparison and the target.
+static ACTIVE: std::sync::Mutex<Vec<Hold>> = std::sync::Mutex::new(Vec::new());
 
-fn active() -> std::sync::MutexGuard<'static, Vec<(i32, u64, Comparison, u64)>> {
+fn active() -> std::sync::MutexGuard<'static, Vec<Hold>> {
     ACTIVE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 struct ActiveWaitGuard {
-    held: (i32, u64, Comparison, u64),
+    held: Hold,
 }
 
 impl ActiveWaitGuard {
-    fn enter(held: (i32, u64, Comparison, u64)) -> Self {
+    fn enter(held: Hold) -> Self {
         ACTIVE_WAITERS.fetch_add(1, Ordering::SeqCst);
         active().push(held);
         Self { held }
@@ -557,7 +558,7 @@ impl ActiveWaitGuard {
 impl Drop for ActiveWaitGuard {
     fn drop(&mut self) {
         let mut waiting = active();
-        if let Some(at) = waiting.iter().position(|&w| w == self.held) {
+        if let Some(at) = waiting.iter().position(|held| *held == self.held) {
             waiting.swap_remove(at);
         }
         drop(waiting);
@@ -570,6 +571,7 @@ mod history;
 mod recorded_writes;
 use history::{explain, trace_wait};
 pub(super) use history::{note_list, trace_write};
+use recorded_writes::Hold;
 pub(super) use recorded_writes::{LabelWrites, note as note_recorded_write};
 
 /// `queue` was given the lists of `writes` in a batch that has run once
@@ -676,10 +678,23 @@ struct Job {
 
 impl Job {
     /// Whether a write that satisfies the wait is still to run: recorded in a
-    /// list no queue has taken yet, or in a batch another queue has not run.
+    /// list no queue has taken yet, or in a batch another queue has not run,
+    /// and not only through a cycle of queues held for each other's work.
     fn writer_is_coming(&self) -> bool {
         let segment = &self.segment;
         recorded_writes::coming(segment.address, segment.comparison, segment.target, self.queue)
+            && !self.writer_is_cyclic()
+    }
+
+    /// Whether the writes that would satisfy the wait are only in batches on
+    /// queues TuxBox holds for this queue's own work: a cycle of its own
+    /// gates that the title's ordering does not have, and that never ends.
+    fn writer_is_cyclic(&self) -> bool {
+        let segment = &self.segment;
+        // Snapshot the holds first: the lookup below locks the write record
+        // while `ACTIVE` is not held.
+        let holds = active().clone();
+        recorded_writes::held_in_cycle(segment.address, segment.comparison, segment.target, self.queue, &holds)
     }
 
     fn release_wait(&mut self) {
@@ -757,7 +772,13 @@ impl Worker {
                         fence_event.wait_for_fence(&job.fence, job.signal_val, &job.device)?;
                         if !job.segment.reached() {
                             let started = Instant::now();
-                            let held = (job.kind, job.segment.address, job.segment.comparison, job.segment.target);
+                            let held = Hold {
+                                queue: job.queue,
+                                kind: job.kind,
+                                address: job.segment.address,
+                                comparison: job.segment.comparison,
+                                target: job.segment.target,
+                            };
                             let _guard = ActiveWaitGuard::enter(held);
                             // When to look for the list that writes the value: once
                             // the wait is `STALL` old, then every `WRITER_CHECK`
@@ -774,13 +795,18 @@ impl Worker {
                                 if elapsed >= look_at {
                                     if !job.writer_is_coming() {
                                         // Nothing wrote the value, for example because
-                                        // the work that should have was dropped. A queue
-                                        // held forever trips the title's GPU watchdog.
+                                        // the work that should have was dropped, or
+                                        // only a cycle of gated queues does: each
+                                        // freezes the stream carrying the write the
+                                        // next waits for, and the title's own ordering
+                                        // has no such cycle. Either way a queue held
+                                        // forever trips the title's GPU watchdog.
                                         report_stall(
                                             job.segment.address,
                                             job.segment.comparison,
                                             job.segment.target,
                                             job.segment.word.value(),
+                                            job.writer_is_cyclic(),
                                         );
                                         released = true;
                                         break;
@@ -792,6 +818,7 @@ impl Worker {
                                     if !held_reported {
                                         held_reported = true;
                                         report_held(&job.segment);
+                                        report_writers(&job.segment, job.queue);
                                     }
                                     look_at = elapsed + WRITER_CHECK;
                                 }
@@ -894,14 +921,69 @@ fn report_held(segment: &Segment) {
     }
 }
 
-/// Report a released wait: the first eight, then each power of two.
-fn report_stall(address: u64, comparison: Comparison, target: u64, value: u64) {
+/// Report where every write that would release a wait held past `STALL` is:
+/// those recorded in a list no queue has taken yet, and the queues carrying
+/// one with whether TuxBox's holds freeze them. `held_in_cycle` skips the
+/// unsubmitted writes, so it cannot fire when the submitter is blocked before
+/// it submits; this tells that apart from a carrier stuck on something TuxBox
+/// does not hold, the two ways the queue wedges for good. Each line stays
+/// short: Wine truncates `OutputDebugStringA` around 160 characters.
+fn report_writers(segment: &Segment, queue: usize) {
+    let holds = active().clone();
+    let states = recorded_writes::writer_states(segment.address, segment.comparison, segment.target, queue, &holds);
+    crate::diagnostics::log(&format!(
+        "held writers for {:#x} {} {:#x} on queue {queue:#x}: {} not submitted, {} carrier queue(s)",
+        segment.address,
+        segment.comparison.symbol(),
+        segment.target,
+        states.unsubmitted,
+        states.carriers.len(),
+    ));
+    for (carrier, frozen) in &states.carriers {
+        crate::diagnostics::log(&format!(
+            "  held writer carrier {carrier:#x}: {}",
+            if *frozen { "frozen by a cycle of TuxBox holds" } else { "not frozen by TuxBox" },
+        ));
+    }
+}
+
+/// Report where the writes that would release every wait a worker holds now
+/// are. The stall dump calls this near the wedge, when a held wait's own
+/// report may have fired before the knot of holds formed, or not at all when
+/// the wait was held for less than `STALL` before the device went.
+pub(super) fn report_writers_held() {
+    let holds = active().clone();
+    for hold in &holds {
+        let states = recorded_writes::writer_states(hold.address, hold.comparison, hold.target, hold.queue, &holds);
+        crate::diagnostics::log(&format!(
+            "held writers for {:#x} {} {:#x} on queue {:#x} of type {}: {} not submitted, {} carrier queue(s)",
+            hold.address,
+            hold.comparison.symbol(),
+            hold.target,
+            hold.queue,
+            hold.kind,
+            states.unsubmitted,
+            states.carriers.len(),
+        ));
+        for (carrier, frozen) in &states.carriers {
+            crate::diagnostics::log(&format!(
+                "  held writer carrier {carrier:#x}: {}",
+                if *frozen { "frozen by a cycle of TuxBox holds" } else { "not frozen by TuxBox" },
+            ));
+        }
+    }
+}
+
+/// Report a released wait: the first eight, then each power of two. `cycle`
+/// tells whether the write was coming only through a cycle of gated queues.
+fn report_stall(address: u64, comparison: Comparison, target: u64, value: u64, cycle: bool) {
     static COUNT: AtomicU64 = AtomicU64::new(0);
     let count = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
     if count <= 8 || count.is_power_of_two() {
         crate::diagnostics::log(&format!(
-            "GPU memory wait released after {}s without reaching its target (#{count}): address={address:#x} op={} target={target:#x} value={value:#x}",
+            "GPU memory wait released after {}s {} (#{count}): address={address:#x} op={} target={target:#x} value={value:#x}",
             STALL.as_secs(),
+            if cycle { "behind a cycle of gated queues" } else { "without reaching its target" },
             comparison.symbol(),
         ));
     }
@@ -910,12 +992,16 @@ fn report_stall(address: u64, comparison: Comparison, target: u64, value: u64) {
         // each, the lists that should release it.
         super::queue_trace::report();
         let held = active().clone();
-        for (kind, address, cmp, target) in held {
+        for held in held {
             crate::diagnostics::log(&format!(
-                "held queue of type {kind}: waiting for {address:#x} {} {target:#x}",
-                cmp.symbol()
+                "held queue {:#x} of type {}: waiting for {:#x} {} {:#x}",
+                held.queue,
+                held.kind,
+                held.address,
+                held.comparison.symbol(),
+                held.target,
             ));
-            explain(address, cmp, target);
+            explain(held.address, held.comparison, held.target);
         }
     } else if count <= 8 {
         explain(address, comparison, target);

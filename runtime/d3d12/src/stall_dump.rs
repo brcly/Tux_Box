@@ -64,6 +64,7 @@ pub(crate) fn start() {
                     ));
                     dump();
                     crate::commands::queue_trace_report();
+                    crate::commands::held_writers_report();
                     dumps += 1;
                     since = Instant::now();
                 }
