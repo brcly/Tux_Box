@@ -36,7 +36,7 @@ pub fn translate_for_wave32_host(ex: &ShaderExtract) -> Result<Translated, Strin
     });
     paired.or_else(|error| {
         // Whole lane masks need the guest's wave width. Where the paired form cannot run
-        // the program, a narrow host keeps the translation it had without them.
+        // the program, a narrow host keeps each lane's branch on a mask, but not a count.
         match mask_ballots::without(|| translate(ex)) {
             Ok(narrow) if narrow.required_wave_size != Some(64) => Ok(narrow),
             _ => Err(error),
@@ -615,9 +615,8 @@ pub(super) fn prepare_stage<'a>(
         && em.fspx_wave.is_none()
         && !hair_multisample
         && !resolve_wave32
-        && !mask_ballots::off()
     {
-        em.mask_ballots = mask_ballots::find(&em.insns, fspx_wave32);
+        em.mask_ballots = mask_ballots::find_unless_off(&em.insns, fspx_wave32)?;
     }
     // Lane-spill slots beyond the tracked range are function-scope temporaries.
     for ins in &em.insns {
@@ -744,15 +743,20 @@ pub(super) fn prepare_stage<'a>(
         *lane_read_failed = true;
         return Err("conflicting wave widths for Wave32 lane read".into());
     }
-    let required_wave_size = required_wave_size.or((uses_quad_add
-        && em.straight_pixel_quad.is_none()
-        && (!em.pixel_wave || em.insns.iter().any(is_row_move))
-        || uses_bpermute
+    // A quad, row or DPP8 exchange stays within 16 lanes, and a backward permute within
+    // a 32-lane half of the console wave: each runs alike in host waves of either width.
+    // A count of the guest's whole mask picks the width (see `ds_bpermute_b32`).
+    let local_exchange =
+        uses_quad_add && em.straight_pixel_quad.is_none() && (!em.pixel_wave || em.insns.iter().any(is_row_move))
+            || uses_bpermute;
+    let counted = em.mask_ballots.as_ref().filter(|b| !b.uses.is_empty()).map(|b| b.width);
+    let required_wave_size = required_wave_size.or((em.insns.iter().any(|i| i.mnemonic == "ds_permute_b32")
         || group_extrema
         || wave32_readlane
         || wave32_mbcnt_mask
         || lockstep::for_lane_reads())
     .then_some(32));
+    let required_wave_size = required_wave_size.or(local_exchange.then(|| counted.unwrap_or(32)));
     // A ballot or minimum over active invocations also works in the final
     // partial subgroup. Keep the full-wave requirement for every other user.
     let partial_election = required_wave_size.is_none() && election == Some(ElectionLowering::Native32);
@@ -764,15 +768,23 @@ pub(super) fn prepare_stage<'a>(
     });
     // A ballot holds the guest's own lanes, so it needs whole waves of the guest's width.
     let reductions_wave_size = required_wave_size;
-    let required_wave_size = match em.mask_ballots.as_ref().map(|b| b.width) {
-        Some(width)
-            if reductions_wave_size.is_none_or(|w| w == width)
-                && compute_group(ex)
-                    .into_iter()
-                    .try_fold(1u32, u32::checked_mul)
-                    .is_some_and(|n| n > 0 && n % width == 0) =>
-        {
-            Some(width)
+    let whole_waves = |width: u32| {
+        compute_group(ex).into_iter().try_fold(1u32, u32::checked_mul).is_some_and(|n| n > 0 && n % width == 0)
+    };
+    let required_wave_size = match em.mask_ballots.as_ref().map(|b| (b.width, b.uses.is_empty())) {
+        Some((width, _)) if reductions_wave_size.is_none_or(|w| w == width) && whole_waves(width) => Some(width),
+        // One lane's own bit is not a count of the mask. In a group that is not whole
+        // waves, the console wave also holds lanes past the group, which join it where
+        // the program widens EXEC. Only the two-lane form runs them (`paired_wave64`).
+        Some((width, false)) if reductions_wave_size.is_none_or(|w| w == width) => {
+            return Err(pixel_quad::wave_refusal(width, None));
+        }
+        // Nor does a host wave of another width hold the guest's mask.
+        Some((width, false)) => {
+            let other = reductions_wave_size.unwrap_or_default();
+            return Err(format!(
+                "conflicting wave widths for a {width}-lane mask count and a {other}-lane wave operation"
+            ));
         }
         _ => {
             em.mask_ballots = None;

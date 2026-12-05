@@ -11,11 +11,12 @@ use std::collections::{BTreeMap, BTreeSet};
 thread_local!(static OFF: Cell<bool> = const { Cell::new(false) });
 
 /// Whether this translation leaves lane masks as each lane's own bit.
-pub(super) fn off() -> bool {
+fn off() -> bool {
     OFF.with(Cell::get)
 }
 
-/// Translate without whole-mask ballots, as before they were taken.
+/// Translate without whole-mask ballots. Each lane decides a branch on a mask
+/// alone, and a program that reads a mask as a number is refused.
 pub(super) fn without<T>(run: impl FnOnce() -> T) -> T {
     OFF.with(|c| c.set(true));
     let result = run();
@@ -475,6 +476,15 @@ pub(super) fn find(insns: &[Insn], fspx_wave32: bool) -> Option<Ballots> {
         found.uses.insert(i);
     }
     (!found.uses.is_empty() || !found.branches.is_empty()).then_some(found)
+}
+
+/// [`find`], unless this translation leaves masks as each lane's own bit. One
+/// lane's bit is not the count of its wave's mask.
+pub(super) fn find_unless_off(insns: &[Insn], fspx_wave32: bool) -> Result<Option<Ballots>, String> {
+    match find(insns, fspx_wave32) {
+        Some(found) if off() && !found.uses.is_empty() => Err("lane mask count without whole-mask ballots".into()),
+        found => Ok(found.filter(|_| !off())),
+    }
 }
 
 /// The condition of branch `at` when the whole wave decides it.
