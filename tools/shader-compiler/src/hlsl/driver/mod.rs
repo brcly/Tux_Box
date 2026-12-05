@@ -7,8 +7,10 @@ mod exchange_loop;
 mod pipeline;
 mod prepared;
 mod probes;
+mod raster_counted;
 mod raster_layout;
 mod raster_peel;
+mod raster_spills;
 pub(in crate::hlsl) use abi::*;
 pub use compute_dxil::{ComputeDxil, ShaderDxil, translate_compute_dxil};
 pub use pipeline::*;
@@ -38,6 +40,7 @@ pub fn translate_dxil(ex: &ShaderExtract, wave32_host: bool) -> Result<ShaderDxi
     }
     let (insns, origins) = if ex.stage == Stage::Pixel {
         let mut code = insns;
+        raster_spills::discard_dead_masks(&mut code, crate::meta::pixel_wave_size(&ex.fssm));
         let mut origins = None;
         while let Some((next, sites)) = raster_peel::peel(&code) {
             let sites = sites
@@ -58,7 +61,9 @@ pub fn translate_dxil(ex: &ShaderExtract, wave32_host: bool) -> Result<ShaderDxi
         }
         raster_layout::close_rotated_entries(&mut code);
         raster_layout::normalize_latches(&mut code);
-        if let Some((next, sites)) = raster_layout::relocate(&code) {
+        if let Some((mut next, sites)) = raster_layout::relocate(&code) {
+            // Placing the blocks can split a conditional edge into a test and jump.
+            raster_layout::normalize_latches(&mut next);
             let sites = sites
                 .into_iter()
                 .map(|(at, old)| (at, origins.as_ref().and_then(|prior| prior.get(&old)).copied().unwrap_or(old)))

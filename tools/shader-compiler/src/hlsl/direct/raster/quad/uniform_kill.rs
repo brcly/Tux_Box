@@ -73,7 +73,7 @@ impl QuadExec {
             || code[restore].src != [Opnd::Sgpr(*outer), active]
             || !code[body..joined]
                 .iter()
-                .all(|op| matches!(op.dst.as_slice(), [Opnd::Vgpr(2..)]) && uniform_alu_sources(op).is_some())
+                .all(|op| matches!(op.dst.as_slice(), [Opnd::Vgpr(_)]) && uniform_alu_sources(op).is_some())
             || !cmp.src.iter().all(|op| self.uniform_source(l, block, op))
         {
             return Ok(None);

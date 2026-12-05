@@ -78,7 +78,7 @@ pub(in crate::hlsl) fn empty(threads: [u32; 3]) -> Vec<u8> {
     let main_ty = dx.m.ty(Type::Function(void, vec![]));
     let main = dx.m.function("main", main_ty, &[]);
     let zero = dx.i32(0);
-    let mut body = Body::new(1, dx.t.i32, zero);
+    let mut body = Body::new(1, dx.t.i32, dx.t.i1, zero);
     body.seal(0);
     body.push(0, Instruction::Return(None), None);
     ir::define(&mut dx, main, body);
@@ -275,7 +275,7 @@ impl<'e, 'a> Lowering<'e, 'a> {
         let exit = block_of[insns.len()];
         let mut dx = Dx::new();
         let zero = dx.i32(0);
-        let mut body = Body::new(exit + 1, dx.t.i32, zero);
+        let mut body = Body::new(exit + 1, dx.t.i32, dx.t.i1, zero);
         // An indirect scalar write may alias any descriptor. Use the unknown
         // write bit when the index registers live in an addressable table.
         body.track_heap_writes = em.heap_writes && !em.sreg_array;

@@ -1,5 +1,5 @@
 //! Uniform predicates relative to a selected, potentially empty EXEC mask.
-//! Only a matching EXECZ guard can make their VCC branch wave-independent.
+//! A branch needs both the predicate and proof of whether any selected lane exists.
 use super::*;
 
 impl QuadExec {
@@ -123,7 +123,15 @@ impl QuadExec {
             let &(exec, predicate) = self.relative_conditions.get(&mask.bit)?;
             let bounded = l.body.mask_contains(self.exec.bit, mask.bit, l.dx.i32(0), l.dx.i32(1));
             let domain = exec == self.exec.bit || l.body.mask_contains(exec, self.exec.bit, l.dx.i32(0), l.dx.i32(1));
-            ((guarded || self.nonempty()) && domain && bounded).then_some(predicate)
+            if !domain || !bounded {
+                return None;
+            }
+            if guarded || self.nonempty() {
+                return Some(predicate);
+            }
+            // A uniform selection can turn all covered lanes off. Its VCC
+            // vote is then zero even if the unmasked comparison is true.
+            self.exec.uniform.map(|occupied| l.bin(block, BinOp::And, occupied, predicate))
         })
     }
 

@@ -116,6 +116,7 @@ impl QuadExec {
         l: &mut Lowering,
         block: usize,
         target: usize,
+        loop_head: Option<usize>,
     ) -> Option<(Value, Value)> {
         let at = l.current;
         if l.em.insns[at].mnemonic != "s_cbranch_scc0" || target <= at {
@@ -132,7 +133,12 @@ impl QuadExec {
         let &(width, mask) = self.saved.get(base)?;
         if width != words
             || self.mask_scc != Some(mask)
-            || !super::super::mask_flow::bounded_driver(&l.em.insns, at + 1, target, self.narrow, *base)
+            || !match loop_head {
+                Some(head) => {
+                    super::super::mask_flow::bounded_driver_exit(&l.em.insns, head, at + 1, target, self.narrow, *base)
+                }
+                None => super::super::mask_flow::bounded_driver(&l.em.insns, at + 1, target, self.narrow, *base),
+            }
         {
             return None;
         }
@@ -182,8 +188,13 @@ impl QuadExec {
         // its saved driver, then skips the entire loop when none remain.
         // Its first body restore must bound every subsequent vector action.
         let words = if self.narrow { 1 } else { 2 };
-        let retire = (start + 1..l.em.insns.len())
-            .find(|&at| !matches!(l.em.insns[at].mnemonic.as_str(), "s_nop" | "v_nop" | "s_waitcnt"));
+        // A VGPR move can record a result for the retiring lanes. It runs
+        // under the selected EXEC before the scalar mask subtraction.
+        let retire = (start + 1..l.em.insns.len()).find(|&at| {
+            let op = &l.em.insns[at];
+            !(matches!(op.mnemonic.as_str(), "s_nop" | "v_nop" | "s_waitcnt")
+                || op.mnemonic == "v_mov_b32" && matches!(op.dst.as_slice(), [Opnd::Vgpr(_)]))
+        });
         if let Some(at) = retire {
             let writer = &l.em.insns[at];
             if let [Opnd::Sgpr(base)] = writer.dst.as_slice()
@@ -196,6 +207,9 @@ impl QuadExec {
                 && end > at + 1
                 && super::super::mask_flow::bounded_driver(&l.em.insns, at + 2, end, self.narrow, *base)
             {
+                return self.loop_selection(l, block, &l.em.insns[start], defined);
+            }
+            if at > start + 1 && kill::survivor_register(l, at - 1).is_ok() {
                 return self.loop_selection(l, block, &l.em.insns[start], defined);
             }
         }
@@ -212,11 +226,6 @@ impl QuadExec {
             // wave. Stop at the first mask write; a later branch must receive
             // its own proof rather than being silently skipped here.
             let next = l.em.insns[start + 1..].iter().find(|op| {
-                if kill::supported_comparison(op)
-                    || matches!(op.mnemonic.as_str(), "s_and_saveexec_b32" | "s_and_saveexec_b64")
-                {
-                    return false;
-                }
                 op.dst.contains(&Opnd::ExecLo)
                     || op.enc == Enc::Exp
                     || op.enc == Enc::Sopp && !matches!(op.mnemonic.as_str(), "s_nop" | "s_waitcnt")
@@ -224,8 +233,13 @@ impl QuadExec {
                     || op.mnemonic.contains("wrexec")
                     || op.mnemonic.starts_with("v_cmpx_")
             });
-            if !next.is_some_and(|op| op.dst == [Opnd::ExecLo])
-                && !super::super::terminal_exports(&l.em.insns, start + 1)
+            // A nested compare or SAVEEXEC consumes the selected lanes as
+            // its own input. Let its normal handler check the next region.
+            if !next.is_some_and(|op| {
+                op.dst == [Opnd::ExecLo]
+                    || kill::supported_comparison(op)
+                    || matches!(op.mnemonic.as_str(), "s_and_saveexec_b32" | "s_and_saveexec_b64")
+            }) && !super::super::terminal_exports(&l.em.insns, start + 1)
             {
                 return Ok(false);
             }

@@ -3,12 +3,12 @@
 //! later trips retain the original conditional back edge.
 use super::*;
 
-fn target(code: &[Insn], ins: &Insn) -> Option<usize> {
+pub(super) fn target(code: &[Insn], ins: &Insn) -> Option<usize> {
     let pc = ins.pc().checked_add(4)?.checked_add(ins.aux.imm.checked_mul(4)?)?;
     code.binary_search_by_key(&pc, Insn::pc).ok()
 }
 
-fn branch(ins: &Insn) -> bool {
+pub(super) fn branch(ins: &Insn) -> bool {
     ins.mnemonic == "s_branch" || ins.mnemonic.starts_with("s_cbranch_")
 }
 
@@ -19,6 +19,9 @@ pub(super) fn peel(code: &[Insn]) -> Option<(Vec<Insn>, BTreeMap<usize, usize>)>
     for (entry, ins) in code.iter().enumerate() {
         if ins.mnemonic != "s_branch" || ins.aux.imm <= 0 {
             continue;
+        }
+        if let Some(result) = super::raster_counted::expand(code, entry) {
+            return Some(result);
         }
         let test = target(code, ins)?;
         let Some(body) = (entry + 1..test).find(|&at| code[at].mnemonic != "s_nop") else { continue };

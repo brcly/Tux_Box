@@ -9,7 +9,7 @@ fn retiring_or_adding_selected_bits_preserves_all_other_lanes() {
     let zero = Value::Constant(module.constant(Constant::Int(word, 0)));
     let no = Value::Constant(module.constant(Constant::Int(flag, 0)));
     let one = Value::Constant(module.constant(Constant::Int(word, 1)));
-    let mut body = Body::new(1, word, zero);
+    let mut body = Body::new(1, word, flag, zero);
     body.seal(0);
     let (old, entry, condition) = (Value::Argument(0), Value::Argument(1), Value::Argument(2));
     let selected = body.push(0, Instruction::Binary(BinOp::And, entry, condition), Some(word));

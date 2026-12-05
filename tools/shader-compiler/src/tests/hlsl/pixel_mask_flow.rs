@@ -88,6 +88,20 @@ fn a_remaining_mask_must_bound_vector_work_on_every_trip() {
 }
 
 #[test]
+fn a_mid_loop_driver_exit_checks_the_next_trip_before_export() {
+    for (narrow, restore, widen) in [(false, 0xbefe0414, 0xbefe0428), (true, 0xbefe0314, 0xbefe0328)] {
+        // Execution can enter at the restore and loop back to the VGPR move.
+        // A write earlier in physical order still needs to stay within the driver.
+        let decode = |first: u32| {
+            let words = [first, 0x7e10028b, restore, 0xbf85fffc, 0xbf800000];
+            crate::rdna2::disassemble(&words.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>())
+        };
+        assert!(bounded_driver_exit(&decode(0xbf800000), 0, 2, 4, narrow, 20));
+        assert!(!bounded_driver_exit(&decode(widen), 0, 2, 4, narrow, 20));
+    }
+}
+
+#[test]
 fn a_terminal_all_dead_null_edge_does_not_widen_the_continuing_region() {
     let words: [u32; 9] =
         [0x8a847e04, 0xbf840003, 0x7e100297, 0xbf800000, 0xbf810000, 0xbefe0404, 0xf8001890, 0, 0xbf810000];
@@ -125,4 +139,13 @@ fn rounding_changes_must_be_dead_or_overwritten_after_the_guard() {
     assert!(check(&[0xba800881, 3, 0x7e121508, 0xbf810000])); // unconditional overwrite
     assert!(!check(&[0xbf840002, 0xba800881, 3, 0x7e121508, 0xbf810000]));
     assert!(!check(&[0xbf82fffe])); // loop returns to the guarded write: no valid target
+}
+
+#[test]
+fn a_wave32_compare_leaves_the_next_saved_mask_intact() {
+    // Save EXEC to s3, compare to s2, then restore from s3.
+    let code = [0xbe83037e, 0xd4010002, 0x00023c80, 0xbefe0303];
+    assert!(proof(&code, true));
+    // A numeric word written to the saved register still breaks the proof.
+    assert!(!proof(&[code[0], code[1], code[2], 0xbe830381, code[3]], true));
 }

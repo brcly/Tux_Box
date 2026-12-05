@@ -12,8 +12,13 @@ fn pixel_depth_control(fssm: &[u8]) -> Option<u32> {
 }
 
 /// FSSM 1.1 pixel descriptor flags. Bit 5 distinguishes the narrow EXEC ABI.
+pub(crate) fn pixel_wave_size(fssm: &[u8]) -> Option<u8> {
+    let flag = pixel_descriptor(fssm)?.get(0x14)?;
+    Some(if flag & 0x20 != 0 { 32 } else { 64 })
+}
+
 pub(crate) fn pixel_wave32(fssm: &[u8]) -> bool {
-    pixel_descriptor(fssm).and_then(|d| d.get(0x14)).is_some_and(|b| b & 0x20 != 0)
+    pixel_wave_size(fssm) == Some(32)
 }
 
 fn pixel_descriptor(fssm: &[u8]) -> Option<&[u8]> {

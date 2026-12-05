@@ -334,6 +334,23 @@ class DirectCompute(unittest.TestCase):
 
 
 class DirectRaster(unittest.TestCase):
+    def test_uniform_quad_exchange_controls_wave_branch(self):
+        from tools.check_direct_raster import quad_sum_branch_program
+        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        if not compiler:
+            self.skipTest("requires xshader")
+        with TemporaryDirectory() as work:
+            source = Path(work) / "pixel.dxbc"
+            for narrow in (False, True):
+                for helpers in (False, True):
+                    with self.subTest(narrow=narrow, helpers=helpers):
+                        source.write_bytes(quad_sum_branch_program(narrow, helpers))
+                        result = subprocess.run([compiler, source, "--dxil-out", Path(work) / "pixel.dxil"],
+                                                capture_output=True, text=True)
+                        self.assertEqual(result.returncode, 65 if helpers else 0, result.stderr)
+                        if helpers:
+                            self.assertIn("VCC branch needs a uniform mask", result.stderr)
+
     def test_nested_numeric_arm_can_have_a_guarded_complement(self):
         from tools.check_direct_raster import unskipped_nested_program
         compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
@@ -848,7 +865,8 @@ class DirectRaster(unittest.TestCase):
                         self.assertEqual(profile.read_text(), stage + "_6_6")
                         comparison = subprocess.run([compiler, source, "--hlsl-out", folder / (name + ".hlsl"),
                                                      "--dxil-out", sidecar], capture_output=True, text=True)
-                        if comparison.returncode and name in ("kill_quad", "kill_all", "same_vcc_arm"):
+                        if comparison.returncode and (name in ("kill_quad", "kill_all", "same_vcc_arm")
+                                                      or name.startswith(("quad_sum_branch_", "quad_sign_", "scheduled_kill_"))):
                             # The source backend refuses these conditional quad exchanges.
                             self.assertEqual(comparison.returncode, 65)
                             self.assertIn("quad exchange behind", comparison.stderr)
@@ -1640,6 +1658,12 @@ class DirectRaster(unittest.TestCase):
                     source.write_bytes(lane_waterfall_program(kind, narrow, mode))
                     result = subprocess.run([compiler, source, "--dxil-out", output], capture_output=True, text=True)
                     self.assertEqual(result.returncode, 0, result.stderr)
+            for narrow in (False, True):
+                # Only one incoming branch prepares UVs for a whole quad.
+                source.write_bytes(lane_waterfall_program("heapimplicit", narrow, "mixed"))
+                result = subprocess.run([compiler, source, "--dxil-out", output], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 65, result.stderr)
+                self.assertIn("first lane needs a uniform pixel value", result.stderr)
             for options in ({"kind": "heapimplicit", "stale_driver": True}, {"kind": "heapimplicit", "changed_coords": True}, {"stale_driver": True}, {"stale_driver": True, "wave32": True}, {"counter": True}, {"counterk": True}, {"vcc_carry": True}, {"escape_read": True}, {"escape": True}, {"cross": True}, {"kind": "sample", "implicit": True}, {"kind": "implicit", "changed_coords": True}, {"kind": "heapimplicit", "mode": "odd", "partial_coords": True}):
                 with self.subTest(options=options):
                     source.write_bytes(lane_waterfall_program(**options))
@@ -1905,6 +1929,21 @@ class DirectRaster(unittest.TestCase):
                         expected = 65 if options.get("varying") or options.get("escape") else 0
                         self.assertEqual(result.returncode, expected, result.stderr)
 
+    def test_empty_discard_edge_preserves_scalar_side_effects(self):
+        from tools.check_direct_raster import guarded_discard_program
+        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        if not compiler:
+            self.skipTest("requires xshader")
+        with TemporaryDirectory() as tmp:
+            source, output = Path(tmp) / "pixel.dxbc", Path(tmp) / "out.dxil"
+            for narrow in (False, True):
+                for side_effect in (False, True):
+                    source.write_bytes(guarded_discard_program(narrow, "shared", side_effect))
+                    result = subprocess.run([compiler, source, "--dxil-out", output], capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 65 if side_effect else 0, result.stderr)
+                    if side_effect:
+                        self.assertIn("unsupported conditional pixel export", result.stderr)
+
     def test_guarded_discard_restores_coverage_without_wqm(self):
         from tools.check_direct_raster import guarded_coverage_kill_program
         compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
@@ -1918,6 +1957,53 @@ class DirectRaster(unittest.TestCase):
                         source.write_bytes(guarded_coverage_kill_program(narrow, **options))
                         result = subprocess.run([compiler, source, "--dxil-out", output], capture_output=True, text=True)
                         self.assertEqual(result.returncode, 65 if options.get("invalid") else 0, result.stderr)
+
+    def test_vcc_arm_requires_equal_live_results(self):
+        from tools.check_direct_raster import quad_sign_program, same_first_lane_program, selected_first_lane_program
+        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        if not compiler:
+            self.skipTest("set TUXBOX_XSHADER to exercise the compiler")
+        with TemporaryDirectory() as tmp:
+            source, output = Path(tmp) / "pixel.dxbc", Path(tmp) / "out.dxil"
+            for narrow in (False, True):
+                for data, message in (
+                    (selected_first_lane_program(narrow, may_be_empty=True), "first lane needs nonempty"),
+                    (same_first_lane_program(narrow, prior=1), "VCC branch"),
+                    (same_first_lane_program(narrow, varying=True), "VCC branch"),
+                    (quad_sign_program(0, narrow, varying=True), "VCC branch"),
+                    (quad_sign_program(1, narrow, keep_denorm_inputs=True), "s_denorm_mode"),
+                    (quad_sign_program(0, narrow, expose_scratch=True), "unbound raster operand"),
+                ):
+                    with self.subTest(narrow=narrow, message=message):
+                        source.write_bytes(data)
+                        result = subprocess.run([compiler, source, "--dxil-out", output], capture_output=True, text=True)
+                        self.assertEqual(result.returncode, 65, result.stderr)
+                        self.assertIn(message, result.stderr)
+
+    def test_straight_line_nested_selection_before_discard(self):
+        from tools.check_direct_raster import program
+        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        if not compiler:
+            self.skipTest("set TUXBOX_XSHADER to exercise the compiler")
+        with TemporaryDirectory() as tmp:
+            for narrow in (False, True):
+                mov = 0x300 if narrow else 0x400
+                and_exec = 0x877e0000 if narrow else 0x87fe0000
+                # Select odd columns, then discard the even rows within them.
+                # Each surviving arm keeps its value through the final restore.
+                code = [0xbe90007e | mov, 0xbe92007e | mov, 0x7e0c0f02, 0x360c0c81,
+                        0x7e0e0f03, 0x7e10028b, 0x7da40c81, 0x360e0e81, 0xbe94007e | mov,
+                        0x7da40e80, 0x8a107e10 if narrow else 0x8a907e10, 0xbf840006,
+                        and_exec | 0x1014, 0x7e100297, and_exec | 0x1012, 0xf800180f, 0x08080808,
+                        0xbf810000, 0xbefe0010 | mov, 0xf8001890, 0, 0xbf810000]
+                data = program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 3)],
+                               [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x302, wave32=narrow)
+                source = Path(tmp) / "pixel.dxbc"
+                source.write_bytes(data)
+                with self.subTest(narrow=narrow):
+                    result = subprocess.run([compiler, source, "--dxil-out", Path(tmp) / "pixel.dxil"],
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_uniform_subset_kill_checks_its_condition_and_skipped_scalar(self):
         from tools.check_direct_raster import uniform_subset_kill_program

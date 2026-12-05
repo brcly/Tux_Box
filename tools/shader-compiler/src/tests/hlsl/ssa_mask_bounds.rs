@@ -8,7 +8,7 @@ fn fixture() -> (Body, TypeId, TypeId, Value, Value) {
     let zero = Value::Constant(module.constant(Constant::Int(word, 0)));
     let no = Value::Constant(module.constant(Constant::Int(flag, 0)));
     let one = Value::Constant(module.constant(Constant::Int(word, 1)));
-    let mut body = Body::new(1, word, zero);
+    let mut body = Body::new(1, word, flag, zero);
     body.seal(0);
     (body, word, flag, no, one)
 }
@@ -190,4 +190,17 @@ fn a_union_contains_either_input_but_an_intersection_requires_both() {
     assert!(body.mask_contains(union, b, no, one));
     assert!(body.mask_contains(union, both, no, one));
     assert!(!body.mask_contains(both, a, no, one));
+}
+
+#[test]
+fn nonzero_integer_tests_can_select_disjoint_bits_of_the_same_input() {
+    let (mut body, word, flag, no, one) = fixture();
+    let value = Value::Argument(0);
+    let low = body.push(0, Instruction::Binary(BinOp::And, value, one), Some(word));
+    let odd = body.push(0, Instruction::Compare(Predicate::Ne, low, body.zero), Some(flag));
+    let nonzero = body.push(0, Instruction::Compare(Predicate::Ne, value, body.zero), Some(flag));
+    // For value = 2 the input is nonzero and its low bit is clear.
+    assert!(!body.mask_contains(odd, nonzero, no, one));
+    let selected = body.push(0, Instruction::Binary(BinOp::And, odd, nonzero), Some(flag));
+    assert!(body.mask_contains(selected, odd, no, one));
 }

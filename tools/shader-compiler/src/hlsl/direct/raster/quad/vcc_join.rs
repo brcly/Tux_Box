@@ -4,6 +4,63 @@
 use super::*;
 
 impl QuadExec {
+    /// A quad sum of four identical floats has the same strict sign as its
+    /// source when both paths flush binary32 inputs before comparison.
+    /// Only the sign is shared across the join. The intermediate sums are not.
+    fn quad_sign_arm(&self, l: &mut Lowering, block: usize, target: usize) -> Option<BTreeSet<Reg>> {
+        if !matches!(self.exec.lanes, Lanes::All | Lanes::SurvivorQuads) {
+            return None;
+        }
+        let code = &l.em.insns;
+        let [x, add_x, y, add_y, total, jump] = code.get(l.current + 1..target)? else { return None };
+        let single = code.get(target)?;
+        let (source, first, second) = (*x.src.first()?, *x.dst.first()?, *y.dst.first()?);
+        let (Opnd::Vgpr(n), Opnd::Vgpr(a), Opnd::Vgpr(b)) = (source, first, second) else { return None };
+        let add = |op: &Insn, left, right| {
+            op.mnemonic == "v_add_f32"
+                && op.enc == Enc::Vop2
+                && op.raw.len() == 1
+                && op.dst == [first]
+                && (op.src == [left, right] || op.src == [right, left])
+        };
+        let sign = |op: &Insn, src| {
+            op.mnemonic == "v_cmp_lt_f32"
+                && op.enc == Enc::Vopc
+                && op.raw.len() == 1
+                && op.dst == [Opnd::VccLo]
+                && op.src == [Opnd::ConstInt(0), src]
+        };
+        if a == b
+            || a == n
+            || b == n
+            || !crate::hlsl::pixel_quad::straight_axis_move(x)
+            || !crate::hlsl::pixel_quad::straight_axis_move(y)
+            || x.aux.imm == y.aux.imm
+            || y.src != [first]
+            || !add(add_x, source, first)
+            || !add(add_y, first, second)
+            || !sign(total, first)
+            || !sign(single, source)
+            || jump.mnemonic != "s_branch"
+            || branch::target(code, jump).ok()? != target + 1
+            || self.scalar_value(l, block, n).is_none()
+        {
+            return None;
+        }
+        // Input flushing is enabled at entry. A write to an unrelated MODE
+        // field (for instance f64 rounding) preserves this proof.
+        let changes_input_mode = code.iter().any(|ins| {
+            if ins.mnemonic == "s_denorm_mode" {
+                return true;
+            }
+            let word = ins.raw[0];
+            matches!(ins.mnemonic.as_str(), "s_setreg_b32" | "s_setreg_imm32_b32")
+                && word & 63 == 1
+                && (crate::hlsl::modeled_hwreg_mask(word) << ((word >> 6) & 31)) & 0x10 != 0
+        });
+        (!changes_input_mode).then(|| BTreeSet::from([Reg::V(a), Reg::V(b)]))
+    }
+
     pub(in super::super) fn equivalent_vcc_arm(
         &mut self,
         l: &mut Lowering,
@@ -22,6 +79,12 @@ impl QuadExec {
         let end = branch::target(&l.em.insns, branch).ok()?;
         if next_branch.is_some_and(|target| target < end) {
             return None;
+        }
+        if let Some(scratch) = self.quad_sign_arm(l, block, end) {
+            self.forget_guard_writes(&scratch);
+            self.broadcasts.retain(|n, _| !scratch.contains(&Reg::V(*n)));
+            defined.retain(|r, _| !scratch.contains(r));
+            return Some(end);
         }
         let zero = l.dx.i32(0);
         let whole =
@@ -54,6 +117,19 @@ impl QuadExec {
                 ("v_add_f32", Enc::Vop2, [Opnd::Vgpr(dst)], [a, b]) => {
                     let value = is_zero(a) && is_zero(b);
                     zeros.insert(*dst, value);
+                }
+                // A nonempty EXEC elects one of the lanes whose value was
+                // just proven zero. The taken edge must retain that same word.
+                ("v_readfirstlane_b32", Enc::Vop1, [Opnd::Sgpr(dst)], [src @ Opnd::Vgpr(_)])
+                    if self.nonempty()
+                        && defined.get(&Reg::S(*dst)) == Some(&Defined::Word)
+                        && !self.saved.iter().any(|(&base, &(width, _))| (base..base + width).contains(dst))
+                        && is_zero(src) =>
+                {
+                    let prior = l.body.read(Reg::S(*dst), block);
+                    if !l.body.same_value(prior, zero) {
+                        return None;
+                    }
                 }
                 ("v_cmp_lt_f32", Enc::Vopc, [Opnd::VccLo], [a, b]) => {
                     vcc_zero = is_zero(a) && is_zero(b);

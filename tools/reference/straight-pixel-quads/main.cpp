@@ -279,7 +279,8 @@ static void draw(Context& ctx, const std::string& shader, bool clipped, UINT tar
     const bool packed_srv = shader.rfind("raw_rgb10a2", 0) == 0 || shader.rfind("raw_unorm8", 0) == 0
                          || shader.rfind("raw_unorm16", 0) == 0 || shader.rfind("raw_snorm16", 0) == 0 || shader == "raw_rgba8" || shader == "raw_rgba16";
     const bool count_srv = shader == "raw_count";
-    const bool has_srv = shader.rfind("uniform_buffer_", 0) == 0 || count_srv || packed_srv || shader == "guarded_raw" || shader == "guarded_scalar_raw" || shader == "guarded_scalar_struct" || shader == "first_buffer" || shader == "raw_table" || shader == "table_constants";
+    const bool range_election = shader.rfind("wave_range_", 0) == 0;
+    const bool has_srv = range_election || shader.rfind("uniform_buffer_", 0) == 0 || count_srv || packed_srv || shader == "guarded_raw" || shader == "guarded_scalar_raw" || shader == "guarded_scalar_struct" || shader == "first_buffer" || shader == "raw_table" || shader == "table_constants";
     const bool rooted_geometry = shader == "rooted_geometry";
     const bool geometry = shader == "triangle_geometry" || shader == "reference_geometry" || rooted_geometry;
     D3D12_DESCRIPTOR_RANGE1 transform_range{D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 1, 37, 4,
@@ -330,9 +331,9 @@ static void draw(Context& ctx, const std::string& shader, bool clipped, UINT tar
         params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
         rd.Desc_1_1.NumParameters = 2;
     }
-    const bool conditional_alu = shader.rfind("crossing_nested_", 0) == 0 || shader.rfind("joined_validity_", 0) == 0 || shader.rfind("waterfall_uniform_", 0) == 0 || shader.rfind("shared_backup_", 0) == 0 || shader.rfind("scalar_limits_", 0) == 0 || shader.rfind("crossing_selection_", 0) == 0 || shader.rfind("relative_join_", 0) == 0 || shader.rfind("loop_parent_predicate_", 0) == 0 || shader.rfind("joined_mask_", 0) == 0 || shader.rfind("parent_predicate_", 0) == 0 || shader.rfind("nested_vcc_", 0) == 0 || shader.rfind("vcc_scratch_", 0) == 0 || shader.rfind("backward_diamond_", 0) == 0 || shader.rfind("wave32_scalar_hi", 0) == 0 || shader.rfind("uniform_chain_", 0) == 0 || shader.rfind("guarded_combine_", 0) == 0 || shader == "conditional_alu" || shader == "integer_flags" || shader == "mask_branch" || shader == "difference_branch" || shader.rfind("forward_join_", 0) == 0 ||
-                                 shader == "broadcast_branch" || shader == "nested_branch" || shader == "first_uniform" || shader == "first_bytes" || shader == "first_half_median" || shader == "shift_min" || shader == "uniform_accumulate" || shader == "uniform_join" || shader == "same_vcc_arm" ||
-                                 shader == "early_return" || shader == "joined_export" || shader == "kill_branch" || shader == "kill_at_join" || shader == "uniform_loop" || shader == "uniform_subset_kill" || shader == "covered_subset_kill" || shader == "survivor_branch" ||
+    const bool conditional_alu = shader.rfind("guarded_discard_", 0) == 0 || shader.rfind("quad_sum_branch_", 0) == 0 || shader.rfind("crossing_nested_", 0) == 0 || shader.rfind("joined_validity_", 0) == 0 || shader.rfind("waterfall_uniform_", 0) == 0 || shader.rfind("shared_backup_", 0) == 0 || shader.rfind("scalar_limits_", 0) == 0 || shader.rfind("crossing_selection_", 0) == 0 || shader.rfind("relative_join_", 0) == 0 || shader.rfind("loop_parent_predicate_", 0) == 0 || shader.rfind("joined_mask_", 0) == 0 || shader.rfind("parent_predicate_", 0) == 0 || shader.rfind("nested_vcc_", 0) == 0 || shader.rfind("vcc_scratch_", 0) == 0 || shader.rfind("backward_diamond_", 0) == 0 || shader.rfind("wave32_scalar_hi", 0) == 0 || shader.rfind("uniform_chain_", 0) == 0 || shader.rfind("guarded_combine_", 0) == 0 || shader == "conditional_alu" || shader == "integer_flags" || shader == "mask_branch" || shader == "difference_branch" || shader.rfind("forward_join_", 0) == 0 ||
+                                 shader == "broadcast_branch" || shader == "nested_branch" || shader == "first_uniform" || shader == "first_bytes" || shader == "first_half_median" || shader == "shift_min" || shader == "uniform_accumulate" || shader == "uniform_join" || shader == "same_vcc_arm" || shader.rfind("selected_first_lane_", 0) == 0 || shader.rfind("relative_vote_", 0) == 0 || shader.rfind("quad_sign_", 0) == 0 || shader.rfind("same_first_lane_", 0) == 0 ||
+                                 shader == "early_return" || shader == "joined_export" || shader == "kill_branch" || shader == "kill_at_join" || shader == "uniform_loop" || shader.rfind("uniform_subset_kill", 0) == 0 || shader == "covered_subset_kill" || shader == "survivor_branch" ||
                                  shader == "survivor_first" || shader == "survivor_first_alu";
     if (conditional_alu) {
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
@@ -444,7 +445,8 @@ static void draw(Context& ctx, const std::string& shader, bool clipped, UINT tar
     check(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
                                      IID_PPV_ARGS(&root)), "root");
     const char* vertex = shader == "facing" ? "clipping_vertex" : shader.rfind("wqm", 0) == 0 ? "edge_vertex" : "vertex";
-    if (shader == "half_delta" || shader == "half_rtz" || shader == "half_reset" || shader == "half_consumers") vertex = "wide_vertex";
+    if (shader == "wave_replay_split") vertex = "wave_split_vertex";
+    if (shader == "wave_replay_edge" || shader == "half_delta" || shader == "half_rtz" || shader == "half_reset" || shader == "half_consumers") vertex = "wide_vertex";
     if (has_input_layout) vertex = shader == "merged_fetched" ? "merged_vertex" : "fetch_vertex";
     if (shader == "flat_half_p0") vertex = "flat_half_vertex";
     if (shader == "flat_p0") vertex = "flat_vertex";
@@ -478,9 +480,8 @@ static void draw(Context& ctx, const std::string& shader, bool clipped, UINT tar
     pd.BlendState.IndependentBlendEnable = targets > 1;
     for (UINT i = 0; i < targets; ++i) {
         pd.RTVFormats[i] = DXGI_FORMAT_R32G32B32A32_UINT;
-        // The sparse MRT fixture suppresses target 1. Terminal VM checks
-        // exercise every target with the same shader-selected coverage.
-        pd.BlendState.RenderTarget[i].RenderTargetWriteMask = i == 1 && shader.rfind("terminal_export_", 0) != 0
+        // The sparse MRT fixture suppresses target 1.
+        pd.BlendState.RenderTarget[i].RenderTargetWriteMask = i == 1 && shader == "sparse"
             ? 0 : D3D12_COLOR_WRITE_ENABLE_ALL;
     }
     if (targets == 0) {
@@ -613,7 +614,13 @@ static void draw(Context& ctx, const std::string& shader, bool clipped, UINT tar
     if (has_srv) {
         const UINT value = clipped ? 0x971413e3u : 0x7ab1e001u;
         raw = buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
-        if (packed_srv) {
+        if (range_election) {
+            UINT records[4][4]{};
+            std::ifstream input(shader + ".input", std::ios::binary);
+            if (!input.read(reinterpret_cast<char*>(records), sizeof(records)))
+                throw std::runtime_error("missing range records for " + shader);
+            upload(raw.Get(), records, sizeof(records));
+        } else if (packed_srv) {
             const UINT elements[]{0x4ddfb811u, 0x8e1c70d3u, 0x1a0f7c20u, 0xa3218976u};
             upload(raw.Get(), elements, sizeof(elements));
         } else {
@@ -697,7 +704,7 @@ static void draw(Context& ctx, const std::string& shader, bool clipped, UINT tar
         D3D12_VERTEX_BUFFER_VIEW view{vertices->GetGPUVirtualAddress(), sizeof(tri), sizeof(Vertex)};
         list->IASetVertexBuffers(0, 1, &view);
     }
-    list->DrawInstanced(3, 1, 0, 0);
+    list->DrawInstanced(shader == "wave_replay_split" ? 6 : 3, 1, 0, 0);
     if (texture_update) images.push_back(texture.image);
     if (volume_atomic) images.push_back(texture.image);
     for (UINT i = 0; i < readbacks; ++i) {
@@ -738,17 +745,33 @@ int main() {
     try {
         Context ctx(report);
         const auto full_and_clipped = [&](const char* shader) {
-            const UINT targets = std::string(shader).rfind("terminal_export_", 0) == 0 ? UINT(shader[16] - '0') : 1u;
+            const UINT targets = std::string(shader).rfind("terminal_export_", 0) == 0 ? UINT(shader[16] - '0') :
+                                 std::string(shader).rfind("guarded_discard_", 0) == 0 ? 2u : 1u;
             draw(ctx, shader, false, targets);
             draw(ctx, shader, true, targets);
-            if (std::string(shader).rfind("loop_complement_", 0) == 0 || std::string(shader).rfind("rotated_copy_", 0) == 0 || std::string(shader).rfind("vector_limits_", 0) == 0 || std::string(shader).rfind("typed_store_", 0) == 0 || std::string(shader).rfind("predicate_loop_", 0) == 0 || std::string(shader).rfind("alias_first_", 0) == 0 || std::string(shader).rfind("sample_array_compare_", 0) == 0 || std::string(shader).rfind("carry_guard_", 0) == 0 || std::string(shader).rfind("rotated_test_", 0) == 0 || std::string(shader).rfind("round_guard_", 0) == 0 || std::string(shader).rfind("uav_wide_", 0) == 0 || std::string(shader).rfind("nested_partial_", 0) == 0 || std::string(shader).rfind("crossing_nested_", 0) == 0 || std::string(shader).rfind("covered_alu_", 0) == 0 || std::string(shader).rfind("strongest_definition_", 0) == 0 || std::string(shader).rfind("alias_guard_", 0) == 0 || std::string(shader).rfind("joined_validity_", 0) == 0 || std::string(shader).rfind("partial_mask_", 0) == 0 || std::string(shader).rfind("sample_load_", 0) == 0 || std::string(shader).rfind("sample_heap_load_", 0) == 0 || std::string(shader).rfind("rotated_mask_", 0) == 0 || std::string(shader).rfind("sdwa_compare_", 0) == 0 || std::string(shader).rfind("carry_chain_", 0) == 0 || std::string(shader).rfind("pair_shift_", 0) == 0 || std::string(shader).rfind("waterfall_lane_", 0) == 0 || std::string(shader).rfind("sample_waterfall_lane_", 0) == 0 || std::string(shader).rfind("sample_heap_waterfall_lane_", 0) == 0 || std::string(shader).rfind("sample_private_layout_", 0) == 0 || std::string(shader).rfind("waterfall_uniform_", 0) == 0 || std::string(shader).rfind("quad_validity_", 0) == 0 || std::string(shader).rfind("accumulated_validity_", 0) == 0 || std::string(shader).rfind("narrow_compare_", 0) == 0 || std::string(shader).rfind("sample_line_", 0) == 0 || std::string(shader).rfind("sample_volume_", 0) == 0 || std::string(shader).rfind("half_convert_", 0) == 0 || std::string(shader).rfind("uniform_cbv_", 0) == 0 || std::string(shader).rfind("loop_uniform_safe_", 0) == 0 || std::string(shader).rfind("unskipped_chain_", 0) == 0 || std::string(shader).rfind("terminal_export_", 0) == 0 || std::string(shader).rfind("masked_cbv_nested_live_", 0) == 0 || std::string(shader).rfind("shared_backup_", 0) == 0 || std::string(shader).rfind("uniform_buffer_", 0) == 0 || std::string(shader).rfind("scalar_limits_", 0) == 0 || std::string(shader).rfind("sample_uniform_", 0) == 0 || std::string(shader).rfind("crossing_selection_", 0) == 0 || std::string(shader).rfind("relative_join_", 0) == 0 || std::string(shader).rfind("masked_cbv_covered_", 0) == 0 || std::string(shader).rfind("loop_parent_predicate_", 0) == 0 || std::string(shader).rfind("joined_mask_", 0) == 0 || std::string(shader).rfind("typed_read_", 0) == 0 || std::string(shader).rfind("uav_extremum_", 0) == 0 || std::string(shader).rfind("parent_predicate_", 0) == 0 || std::string(shader).rfind("sample_heap_resinfo_", 0) == 0 || std::string(shader).rfind("nested_vcc_", 0) == 0 || std::string(shader).rfind("sample_resinfo_", 0) == 0 || std::string(shader).rfind("sample_array_resinfo_", 0) == 0 || std::string(shader).rfind("sample_descriptor_loop_", 0) == 0 || std::string(shader).rfind("vcc_scratch_", 0) == 0 || std::string(shader).rfind("backward_diamond_", 0) == 0 || std::string(shader).rfind("subset_restore_", 0) == 0 || std::string(shader).rfind("typed_extremum_", 0) == 0 || std::string(shader).rfind("buffer_extremum_", 0) == 0 || std::string(shader).rfind("complement_kill_", 0) == 0 || std::string(shader).rfind("narrow_restore_", 0) == 0 || std::string(shader).rfind("aliased_saveexec_", 0) == 0 || std::string(shader).rfind("remaining_mask_", 0) == 0 || std::string(shader).rfind("raster_pack_", 0) == 0 || std::string(shader).rfind("wave32_scalar_hi", 0) == 0 || std::string(shader).rfind("masked_scalar_", 0) == 0 || std::string(shader).rfind("nested_counted_", 0) == 0 || std::string(shader).rfind("shrinking_loop_", 0) == 0 || std::string(shader).rfind("mask_difference_", 0) == 0 || std::string(shader).rfind("selected_counted_", 0) == 0 || std::string(shader).rfind("uav_atomic_", 0) == 0 || std::string(shader).rfind("guarded_quad_", 0) == 0 || std::string(shader).rfind("guarded_combine_", 0) == 0 || std::string(shader).rfind("heap_texel_vertex", 0) == 0 || std::string(shader).rfind("counted_", 0) == 0 || std::string(shader).rfind("sample_counted_", 0) == 0 || std::string(shader).rfind("mask_select_", 0) == 0 ||
-                std::string(shader).rfind("unskipped_mask_", 0) == 0 || std::string(shader).rfind("guarded_vcc_", 0) == 0 || std::string(shader).rfind("guarded_cmpk", 0) == 0 || std::string(shader).rfind("sample_heap_sampler_nested", 0) == 0 || std::string(shader).rfind("sample_nested_lod", 0) == 0) {
+            if (std::string(shader).rfind("loop_complement_", 0) == 0 || std::string(shader).rfind("rotated_copy_", 0) == 0 || std::string(shader).rfind("vector_limits_", 0) == 0 || std::string(shader).rfind("typed_store_", 0) == 0 || std::string(shader).rfind("predicate_loop_", 0) == 0 || std::string(shader).rfind("alias_first_", 0) == 0 || std::string(shader).rfind("sample_array_compare_", 0) == 0 || std::string(shader).rfind("carry_guard_", 0) == 0 || std::string(shader).rfind("rotated_test_", 0) == 0 || std::string(shader).rfind("round_guard_", 0) == 0 || std::string(shader).rfind("uav_wide_", 0) == 0 || std::string(shader).rfind("nested_partial_", 0) == 0 || std::string(shader).rfind("crossing_nested_", 0) == 0 || std::string(shader).rfind("covered_alu_", 0) == 0 || std::string(shader).rfind("strongest_definition_", 0) == 0 || std::string(shader).rfind("alias_guard_", 0) == 0 || std::string(shader).rfind("joined_validity_", 0) == 0 || std::string(shader).rfind("partial_mask_", 0) == 0 || std::string(shader).rfind("sample_load_", 0) == 0 || std::string(shader).rfind("sample_heap_load_", 0) == 0 || std::string(shader).rfind("rotated_mask_", 0) == 0 || std::string(shader).rfind("sdwa_compare_", 0) == 0 || std::string(shader).rfind("carry_chain_", 0) == 0 || std::string(shader).rfind("pair_shift_", 0) == 0 || std::string(shader).rfind("waterfall_lane_", 0) == 0 || std::string(shader).rfind("sample_waterfall_lane_", 0) == 0 || std::string(shader).rfind("sample_heap_waterfall_lane_", 0) == 0 || std::string(shader).rfind("sample_private_layout_", 0) == 0 || std::string(shader).rfind("waterfall_uniform_", 0) == 0 || std::string(shader).rfind("quad_validity_", 0) == 0 || std::string(shader).rfind("accumulated_validity_", 0) == 0 || std::string(shader).rfind("narrow_compare_", 0) == 0 || std::string(shader).rfind("sample_line_", 0) == 0 || std::string(shader).rfind("sample_volume_", 0) == 0 || std::string(shader).rfind("half_convert_", 0) == 0 || std::string(shader).rfind("uniform_cbv_", 0) == 0 || std::string(shader).rfind("loop_uniform_safe_", 0) == 0 || std::string(shader).rfind("unskipped_chain_", 0) == 0 || std::string(shader).rfind("terminal_export_", 0) == 0 || std::string(shader).rfind("masked_cbv_nested_live_", 0) == 0 || std::string(shader).rfind("shared_backup_", 0) == 0 || std::string(shader).rfind("uniform_buffer_", 0) == 0 || std::string(shader).rfind("scalar_limits_", 0) == 0 || std::string(shader).rfind("sample_uniform_", 0) == 0 || std::string(shader).rfind("crossing_selection_", 0) == 0 || std::string(shader).rfind("relative_join_", 0) == 0 || std::string(shader).rfind("masked_cbv_covered_", 0) == 0 || std::string(shader).rfind("loop_parent_predicate_", 0) == 0 || std::string(shader).rfind("joined_mask_", 0) == 0 || std::string(shader).rfind("typed_read_", 0) == 0 || std::string(shader).rfind("uav_extremum_", 0) == 0 || std::string(shader).rfind("parent_predicate_", 0) == 0 || std::string(shader).rfind("sample_heap_resinfo_", 0) == 0 || std::string(shader).rfind("nested_vcc_", 0) == 0 || std::string(shader).rfind("sample_resinfo_", 0) == 0 || std::string(shader).rfind("sample_array_resinfo_", 0) == 0 || std::string(shader).rfind("sample_descriptor_loop_", 0) == 0 || std::string(shader).rfind("vcc_scratch_", 0) == 0 || std::string(shader).rfind("backward_diamond_", 0) == 0 || std::string(shader).rfind("subset_restore_", 0) == 0 || std::string(shader).rfind("typed_extremum_", 0) == 0 || std::string(shader).rfind("buffer_extremum_", 0) == 0 || std::string(shader).rfind("complement_kill_", 0) == 0 || std::string(shader).rfind("narrow_restore_", 0) == 0 || std::string(shader).rfind("aliased_saveexec_", 0) == 0 || std::string(shader).rfind("retiring_loop_", 0) == 0 || std::string(shader).rfind("sample_retiring_loop_", 0) == 0 || std::string(shader).rfind("remaining_mask_", 0) == 0 || std::string(shader).rfind("raster_pack_", 0) == 0 || std::string(shader).rfind("wave32_scalar_hi", 0) == 0 || std::string(shader).rfind("masked_scalar_", 0) == 0 || std::string(shader).rfind("nested_counted_", 0) == 0 || std::string(shader).rfind("shrinking_loop_", 0) == 0 || std::string(shader).rfind("mask_difference_", 0) == 0 || std::string(shader).rfind("selected_counted_", 0) == 0 || std::string(shader).rfind("uav_atomic_", 0) == 0 || std::string(shader).rfind("guarded_quad_", 0) == 0 || std::string(shader).rfind("guarded_combine_", 0) == 0 || std::string(shader).rfind("heap_texel_vertex", 0) == 0 || std::string(shader).rfind("counted_", 0) == 0 || std::string(shader).rfind("sample_counted_", 0) == 0 || std::string(shader).rfind("mask_select_", 0) == 0 ||
+                std::string(shader).rfind("selected_first_lane_", 0) == 0 || std::string(shader).rfind("relative_vote_", 0) == 0 || std::string(shader).rfind("quad_sign_", 0) == 0 || std::string(shader).rfind("same_first_lane_", 0) == 0 || std::string(shader).rfind("uniform_subset_kill_low_", 0) == 0 || std::string(shader).rfind("unskipped_mask_", 0) == 0 || std::string(shader).rfind("guarded_vcc_", 0) == 0 || std::string(shader).rfind("guarded_cmpk", 0) == 0 || std::string(shader).rfind("sample_heap_sampler_nested", 0) == 0 || std::string(shader).rfind("sample_nested_lod", 0) == 0) {
                 const auto reference = std::string(shader) + "_reference";
                 draw(ctx, reference, false, targets);
                 draw(ctx, reference, true, targets);
             }
         };
-        for (const char* shader : {"copy", "inplace", "half_delta", "half_rtz", "half_reset", "half_consumers", "smooth", "flat", "half", "position"}) {
+        for (const char* name : {"quad_sum_branch_0", "quad_sum_branch_1", "scheduled_kill_0_0", "scheduled_kill_0_1",
+                                 "scheduled_kill_1_0", "scheduled_kill_1_1", "scheduled_retire_0_0", "scheduled_retire_0_1",
+                                 "scheduled_retire_1_0", "scheduled_retire_1_1", "guarded_discard_0_none", "guarded_discard_0_mixed",
+                                 "guarded_discard_0_all", "guarded_discard_1_none", "guarded_discard_1_mixed", "guarded_discard_1_all",
+                                 "guarded_discard_0_shared", "guarded_discard_1_shared"}) {
+            if (GetFileAttributesA((std::string(name) + ".cso").c_str()) != INVALID_FILE_ATTRIBUTES) {
+                full_and_clipped(name);
+                full_and_clipped((std::string(name) + "_reference").c_str());
+            }
+        }
+        for (const char* kind : {"buffer", "image", "or"}) for (const char* variant : {"near", "far", "bounded"}) {
+            const auto name = std::string("wave_range_") + kind + "_" + variant;
+            if (GetFileAttributesA((name + ".cso").c_str()) != INVALID_FILE_ATTRIBUTES)
+                full_and_clipped(name.c_str());
+        }
+        for (const char* shader : {"wave_replay_full", "wave_replay_edge", "wave_replay_split", "copy", "inplace", "half_delta", "half_rtz", "half_reset", "half_consumers", "smooth", "flat", "half", "position"}) {
             if (GetFileAttributesA((std::string(shader) + ".cso").c_str()) != INVALID_FILE_ATTRIBUTES)
                 full_and_clipped(shader);
         }
@@ -793,6 +816,12 @@ int main() {
                 full_and_clipped((std::string("sample_waterfall_lane_sample_") + narrow + "_" + mode).c_str());
             for (const char* narrow : {"0", "1"}) for (const char* mode : {"full", "odd", "empty"})
                 full_and_clipped((std::string("sample_heap_waterfall_lane_heap_") + narrow + "_" + mode).c_str());
+            full_and_clipped("sample_retiring_loop_0_3");
+            full_and_clipped("sample_retiring_loop_1_3");
+            for (const char* shader : {"sample_descriptor_retirement_0", "sample_descriptor_retirement_1"}) {
+                full_and_clipped(shader);
+                full_and_clipped((std::string(shader) + "_reference").c_str());
+            }
             full_and_clipped("sample_private_layout_0");
             full_and_clipped("sample_private_layout_1");
             full_and_clipped("sample_descriptor_loop_0");
@@ -813,6 +842,8 @@ int main() {
                     full_and_clipped((std::string("sample_array_compare_") + narrow + "_" + mode + "_" + nsa).c_str());
             full_and_clipped("sample_masked");
             full_and_clipped("sample_masked_empty");
+            for (const char* narrow : {"0", "1"})
+                full_and_clipped((std::string("sample_heap_waterfall_lane_heapimplicit_") + narrow + "_joined").c_str());
             full_and_clipped("sample_masked_texel");
             full_and_clipped("sample_masked_texel_empty");
             full_and_clipped("sample_masked_compare");
@@ -914,6 +945,11 @@ int main() {
             full_and_clipped("nested_branch");
             full_and_clipped("conditional_load");
         }
+        if (GetFileAttributesA("alias_guard_0_quad.cso") != INVALID_FILE_ATTRIBUTES) {
+            for (const char* narrow : {"0", "1"}) for (const char* mode : {"quad", "odd", "empty"})
+                for (const char* family : {"alias_guard_", "alias_first_"})
+                    full_and_clipped((std::string(family) + narrow + "_" + mode).c_str());
+        }
         if (GetFileAttributesA("kill32.cso") != INVALID_FILE_ATTRIBUTES) {
             draw(ctx, "scratch_registers", false);
             draw(ctx, "arithmetic", false);
@@ -945,6 +981,18 @@ int main() {
             full_and_clipped("survivor_vcc");
             full_and_clipped("subset_kill");
             full_and_clipped("uniform_subset_kill");
+            full_and_clipped("uniform_subset_kill_low_0");
+            full_and_clipped("uniform_subset_kill_low_1");
+            full_and_clipped("same_first_lane_0");
+            full_and_clipped("same_first_lane_1");
+            full_and_clipped("quad_sign_survivors_0_3");
+            full_and_clipped("quad_sign_survivors_1_3");
+            full_and_clipped("selected_first_lane_0");
+            full_and_clipped("selected_first_lane_1");
+            for (const char* narrow : {"0", "1"}) for (const char* equal : {"0", "1"})
+                full_and_clipped((std::string("relative_vote_") + narrow + "_" + equal).c_str());
+            for (const char* narrow : {"0", "1"}) for (unsigned input = 0; input < 8; ++input)
+                full_and_clipped((std::string("quad_sign_") + narrow + "_" + std::to_string(input)).c_str());
             full_and_clipped("covered_subset_kill");
             for (const char* narrow : {"0", "1"}) for (const char* mode : {"full", "mask", "empty"})
                 for (const char* nsa : {"0", "1"})
@@ -978,9 +1026,6 @@ int main() {
                 full_and_clipped((std::string("waterfall_uniform_") + narrow + "_" + scalar).c_str());
             for (const char* narrow : {"0", "1"}) for (const char* family : {"quad_validity_", "accumulated_validity_"})
                 full_and_clipped((std::string(family) + narrow).c_str());
-            for (const char* narrow : {"0", "1"}) for (const char* mode : {"quad", "odd", "empty"})
-                for (const char* family : {"alias_guard_", "alias_first_"})
-                    full_and_clipped((std::string(family) + narrow + "_" + mode).c_str());
             for (const char* narrow : {"0", "1"}) for (const char* half : {"0", "1"})
                 full_and_clipped((std::string("joined_validity_") + narrow + "_" + half).c_str());
             for (const char* narrow : {"0", "1"}) for (const char* kind : {"sgpr", "vcc", "compact"})
@@ -1047,6 +1092,8 @@ int main() {
                 for (const char* narrow : {"0", "1"}) for (const char* mode : {"full", "odd", "empty"})
                     for (const char* kind : {"buffer_extremum_", "typed_extremum_"})
                         full_and_clipped((std::string(kind) + op + "_" + narrow + "_" + mode).c_str());
+            for (const char* narrow : {"0", "1"}) for (const char* limit : {"0", "1", "3", "8"})
+                full_and_clipped((std::string("retiring_loop_") + narrow + "_" + limit).c_str());
             for (const char* narrow : {"0", "1"}) for (const char* empty : {"0", "1"})
                 full_and_clipped((std::string("remaining_mask_") + narrow + "_" + empty).c_str());
             for (const char* mode : {"0", "1", "2", "3"})

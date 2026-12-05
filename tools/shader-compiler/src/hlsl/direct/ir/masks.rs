@@ -16,6 +16,17 @@ impl Body {
         self.mask_zero(parent, child, false_flag, true_word, &mut HashMap::new(), &mut 1024)
     }
 
+    // Both operands of an integer AND can be nonzero in different bits. The
+    // logical intersection rule applies when a true operand has bit zero set.
+    fn single_bit(&self, value: Value, one: Value) -> bool {
+        let value = self.resolve(value);
+        let Value::Result(id) = value else { return value == one || value == self.zero };
+        let (op, ty) = &self.insts[id as usize];
+        *ty == Some(self.flag)
+            || matches!(op, Instruction::Cast(Cast::ZExt, Value::Result(src), _) if self.insts[*src as usize].1 == Some(self.flag))
+            || matches!(op, Instruction::Binary(BinOp::And, a, b) if *a == one || *b == one)
+    }
+
     fn mask_zero(
         &self,
         parent: Value,
@@ -48,7 +59,12 @@ impl Body {
             let mut contains = |value| self.mask_zero(value, child, false_flag, true_word, memo, budget);
             match &self.insts[p as usize].0 {
                 Instruction::Binary(BinOp::Or, a, b) => contains(*a) || contains(*b),
-                Instruction::Binary(BinOp::And, a, b) => contains(*a) && contains(*b),
+                Instruction::Binary(BinOp::And, a, b)
+                    if self.insts[p as usize].1 == Some(self.flag)
+                        || self.single_bit(*a, true_word) && self.single_bit(*b, true_word) =>
+                {
+                    contains(*a) && contains(*b)
+                }
                 Instruction::Cast(Cast::ZExt | Cast::SExt, value, _) => contains(*value),
                 Instruction::Compare(Predicate::Ne, a, b) if *b == self.zero || *b == false_flag => contains(*a),
                 Instruction::Compare(Predicate::Ne, a, b) if *a == self.zero || *a == false_flag => contains(*b),

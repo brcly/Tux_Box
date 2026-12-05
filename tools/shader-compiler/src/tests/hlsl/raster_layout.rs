@@ -75,6 +75,29 @@ fn physical_backward_joins_can_precede_a_real_loop() {
 }
 
 #[test]
+fn a_jump_into_the_back_edge_keeps_its_unconditional_destination() {
+    let mut code = decode(&[0xbf850002, 0xbe80038b, 0xbf850001, 0xbf82fffd, 0xbf810000]);
+    normalize_latches(&mut code);
+    assert_eq!(code[3].mnemonic, "s_branch");
+    assert_eq!(target(&code, &code[3]), Some(1));
+}
+
+#[test]
+fn a_remaining_mask_skip_jumps_directly_to_its_empty_exit() {
+    // Branch over the exit jump when s[0:1] still has lanes. The empty
+    // path may pass through alignment and another jump before the restore.
+    let original = decode(&[
+        0x8a807e00, 0xbf850001, 0xbf820002, 0xbe810397, 0xbf810000, 0xbf800000, 0xbf820000, 0xbefe0404, 0xbf810000,
+    ]);
+    let mut code = original.clone();
+    normalize_latches(&mut code);
+    assert_eq!(code[1].mnemonic, "s_cbranch_scc0");
+    assert_eq!(target(&code, &code[1]), Some(7));
+    assert_eq!(code[2].mnemonic, "s_nop");
+    assert_eq!(code[3].raw, original[3].raw);
+}
+
+#[test]
 fn split_loop_latches_keep_their_exact_destinations() {
     for (test, inverse) in [(4, 5), (5, 4), (6, 7), (7, 6), (8, 9), (9, 8)] {
         for padding in [false, true] {

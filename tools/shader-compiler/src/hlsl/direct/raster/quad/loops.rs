@@ -18,7 +18,7 @@ pub(in super::super) struct Frame {
     scope: Option<branch::Scope>,
     local_scalars: BTreeSet<Reg>,
     entry: Option<Mask>,
-    start: usize,
+    pub(in super::super) start: usize,
     rounds: Reg,
     driver: Option<u8>,
     driver_coverage: Vec<bool>,
@@ -176,6 +176,20 @@ pub(in super::super) fn latches(code: &[Insn]) -> BTreeMap<usize, usize> {
         .collect()
 }
 
+/// A loop's trip-limit edge may mark a VGPR before both exits restore
+/// coverage. The mask analysis separately checks the bounds of that write.
+pub(in super::super) fn retirement_join(code: &[Insn], latch: usize, target: usize, narrow: bool) -> bool {
+    target > latch
+        && code[target].mnemonic == if narrow { "s_mov_b32" } else { "s_mov_b64" }
+        && code[target].dst == [Opnd::ExecLo]
+        && matches!(code[target].src.as_slice(), [Opnd::Sgpr(_)])
+        && code[latch + 1..target].iter().all(|op| {
+            op.mnemonic == "s_nop"
+                || op.mnemonic == "v_mov_b32" && op.enc == Enc::Vop1 && op.op == 1
+                || op.mnemonic == "s_branch" && op.aux.imm >= 0 && branch::target(code, op).is_ok_and(|to| to <= target)
+        })
+}
+
 fn loop_predecessors(code: &[Insn], head: usize, latch: usize) -> Option<Vec<Vec<usize>>> {
     let mut predecessors = vec![Vec::new(); latch - head + 1];
     for at in head..latch {
@@ -213,6 +227,15 @@ fn mask_backedge(
         }
         let ins = &code[at];
         if (0..words).any(|k| crate::rdna2::clobbers_scalar(ins, base + k)) {
+            // Removing lanes preserves the register's type only if its old
+            // value was itself a mask on every path into the subtraction.
+            if ins.mnemonic == if narrow { "s_andn2_b32" } else { "s_andn2_b64" }
+                && ins.dst == [Opnd::Sgpr(base)]
+                && ins.src == [Opnd::Sgpr(base), Opnd::ExecLo]
+            {
+                pending.extend(&predecessors[at - head]);
+                continue;
+            }
             let mov = if narrow { "s_mov_b32" } else { "s_mov_b64" };
             let save = if narrow { "s_and_saveexec_b32" } else { "s_and_saveexec_b64" };
             let mask = ins.dst == [Opnd::Sgpr(base)]
@@ -331,11 +354,12 @@ impl QuadExec {
             let scalar = matches!(ins.dst.as_slice(), [Opnd::Sgpr(_)]) && super::super::alu::scalar_word_alu(ins);
             let scalar_compare = ins.enc == Enc::Sopc && ins.mnemonic.starts_with("s_cmp_");
             let scalar_load = ins.enc == Enc::Smem
-                && (8..=12).contains(&ins.op)
-                && matches!(
-                    l.em.res.get(&(l.current + i)).map(Vec::as_slice),
-                    Some([Res::Cb(_) | Res::Raw(_, false) | Res::Buf(_, false)])
-                );
+                && (ins.op <= 4
+                    || (8..=12).contains(&ins.op)
+                        && matches!(
+                            l.em.res.get(&(l.current + i)).map(Vec::as_slice),
+                            Some([Res::Cb(_) | Res::Raw(_, false) | Res::Buf(_, false)])
+                        ));
             if let [Opnd::Sgpr(dst)] = ins.dst.as_slice() {
                 let width = if ins.enc == Enc::Smem {
                     1 << (ins.op % 8)
@@ -374,7 +398,12 @@ impl QuadExec {
             );
             let internal = (branch::conditional(ins)
                 || matches!(ins.mnemonic.as_str(), "s_cbranch_execnz" | "s_cbranch_execz"))
-                && branch::target(&l.em.insns, ins).is_ok_and(|target| target > l.current && target <= latch + 1);
+                && branch::target(&l.em.insns, ins).is_ok_and(|target| {
+                    target > l.current
+                        && (target <= latch + 1
+                            || ins.mnemonic == "s_cbranch_scc0"
+                                && retirement_join(&l.em.insns, latch, target, self.narrow))
+                });
             let forward_jump = ins.mnemonic == "s_branch"
                 && ins.aux.imm >= 0
                 && branch::target(&l.em.insns, ins).is_ok_and(|target| target <= latch);

@@ -254,7 +254,7 @@ impl QuadExec {
                 }
             }
         }
-        let mut phi = |a, b| l.body.merge_value(join, l.dx.t.i32, [(taken, a), (other, b)]);
+        let phi = |l: &mut Lowering, a, b| l.body.merge_value(join, l.dx.t.i32, [(taken, a), (other, b)]);
         self.survivor_restore = None;
         let incoming_definitions = self.definitions.clone();
         let mut joined_definitions = definitions::Snapshots::new();
@@ -276,11 +276,20 @@ impl QuadExec {
             let uniform = if a.uniform == b.uniform {
                 a.uniform
             } else if wave_uniform {
-                a.uniform.zip(b.uniform).map(|(x, y)| phi(x, y))
+                a.uniform.zip(b.uniform).map(|(x, y)| phi(l, x, y))
             } else {
                 None
             };
-            let bit = phi(a.bit, b.bit);
+            let bit = phi(l, a.bit, b.bit);
+            // A wave-uniform branch takes the same edge for every quad lane.
+            // WQM of the incoming source on that edge is the joined mask.
+            if wave_uniform
+                && a.bit != b.bit
+                && let (Some(&left), Some(&right)) = (l.body.quad_masks.get(&a.bit), l.body.quad_masks.get(&b.bit))
+            {
+                let source = phi(l, left, right);
+                l.body.quad_masks.insert(bit, source);
+            }
             if let Some(known) = definitions::joined_snapshot(&incoming_definitions, &skipped.definitions, a.bit, b.bit)
             {
                 definitions::add_snapshot(&mut joined_definitions, bit, known);
@@ -290,7 +299,7 @@ impl QuadExec {
                 && let Some(&(other_base, right)) = skipped.relative_conditions.get(&b.bit)
                 && base == other_base
             {
-                joined_conditions.push((bit, (base, phi(left, right))));
+                joined_conditions.push((bit, (base, phi(l, left, right))));
             }
             Mask { lanes, bit, uniform }
         };
@@ -739,9 +748,11 @@ impl QuadExec {
             && ins.aux.sdwa.is_none()
             && let ([Opnd::Sgpr(dst)], [Opnd::Vgpr(src)]) = (ins.dst.as_slice(), ins.src.as_slice())
         {
-            if !guarded
-                && !matches!(self.exec.lanes, Lanes::All | Lanes::Coverage | Lanes::Survivors | Lanes::SurvivorQuads)
-            {
+            // A selected mask can still include every covered pixel. This
+            // proves the election has a participant even if helper bits vary.
+            let one = l.dx.i32(1);
+            let all_covered = self.exec.uniform.is_some_and(|value| l.body.same_value(value, one));
+            if !guarded && !self.nonempty() && !all_covered {
                 return Err(format!("direct: first lane needs nonempty pixel coverage at {:#x}", ins.offset));
             }
             l.check_raster_operand(&Opnd::Vgpr(*src), initialized)?;
@@ -1098,7 +1109,7 @@ impl QuadExec {
     /// FI=1, all rows and banks enabled. Every lane issues the quad read in
     /// the same straight-line DXIL block, including uncovered neighbors.
     pub(super) fn exchange(
-        &self,
+        &mut self,
         l: &mut Lowering,
         block: usize,
         ins: &Insn,
@@ -1138,7 +1149,13 @@ impl QuadExec {
             return Err("direct: raster DPP exchange needs an unmasked FI=1 axis move".into());
         };
         let dest = l.reg(&ins.dst[0])?;
+        // Every participating source lane of a complete quad holds the same
+        // broadcast. Capture it before an in-place exchange versions the VGPR.
+        let broadcast = if whole && let Opnd::Vgpr(n) = ins.src[0] { self.scalar_value(l, block, n) } else { None };
         l.write_vector(block, &ins.dst[0], value)?;
+        if let (Reg::V(n), Some(scalar)) = (dest, broadcast) {
+            self.broadcasts.insert(n, (l.body.read(dest, block), self.exec, scalar));
+        }
         initialized.insert(dest, Defined::Word);
         Ok(())
     }

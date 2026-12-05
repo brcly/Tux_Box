@@ -91,6 +91,7 @@ pub(super) struct State {
 
 pub(super) struct Scope {
     start: usize,
+    writes_from: usize,
     pub target: usize,
     after: usize,
     other_arm: State,
@@ -153,6 +154,7 @@ impl Scope {
         (
             Self {
                 start: l.current,
+                writes_from: l.current + 1,
                 target,
                 after,
                 other_arm: state.clone(),
@@ -182,17 +184,23 @@ impl Scope {
         state: &State,
         target: usize,
         condition: Value,
+        loop_head: Option<usize>,
     ) -> (Self, usize) {
         let (mut scope, inside) = Self::guard_quads(l, block, state, target, condition);
         // Empty remaining lanes do not imply empty incoming EXEC: the last
         // retired lanes may still be active on the skipped edge.
         scope.keep_vectors = false;
+        if let Some(head) = loop_head {
+            // Other quads may execute the beginning of the loop again after
+            // this quad exits. Those scalar writes cannot escape either.
+            scope.writes_from = head;
+        }
         (scope, inside)
     }
 
     fn scalar_writes(&self, l: &Lowering, end: usize) -> BTreeSet<Reg> {
         let mut written = BTreeSet::new();
-        for at in arm_instructions(&l.em.insns, self.start + 1, end) {
+        for at in arm_instructions(&l.em.insns, self.writes_from, end) {
             let ins = &l.em.insns[at];
             written.extend(alu::carry_writes(ins, crate::meta::pixel_wave32(&l.em.ex.fssm)));
             if let Some(Opnd::Sgpr(n)) = ins.dst.first() {
@@ -227,7 +235,7 @@ impl Scope {
 
     pub fn close_resource_arm(self, l: &mut Lowering, block: usize, state: &mut State) -> Result<usize, String> {
         let mut writes = self.scalar_writes(l, self.target);
-        for at in arm_instructions(&l.em.insns, self.start + 1, self.target) {
+        for at in arm_instructions(&l.em.insns, self.writes_from, self.target) {
             let ins = &l.em.insns[at];
             if alu::writes_vcc(ins) {
                 writes.extend([Reg::VccLo, Reg::VccHi]);
@@ -256,6 +264,7 @@ impl Scope {
         l.body.add_edge(block, after);
         Self {
             start: l.current,
+            writes_from: l.current + 1,
             target,
             after,
             other_arm: state.clone(),

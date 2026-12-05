@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Draw a fullscreen triangle with directly translated RDNA2 vertex and pixel programs."""
 import argparse
+import itertools
 import json
 import re
 from pathlib import Path
@@ -401,6 +402,80 @@ def rotated_predicate_loop_program(wave32=False, empty=False, escape=False, wide
                    [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x102, wave32=wave32)
 
 
+def retiring_loop_program(wave32=False, limit=3, sampled=False):
+    mov = 0x300 if wave32 else 0x400
+    code = [0xbea8007e | mov, 0xbefe097e if wave32 else 0xbefe0a7e,
+            0x7e0c0f02, 0x36140c87, 0x7e100280, 0x7e120280, 0x7e160280,
+            0xbea0007e | mov, 0xbe9e0380]
+    if sampled:
+        code += list(SAMPLER_PIXEL_CODE[:SAMPLER_PIXEL_CODE.index(0xf09c0108)])
+    if limit == 1:
+        code += [0x7e140281]  # Every lane finishes on the first trip.
+    elif limit == 8:
+        code += [0x4a141481]  # Lanes finish on trips 1 through 8.
+    # The first iteration bypasses the copies that commit a survivor's last result.
+    padding = [0xbf800000] if wave32 else []
+    code += [0xbf820002 + len(padding), *padding, 0x877e2022 if wave32 else 0x87fe2022, 0x7e100309]
+    head = len(code)
+    code += [0x811e811e, 0xbf02001e | ((128 + limit) << 8), 0xbf850000]
+    if sampled:
+        # Add the LOD-zero sample to the last value committed by this lane.
+        code += [0xf09c0108, 0x00a10704, 0xbf8c3f70, 0x06120f08]
+    else:
+        code += [0x4a121081]
+    code += [0xbea2007e | mov, 0x7da4141e, 0x7e16021e, 0x8a207e20 if wave32 else 0x8aa07e20]
+    code += [0xbf850000 | ((head - 2 - len(code) - 1) & 0xffff)]
+    join = len(code)
+    code += [0xbefe0028 | mov, 0xf800180f, 0x080b0908, 0xbf810000]
+    code[head + 2] |= len(code) - (head + 3)
+    code += [0x7e1602c1, 0xbf820000 | ((join - len(code) - 2) & 0xffff), 0xbf810000]
+    resources = dict(user=SAMPLER_PIXEL_USER, used=SAMPLER_PIXEL_USED, bindings=SAMPLER_PIXEL_RESOURCES) if sampled else {}
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x102, wave32=wave32, **resources)
+
+
+def check_retiring_loops(trial, clipped, sampled):
+    suffix = "_clipped.bin" if clipped else "_full.bin"
+    words = 0
+    for narrow in (0, 1):
+        for limit in ((3,) if sampled else (0, 1, 3, 8)):
+            name = f"{'sample_' if sampled else ''}retiring_loop_{narrow}_{limit}"
+            actual = (trial / (name + suffix)).read_bytes()
+            reference = (trial / (name + "_reference" + suffix)).read_bytes()
+            expected = bytearray()
+            for y in range(16):
+                for x in range(16):
+                    if clipped and not (3 <= x < 11 and 3 <= y < 11):
+                        expected.extend(struct.pack("<4I", 17, 29, 43, 71))
+                        continue
+                    goal = 1 if limit == 1 else (x & 7) + int(limit == 8)
+                    prior, current, flag = (goal - 1, goal, goal) if 1 <= goal <= limit else (limit, limit, 0xffffffff)
+                    if sampled:
+                        expected.extend(struct.pack("<ffIf", 1.5 * prior, 1.5 * current, flag, 1.5 * prior))
+                    else:
+                        expected.extend(struct.pack("<4I", prior, current, flag, prior))
+            if actual != reference or actual != expected:
+                raise ValueError(f"{name}{suffix} early exit or trip-limit value differs from CPU or DXC")
+            words += 2 * len(actual) // 4
+    return words
+
+
+def descriptor_retirement_program(wave32=False):
+    # Fetch the texture descriptor each trip. Each column samples once, on
+    # the trip on which its lanes leave the loop.
+    mov = 0x0300 if wave32 else 0x0400
+    code = [*SAMPLER_PIXEL_CODE[:2], *SAMPLER_PIXEL_CODE[4:14], 0xbea8007e | mov,
+            0x7e0c0f02, 0x360c0c87, 0x7e100280, 0x7e120280, 0xbe9c007e | mov, 0xbe9e0380]
+    head = len(code)
+    code += [0xbefe001c | mov, 0x7d840c1e, 0xbe9a3c6a if wave32 else 0xbe9a246a,
+             *SAMPLER_PIXEL_CODE[2:4], 0xbf8cc07f, *SAMPLER_PIXEL_CODE[14:17],
+             0x7e100307, 0x7e12021e, 0x801e811e, 0x8a1c7e1c if wave32 else 0x8a9c7e1c, 0xbefe001c | mov]
+    code += [0xbf850000 | ((head - len(code) - 1) & 0xffff), 0xbefe0028 | mov, 0xf800180f, 0x09080908, 0xbf810000]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)], [("SV_Target", 0, 64, 1, 0, 15, 0)],
+                   enabled=0x102, wave32=wave32, user=SAMPLER_PIXEL_USER, used=SAMPLER_PIXEL_USED,
+                   bindings=SAMPLER_PIXEL_RESOURCES)
+
+
 def remaining_mask_loop_program(wave32=False, empty=False, escape=False, widen=False, undefined_driver=False):
     mov = 0x0300 if wave32 else 0x0400
     code = [0xbea8007e | mov, 0xbefe097e if wave32 else 0xbefe0a7e,
@@ -752,9 +827,10 @@ PAIR_SHIFTS = tuple((f"pair_shift_{op}_{int(narrow)}_{bias}_{mode}", op, narrow,
 def lane_waterfall_program(kind="numeric", wave32=False, mode="full", counter=False, escape=False, cross=False, implicit=False, counterk=False, vcc_carry=False, escape_read=False, changed_coords=False, partial_coords=False, stale_driver=False):
     mov = 0x300 if wave32 else 0x400
     nested = kind == "heapimplicit" and mode == "full"
+    joined = mode in ("joined", "mixed")
     code = [0xbea8007e | mov, 0xbefe097e if wave32 else 0xbefe0a7e]
     if kind in ("heap", "heapimplicit"):
-        code += [0xbe980309, 0xbe990380, *SAMPLER_PIXEL_CODE[4:10 if partial_coords or nested else 14]]
+        code += [0xbe980309, 0xbe990380, *SAMPLER_PIXEL_CODE[4:10 if partial_coords or nested or joined else 14]]
     elif kind == "implicit":
         code += [0xbe980309, 0xbe990380, *SAMPLER_PIXEL_CODE[4:10]]
     elif kind == "sample":
@@ -762,6 +838,15 @@ def lane_waterfall_program(kind="numeric", wave32=False, mode="full", counter=Fa
     elif kind == "cbv":
         code += list(PIXEL_CODE[:5])
     code += [0x7e0c0f02, 0x360c0c81 if kind in ("heap", "heapimplicit") else 0x360c0c83, 0x7e10028b, 0xbe9e0380, 0xbeaa007e | mov]
+    if joined:
+        # A root constant selects an X or Y strip. Define UVs on the joined
+        # mask before narrowing to odd rows. The negative case omits WQM on Y.
+        wqm = 0xbefe097e if wave32 else 0xbefe0a7e
+        code += [0xbf068008, 0xbf850005, 0x7e0e0f02, 0x360e0e84, 0x7daa0e80, wqm, 0xbf820004, 0x7e0e0f03]
+        if mode == "joined":
+            code += [0x360e0e84, 0x7daa0e80, wqm]
+        else:
+            code += [0x360e0e81, 0x7d8a0e80, 0x877e6a7e if wave32 else 0x87fe6a7e]
     if nested or kind == "implicit" and mode == "odd":
         # Coordinates first exist in the selected whole quads, including helpers.
         code += [0x7e0e0f02, 0x360e0e90, 0x7da40e80,
@@ -769,7 +854,7 @@ def lane_waterfall_program(kind="numeric", wave32=False, mode="full", counter=Fa
     if kind in ("implicit", "heapimplicit") and not partial_coords:
         code += [0x7e080302, 0x7e0a02f0]
     if mode != "full":
-        code += [0x7e0e0f02, 0x360e0e80 if mode == "empty" else 0x360e0e81, 0x7daa0e80, 0xbf880000]
+        code += [0x7e0e0f03 if joined else 0x7e0e0f02, 0x360e0e80 if mode == "empty" else 0x360e0e81, 0x7daa0e80, 0xbf880000]
         skip = len(code) - 1
     if partial_coords:
         code += [0x7e080302, 0x7e0a02f0]
@@ -839,7 +924,7 @@ def lane_waterfall_program(kind="numeric", wave32=False, mode="full", counter=Fa
 
 LANE_WATERFALLS = tuple((f"{'sample_heap_' if kind in ('heap', 'heapimplicit') else 'sample_' if kind in ('sample', 'implicit') else ''}waterfall_lane_{kind}_{int(narrow)}_{mode}", kind, narrow, mode)
                         for kind in ("numeric", "cbv", "sample", "heap", "reset", "implicit", "heapimplicit") for narrow in (False, True)
-                        for mode in ("full", "odd", "empty"))
+                        for mode in (("full", "odd", "empty", "joined") if kind == "heapimplicit" else ("full", "odd", "empty")))
 
 
 def private_sampler_layout_program(looped=False):
@@ -973,6 +1058,56 @@ def nested_partial_program(wave32=False, bad_word=False, bad_high=False):
                    [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x102, wave32=wave32)
 
 
+def scheduled_kill_program(wave32=False, empty=False):
+    # The selected lanes write v7 before their removal. A surviving neighbor
+    # can read that value after the shader restores whole-quad execution.
+    mov = 0x300 if wave32 else 0x400
+    wqm = 0x900 if wave32 else 0xa00
+    and_mask = 0x877e0000 if wave32 else 0x87fe0000
+    parity = (0x7e0c0280,) if empty else (0x7e0c0f02, 0x360c0c81)
+    code = (0xbe84007e | mov, 0xbefe007e | wqm, *parity, 0x7e0e028b, 0xbe80007e | mov,
+            0x7da40c80, 0x7e0e0297, 0x8a047e04 if wave32 else 0x8a847e04, 0xbf840008,
+            0xbe8a0004 | wqm, and_mask | 0x0a00, 0x7e0802fa, 0xff0cb107, and_mask | 0x047e,
+            0xf800180f, 0x04040404, 0xbf810000, 0xbefe0004 | mov, 0xf8001890, 0, 0xbf810000)
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x102, wave32=wave32)
+
+
+def guarded_discard_program(wave32=False, mode="mixed", side_effect=False):
+    # Empty EXEC skips the subtraction. Both surviving paths restore the
+    # saved quad mask before exporting the surviving lane values.
+    mov = 0x300 if wave32 else 0x400
+    wqm = 0x900 if wave32 else 0xa00
+    and_exec = 0x877e0000 if wave32 else 0x87fe0000
+    predicate = {"none": 0x7e0c0281, "all": 0x7e0c0280, "mixed": 0x360c0c81, "shared": 0x360c0c81}[mode]
+    # A separate uniform edge enters the same subtraction with all lanes selected.
+    shared = (0xbf068008, 0xbf850003) if mode == "shared" else ()
+    code = [0xbe84007e | mov, 0xbefe007e | wqm, 0xbe80007e | mov,
+            0x7e100297, 0x7e12029f, 0x7e1402af, 0x7e0c0f02, predicate, *shared,
+            0x7da40c80, 0xbf890001, 0xbf820005,
+            0x8a047e04 if wave32 else 0x8a847e04, 0xbf84000d,
+            0xbe8e0004 | wqm, and_exec | 0x0e7e, 0xbf820002,
+            (0xbe840080 | mov) if side_effect else 0xbf820001, 0xbf800000,
+            0xbe8e0004 | wqm, and_exec | 0x0e00, and_exec | 0x047e,
+            0xf800000f, 0x0a090806, 0xf800181f, 0x0608090a, 0xbf810000,
+            0xbefe0004 | mov, 0xf8001890, 0, 0xbf810000]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", k, 64, 1, k, 15, 0) for k in range(2)], enabled=0x102, wave32=wave32,
+                   user=[[0, 0, 1, 500, 8]], used=[[2, 0, 500, 0, 0x804]], bindings=[[2, 0, 500, 500]])
+
+
+def scheduled_retire_program(wave32=False, empty=False):
+    mov = 0x300 if wave32 else 0x400
+    parity = 0x360c0c80 if empty else 0x360c0c81
+    code = (0xbea8007e | mov, 0xbefe097e if wave32 else 0xbefe0a7e,
+            0xbe8e007e | mov, 0x7e0c0f02, parity, 0x7e10028b,
+            0x7da40c80, 0x7e100297, 0x8a0e7e0e if wave32 else 0x8a8e7e0e,
+            0xbf840002, 0xbefe000e | mov, 0x7e10029f,
+            0xbefe0028 | mov, 0xf800180f, 0x08080808, 0xbf810000)
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x102, wave32=wave32)
+
+
 def alias_guard_program(wave32=False, mode="quad", borrowed=False, escape=False, clobber=False, firstlane=False):
     mov = 0x300 if wave32 else 0x400
     mask = {"quad": 4, "odd": 1, "empty": 0}[mode]
@@ -989,6 +1124,8 @@ def alias_guard_program(wave32=False, mode="quad", borrowed=False, escape=False,
     skip = len(code) - 1
     if clobber:
         code += [0xbe950382]
+    # Write the mask immediately below s20, using the guest comparison width.
+    code += [0xd4010000 | (19 if wave32 else 18), 0x00020c80]
     code += [0xbefe0014 | mov]
     code += [0x7e120297, 0x7e380509, 0x7e10021c] if firstlane else [0x7e100297]
     code += [0xbe9e039f]
@@ -1685,6 +1822,55 @@ def descriptor_loop_program(wave32=False, clobber_high=False):
                    user=SAMPLER_PIXEL_USER, used=SAMPLER_PIXEL_USED, bindings=SAMPLER_PIXEL_RESOURCES)
 
 
+def quad_sum_branch_program(wave32=False, helpers=False):
+    # Compare the sum of the four lane flags to zero. A helper count agrees
+    # within a quad but different quads in the same guest wave can disagree.
+    mov = 0x0300 if wave32 else 0x0400
+    flags = ([0x890a147e if wave32 else 0x8a8a147e, 0xd5010004, 0x00290280]
+             if helpers else [0x7e080208])  # v4 = helper flag or root constant
+    code = [0xbe94007e | mov, 0xbefe097e if wave32 else 0xbefe0a7e, *flags,
+            0x7e0e02fa, 0xff0cb104, 0x4a100f04, 0x7e1a02fa, 0xff0c4e08,
+            0x4c0c1a80, 0x7d8a0d08,
+            0x080c04ff, 0x40a00000, 0xbf870008,
+            0x7e1002fa, 0xff0cb106, 0x06100d08,
+            0x7e1202fa, 0xff0c4e08, 0x06101308, 0x7c021080, 0xbf820002,
+            0x7c020c80, 0xbf800000, 0xd5010007, 0x01a92e8b,
+            0xbefe0014 | mov, 0xf800180f, 0x07070707, 0xbf810000]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)],
+                   [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x102, wave32=wave32,
+                   user=[[0, 0, 1, 500, 8]], used=[[2, 0, 500, 0, 0x804]], bindings=[[2, 0, 500, 500]])
+
+
+def check_quad_sum_branch(trial, name):
+    words = 0
+    for clipped in (False, True):
+        suffix = "_clipped.bin" if clipped else "_full.bin"
+        actual = (trial / (name + suffix)).read_bytes()
+        reference = (trial / (name + "_reference" + suffix)).read_bytes()
+        # On full draws the root constant selects the pixel's own sign. On
+        # clipped draws a pair of columns centered on 5 contributes a zero sum.
+        expected = [((23 if x < (4 if clipped else 5) else 11),) * 4
+                    if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71)
+                    for y in range(16) for x in range(16)]
+        if actual != reference or list(struct.iter_unpack("<4I", actual)) != expected:
+            raise ValueError(f"{name}{suffix} quad-sum branch differs from CPU or DXC")
+        words += 2 * len(actual) // 4
+    return words
+
+
+QUAD_SUM_REFERENCE = """cbuffer Choice : register(b500) { uint own; }
+uint4 main(float4 p : SV_Position) : SV_Target {
+    float v = 5.0 - p.x;
+    if (!own) {
+        v += QuadReadAcrossX(v);
+        v += QuadReadAcrossY(v);
+    }
+    uint selected = v > 0.0 ? 23 : 11;
+    return selected.xxxx;
+}
+"""
+
+
 def scalar_vcc_scratch_program(wave32=False, high=False, after_compare=False, predicate=False):
     mov = 0x0300 if wave32 else 0x0400
     source = 107 if high else 106
@@ -2080,25 +2266,96 @@ def guarded_coverage_kill_program(wave32=False, empty=False, twice=False, invali
                    user=[[3, 0, 1, 5, 8]], used=[[0x302, 0, 5, 0, 0x804]], bindings=[[2, 1, 5, 5]])
 
 
-def uniform_subset_kill_program(comparison_source=0x7e120c08, write=0x7e140297, expand=True):
+def uniform_subset_kill_program(comparison_source=0x7e120c08, write=0x7e140297, expand=True, low_result=False, wave32=False):
     # A uniform float decides whether every selected lane survives or
     # every selected lane is removed. The complement keeps its old color.
-    code = [0xbe820397, 0xbe84047e, 0x7e0c0f02, 0x360c0c81, comparison_source, 0x7e14028b,
-            0x7d8a0c80, 0xbe80246a, 0xbf880000, 0x7c0a1280, 0x87ea6a7e, 0xbf870000,
-            0x8a847e04, 0xbf840000]
+    mov = 0x0300 if wave32 else 0x0400
+    width = 0 if wave32 else 0x800000
+    result = 1 if low_result else 10
+    code = [0xbe820397, 0xbe84007e | mov, 0x7e0c0f02, 0x360c0c81, comparison_source, 0x7e00028b | result << 17,
+            0x7d8a0c80, 0xbe803c6a if wave32 else 0xbe80246a, 0xbf880000, 0x7c0a1280, 0x876a6a7e | width, 0xbf870000,
+            0x8a047e04 | width, 0xbf840000]
+    wqm = 0xbe820904 if wave32 else 0xbe820a04
     if expand:
-        code.append(0xbe820a04)
-    code.append(0x87fe027e if expand else 0x87fe047e)
+        code.append(wqm)
+    code.append((0x877e027e if expand else 0x877e047e) | width)
     code[11] |= len(code) - 12
-    code.append(write)
+    code.append(0x7e020297 if low_result else write)
     code[8] |= len(code) - 9
     if expand:
-        code.append(0xbe820a04)
-    code.extend((0x87fe0200 if expand else 0x87fe0400, 0x87fe047e, 0xf800180f, 0x0a0a0a0a, 0xbf810000))
+        code.append(wqm)
+    code.extend(((0x877e0200 if expand else 0x877e0400) | width, 0x877e047e | width,
+                 0xf800180f, result * 0x01010101, 0xbf810000))
     code[13] |= len(code) - 14
-    code.extend((0xbefe0404, 0xf8001890, 0, 0xbf810000))
-    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)], [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x102,
+    code.extend((0xbefe0004 | mov, 0xf8001890, 0, 0xbf810000))
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)], [("SV_Target", 0, 64, 1, 0, 15, 0)], enabled=0x102, wave32=wave32,
         user=[[0, 0, 1, 500, 8]], used=[[2, 0, 500, 0, 0x804]], bindings=[[2, 0, 500, 500]])
+
+
+def selected_first_lane_program(wave32=False, may_be_empty=False):
+    # Coverage and WQM each contain every covered pixel. Choosing either can
+    # change helper bits, but the first active lane sees the same broadcast.
+    mov = 0x0300 if wave32 else 0x0400
+    sources = 0x807e if may_be_empty else 0x147e
+    code = (0xbe94007e | mov, 0xbefe097e if wave32 else 0xbefe0a7e, 0xbf078008,
+            (0x85160000 if wave32 else 0x85960000) | sources, 0xbefe0016 | mov, 0x7e120208,
+            0x7e180509, 0xbefe0014 | mov, 0x7e10020c, 0xf800180f, 0x08080808, 0xbf810000)
+    return program(0, code, [], [("SV_Target", 0, 64, 1, 0, 15, 0)], wave32=wave32,
+                   user=[[0, 0, 1, 500, 8]], used=[[2, 0, 500, 0, 0x804]], bindings=[[2, 0, 500, 500]])
+
+
+def relative_vote_program(wave32=False, equal=False):
+    # A draw constant selects coverage or an empty EXEC. The scalar write in
+    # the zero-VCC arm remains observable after the original EXEC is restored.
+    mov = 0x0300 if wave32 else 0x0400
+    code = (0xbe94007e | mov, 0xbf078008, 0x8516807e if wave32 else 0x8596807e,
+            0xbefe0016 | mov, 0xd4c20018, 0x00010208 if equal else 0x00010408,
+            0x8a6a187e if wave32 else 0x8aea187e, 0xbe8a0387, 0xbf870001, 0xbe8a038b,
+            0xbefe0014 | mov, 0x7e10020a, 0xf800180f, 0x08080808, 0xbf810000)
+    return program(0, code, [], [("SV_Target", 0, 64, 1, 0, 15, 0)], wave32=wave32,
+                   user=[[0, 0, 1, 500, 8]], used=[[2, 0, 500, 0, 0x804]], bindings=[[2, 0, 500, 500]])
+
+
+QUAD_SIGN_INPUTS = (0x00000000, 0x80000000, 0x00000001, 0x00800000, 0xbf800000, 0x7f7fffff, 0x7f800000, 0x7fc00001)
+
+
+def quad_sign_program(bits, wave32=False, varying=False, expose_scratch=False, survivors=False, keep_denorm_inputs=False):
+    # One arm tests the sum across a quad, the other tests its source directly.
+    # The wave chooses the arm using a separate, position-dependent predicate.
+    mov = 0x300 if wave32 else 0x400
+    code = [0xbe94007e | mov]
+    if keep_denorm_inputs:
+        code.append(0xbfa50001)  # Preserve FP32 input denormals and flush output denormals.
+    if survivors:
+        # Remove even columns, then expand the remaining coverage to whole quads.
+        code += [0x7e100f02, 0x36101081, 0x7da41080, 0x8a147e14 if wave32 else 0x8a947e14, 0xbf840000]
+    code += [0xbefe0914 if wave32 else 0xbefe0a14, 0x7e100f02, 0x36101081, 0x36101008, 0x7d8a1080]
+    code += [0x7e0c0302] if varying else [0x7e0c02ff, bits]
+    code += [0x7e12029f, 0xbf870008, 0x7e1202fa, 0xff0cb106, 0x06120d09, 0x7e1402fa, 0xff0c4e09,
+             0x06121509, 0x7c021280, 0xbf820001, 0x7c020c80,
+             0xd5010007, 0x01a92e8b, 0xbefe0314 if wave32 else 0xbefe0414,
+             0xf800180f, 0x09070707 if expose_scratch else 0x07070707, 0xbf810000]
+    if survivors:
+        at = code.index(0xbf840000)
+        code[at] |= len(code) - at - 1
+        code += [0xbefe0014 | mov, 0xf8001890, 0, 0xbf810000]
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)], [("SV_Target", 0, 64, 1, 0, 15, 0)],
+                   enabled=0x102, wave32=wave32, user=[[0, 0, 1, 500, 8]],
+                   used=[[2, 0, 500, 0, 0x804]], bindings=[[2, 0, 500, 500]])
+
+
+def same_first_lane_program(wave32=False, prior=0, varying=False):
+    # On the zero-VCC edge, every active lane supplies zero to the scalar read.
+    # The other edge keeps its incoming SGPR. Export both the SGPR and VCC.
+    code = (0xbe94037e if wave32 else 0xbe94047e, 0xbefe097e if wave32 else 0xbefe0a7e,
+            0xbe8a0380 | prior, 0x7e060f02, 0x36080681, 0x36080808, 0x7d8a0880, 0x7e0c0280,
+            0xbf870007, 0x7e220306, 0x060c0d11, 0x7c020c80, 0xd5010006, 0x01a98280,
+            0x7e140503 if varying else 0x7e140506, 0xbf800000,
+            0xd5010007, 0x01a92e8b, 0x7e10020a, 0xbefe0314 if wave32 else 0xbefe0414,
+            0xf800180f, 0x08030706, 0xbf810000)
+    return program(0, code, [("SV_Position", 0, 1, 3, 0, 15, 1)], [("SV_Target", 0, 64, 1, 0, 15, 0)],
+                   enabled=0x102, wave32=wave32, user=[[0, 0, 1, 500, 8]],
+                   used=[[2, 0, 500, 0, 0x804]], bindings=[[2, 0, 500, 500]])
 
 
 def flat_half_program(stage):
@@ -2557,6 +2814,9 @@ def programs(packed=False):
                 code = (*code[:-3], 0x7e040280, 0x7e060280, *code[-3:])  # only XY were loaded
             shaders[name] = program(0, code, [(*position[:-1], 1)], [target], enabled=0x102,
                                     user=PIXEL_USER, used=PIXEL_USED, bindings=PIXEL_RESOURCES)
+        for narrow in (False, True):
+            shaders[f"sample_retiring_loop_{int(narrow)}_3"] = retiring_loop_program(narrow, 3, sampled=True)
+            shaders[f"sample_descriptor_retirement_{int(narrow)}"] = descriptor_retirement_program(narrow)
         for looped in (False, True):
             shaders[f"sample_private_layout_{int(looped)}"] = private_sampler_layout_program(looped)
         for name, narrow, mode, nsa in ARRAY_COMPARISONS:
@@ -2876,6 +3136,13 @@ def programs(packed=False):
                      0xd54e0006, 0x04120aff, 0x12345678, 0x7e0e020a, 0x7e10020b, 0xf800180f, 0x04080706, 0xbf810000)
         shaders["shift_min"] = program(0, shift_min, [(*position[:-1], 1)], [target], enabled=0x102,
             user=[[0, 0, 1, 500, 8]], used=[[2, 0, 500, 0, 0x804]], bindings=[[2, 0, 500, 500]])
+        for narrow in (False, True):
+            for empty in (False, True):
+                shaders[f"scheduled_kill_{int(narrow)}_{int(empty)}"] = scheduled_kill_program(narrow, empty)
+                shaders[f"scheduled_retire_{int(narrow)}_{int(empty)}"] = scheduled_retire_program(narrow, empty)
+            for mode in ("none", "mixed", "all", "shared"):
+                shaders[f"guarded_discard_{int(narrow)}_{mode}"] = guarded_discard_program(narrow, mode)
+            shaders[f"quad_sum_branch_{int(narrow)}"] = quad_sum_branch_program(narrow)
         # Each failed equality narrows EXEC. All empty-mask branches share
         # the restore, so each column retains the value of its last live arm.
         cascade = (0x7e060f02, 0x36060683, 0x7e08028a, 0xbe8a047e, 0x7daa0680, 0xbf88000b,
@@ -2910,6 +3177,11 @@ def programs(packed=False):
                     0x7e0c0280, 0xbf870009, 0x7e0c0280, 0x7e0c02fa, 0xff0cb106,
                     0x7e2202fa, 0xff0c4e06, 0x060c0d11, 0x7c020c80, 0xd5010006, 0x01a98280,
                     0xd5010007, 0x01a92e8b, 0xbefe0414, 0xf800180f, 0x06030706, 0xbf810000)
+        for narrow in (False, True):
+            shaders[f"quad_sign_survivors_{int(narrow)}_3"] = quad_sign_program(QUAD_SIGN_INPUTS[3], narrow, survivors=True)
+            for index, bits in enumerate(QUAD_SIGN_INPUTS):
+                shaders[f"quad_sign_{int(narrow)}_{index}"] = quad_sign_program(bits, narrow)
+            shaders[f"same_first_lane_{int(narrow)}"] = same_first_lane_program(narrow)
         shaders["same_vcc_arm"] = program(0, same_arm, [(*position[:-1], 1)], [target], enabled=0x102,
             user=[[0, 0, 1, 500, 8]], used=[[2, 0, 500, 0, 0x804]], bindings=[[2, 0, 500, 500]])
         # Extract and insert fields in a position-dependent word; include a
@@ -3149,6 +3421,11 @@ def programs(packed=False):
         code.extend((0xbefe0404, 0xf8001890, 0, 0xbf810000))
         shaders["subset_kill"] = program(0, code, [(*position[:-1], 3)], [target], enabled=0x302)
         shaders["uniform_subset_kill"] = uniform_subset_kill_program()
+        for narrow in (False, True):
+            shaders[f"selected_first_lane_{int(narrow)}"] = selected_first_lane_program(narrow)
+            for equal in (False, True):
+                shaders[f"relative_vote_{int(narrow)}_{int(equal)}"] = relative_vote_program(narrow, equal)
+            shaders[f"uniform_subset_kill_low_{int(narrow)}"] = uniform_subset_kill_program(low_result=True, wave32=narrow)
         # The first arm replaces a uniform word with fragment X. Pixels in
         # the complementary mask still hold the original 23 in v9.
         alternate = (0xbe94047e, 0x7e0c0f02, 0x360c0c84, 0x7e120297, 0x7e10028b, 0x7daa0c80,
@@ -3257,6 +3534,9 @@ def programs(packed=False):
             shaders[name] = buffer_extremum_program(op, narrow, mode, typed=name.startswith("typed_"))
         for narrow in (False, True):
             shaders[f"subset_restore_{int(narrow)}"] = subset_restore_program(narrow)
+        for narrow in (False, True):
+            for limit in (0, 1, 3, 8):
+                shaders[f"retiring_loop_{int(narrow)}_{limit}"] = retiring_loop_program(narrow, limit)
         for name, narrow, empty in REMAINING_MASK_LOOPS:
             shaders[name] = remaining_mask_loop_program(narrow, empty)
         for mode in range(4):
@@ -3406,6 +3686,28 @@ def draw(args, layout):
             unsigned = trial / (name + ".dxil")
             subprocess.run([args.emitter, source, "--dxil-out", unsigned], check=True)
             subprocess.run([args.dxv, unsigned, "-o", trial / (name + ".cso")], check=True)
+            if name.startswith(("scheduled_kill_", "scheduled_retire_")):
+                predicate = "true" if name.endswith("_1") else "(uint(p.x) & 1) == 0"
+                reference = trial / (name + "_reference.hlsl")
+                shader = (f"if({predicate}) discard; uint v=23;" if name.startswith("scheduled_kill_")
+                          else f"uint v={predicate}?23:31;")
+                reference.write_text("uint4 main(float4 p:SV_Position):SV_Target{" + shader + "return v.xxxx;}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("guarded_discard_"):
+                mode = name.rsplit("_", 1)[1]
+                value = {"none": "1u", "all": "0u", "mixed": "(uint(p.x)&1u)", "shared": "(selected & uint(p.x) & 1u)"}[mode]
+                reference = trial / (name + "_reference.hlsl")
+                reference.write_text("cbuffer Choice:register(b500){uint selected;} struct Out{uint4 a:SV_Target0;uint4 b:SV_Target1;};"
+                                     f"Out main(float4 p:SV_Position){{uint v={value}; if(v==0) discard; Out o;"
+                                     "o.a=uint4(v,23,31,47);o.b=o.a.wzyx;return o;}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("quad_sum_branch_"):
+                reference = trial / (name + "_reference.hlsl")
+                reference.write_text(QUAD_SUM_REFERENCE)
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
             if name.startswith("loop_parent_predicate_"):
                 _, _, _, _, parent, child, rounds = name.split("_")
                 reference = trial / (name + "_reference.hlsl")
@@ -3548,7 +3850,8 @@ def draw(args, layout):
                                 trial / (name + "_reference.cso")], check=True)
             if name.startswith(("waterfall_lane_", "sample_waterfall_lane_", "sample_heap_waterfall_lane_")):
                 kind, _, mode = name.split("_")[-3:]
-                condition = {"full": "true", "odd": "(uint(p.x)&1)!=0", "empty": "false"}[mode]
+                condition = {"full": "true", "odd": "(uint(p.x)&1)!=0", "empty": "false",
+                             "joined": "((uint(selected?p.x:p.y)&4)!=0 && (uint(p.y)&1)!=0)"}[mode]
                 if kind == "heapimplicit" and mode == "full":
                     condition = "(uint(p.y)&1)!=0"
                 declaration = "cbuffer C:register(b5,space1){uint4 data;}" if kind == "cbv" else "Texture2D<float> tex:register(t0,space1);SamplerState s:register(s0);" if kind in ("sample", "implicit") else ""
@@ -3558,6 +3861,8 @@ def draw(args, layout):
                     result = "asuint(tex.SampleLevel(s,float2(.375,.5),0))"
                 if kind in ("implicit", "heapimplicit"):
                     result = "asuint(tex.SampleGrad(s,float2(p.x,.5),float2(1,0),float2(0,0)))"
+                if mode == "joined":
+                    declaration += "cbuffer C:register(b500){uint selected;}"
                 reference = trial / (name + "_reference.hlsl")
                 index_setup = "uint index=uint(p.x)&1;Texture2D<float> tex=ResourceDescriptorHeap[NonUniformResourceIndex(index)];" if kind in ("heap", "heapimplicit") else "uint index=uint(p.x)&3;"
                 reference.write_text(declaration + "uint4 main(float4 p:SV_Position):SV_Target{" + index_setup +
@@ -3757,6 +4062,40 @@ def draw(args, layout):
                                      f"uint value={condition}?{load}:11;return value.xxxx;" + "}")
                 subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
                                 trial / (name + "_reference.cso")], check=True)
+            if name.startswith("selected_first_lane_"):
+                reference = trial / (name + "_reference.hlsl")
+                reference.write_text("cbuffer C:register(b500){uint selected;} uint4 main():SV_Target{return selected.xxxx;}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("relative_vote_"):
+                other = 1 if name.endswith("_1") else 2
+                reference = trial / (name + "_reference.hlsl")
+                reference.write_text("cbuffer C:register(b500){uint selected;} uint4 main():SV_Target{"
+                                     f"return selected!=0 && selected!={other}?7u:11u;" + "}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("quad_sign_"):
+                bits = QUAD_SIGN_INPUTS[int(name.rsplit("_", 1)[1])]
+                reference = trial / (name + "_reference.hlsl")
+                discard = "if(!(uint(p.x)&1))discard;" if "survivors" in name else ""
+                reference.write_text("cbuffer C:register(b500){uint selected;} uint4 main(float4 p:SV_Position):SV_Target{"
+                                     f"uint bits={bits}u;float v=asfloat((bits&0x7fffffffu)<0x00800000u?bits&0x80000000u:bits);"
+                                     "float row=v+QuadReadAcrossX(v);float sum=row+QuadReadAcrossY(row);"
+                                     "bool anySet=WaveActiveAnyTrue((uint(p.x)&selected&1)!=0);" + discard + "return (anySet?v:sum)>0?23u:11u;}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", "-Gis", "-denorm", "ftz", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("same_first_lane_"):
+                reference = trial / (name + "_reference.hlsl")
+                reference.write_text("cbuffer C:register(b500){uint selected;} uint4 main(float4 p:SV_Position):SV_Target{"
+                                     "uint x=uint(p.x);return uint4(0,(x&selected&1)?23:11,x,0);}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("uniform_subset_kill_low_"):
+                reference = trial / (name + "_reference.hlsl")
+                reference.write_text("cbuffer C:register(b500){uint keep;} uint4 main(float4 p:SV_Position):SV_Target{"
+                                     "bool selected=(uint(p.x)&1)!=0;if(selected&&!keep)discard;return selected?23u:11u;}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
             if name.startswith("vector_limits_"):
                 op = name.split("_")[-1]
                 value = {"max": "max(a,b)", "mulhi": "uint((int64_t(asint(a))*int64_t(asint(b)))>>32)",
@@ -3826,6 +4165,27 @@ def draw(args, layout):
                 reference.write_text("uint4 main(float4 p:SV_Position):SV_Target {uint x=uint(p.x);"
                                      + ("uint value=11;" if name.endswith("_1") else "uint value=(x&1)?23:11;")
                                      + "return value.xxxx;}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith("sample_descriptor_retirement_"):
+                reference = trial / (name + "_reference.hlsl")
+                reference.write_text("Texture2D<float> tex:register(t0,space1);SamplerState s:register(s0);"
+                                     "uint4 main(float4 p:SV_Position):SV_Target{uint t=uint(p.x)&7;"
+                                     "uint v=asuint(tex.SampleLevel(s,float2(.375,.5),0));return uint4(v,t,v,t);}")
+                subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
+                                trial / (name + "_reference.cso")], check=True)
+            if name.startswith(("retiring_loop_", "sample_retiring_loop_")):
+                limit = int(name.rsplit("_", 1)[1])
+                threshold = {1: "1u", 8: "(uint(p.x)&7u)+1u"}.get(limit, "uint(p.x)&7u")
+                reference = trial / (name + "_reference.hlsl")
+                sampled = name.startswith("sample_")
+                declaration = "Texture2D<float> tex:register(t0,space1);SamplerState s:register(s0);" if sampled else ""
+                value_type = "float" if sampled else "uint"
+                increment = "tex.SampleLevel(s,float2(.375,.5),0)" if sampled else "1u"
+                reference.write_text(declaration + "uint4 main(float4 p:SV_Position):SV_Target{uint flag=~0u;"
+                                     f"{value_type} prior=0,next=0;for(uint i=1;i<={limit};++i){{next=prior+{increment};"
+                                     f"if(i==({threshold})){{flag=i;break;}}prior=next;}}"
+                                     "return uint4(asuint(prior),asuint(next),flag,asuint(prior));}")
                 subprocess.run([args.dxv.with_name("dxc"), "-T", "ps_6_6", reference, "-Fo",
                                 trial / (name + "_reference.cso")], check=True)
             if name.startswith("remaining_mask_"):
@@ -4136,7 +4496,10 @@ Out main(uint id : SV_VertexID) {
                         number = (0x3f800000 if index == 0 else 0x3fc00000) if kind == "heap" else 12 + index if kind == "cbv" else (0x3f800000, 0x3fc00000, 0x40200000, 0x40400000)[index] if kind == "sample" else 1 if kind == "reset" else 11 + 7 * index
                         if kind in ("implicit", "heapimplicit"):
                             number = 0x3f800000 if kind == "heapimplicit" and index == 0 else 0x41100000
-                        number = number if mode == "full" or mode == "odd" and x & 1 else 11
+                        selected = mode == "full" or mode == "odd" and x & 1
+                        if mode == "joined":
+                            selected = ((y if clipped else x) & 4) and (y & 1)
+                        number = number if selected else 11
                         if kind == "heapimplicit" and mode == "full" and not y & 1:
                             number = 11
                         expected.append((number,) * 4 if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71))
@@ -4144,6 +4507,16 @@ Out main(uint id : SV_VertexID) {
                     raise ValueError(f"{name}{suffix} independent waterfall differs from CPU or DXC")
                 words += 2 * len(actual) // 4
         if layout == "sampling":
+            for clipped in (False, True):
+                words += check_retiring_loops(trial, clipped, sampled=True)
+                for narrow in (0, 1):
+                    name = f"sample_descriptor_retirement_{narrow}"
+                    suffix = "_clipped.bin" if clipped else "_full.bin"
+                    actual = (trial / (name + suffix)).read_bytes()
+                    reference = (trial / (name + "_reference" + suffix)).read_bytes()
+                    if actual != reference:
+                        raise ValueError(f"{name}{suffix} differs from the DXC texture sample and trip index")
+                    words += len(actual) // 4
             for looped in (False, True):
                 name = f"sample_private_layout_{int(looped)}"
                 for clipped in (False, True):
@@ -4364,6 +4737,8 @@ Out main(uint id : SV_VertexID) {
                             raise ValueError(f"{path.name} pixel {(x, y)}: {actual.hex()} != {expected.hex()}")
                         words += 4
         if layout == "ordinary":
+            for narrow in (False, True):
+                words += check_quad_sum_branch(trial, f"quad_sum_branch_{int(narrow)}")
             for clipped in (False, True):
                 suffix = "_clipped.bin" if clipped else "_full.bin"
                 for name in ("store_one_vertex", "store_empty_vertex"):
@@ -5252,6 +5627,7 @@ Out main(uint id : SV_VertexID) {
                     if pixels != expected or rows != expected_rows or pixels != reference or rows != reference_rows:
                         raise ValueError(f"{name}{suffix} integer atomic differs from CPU or DXC")
                     words += 4 * len(pixels) + len(rows)
+                words += check_retiring_loops(trial, clipped, sampled=False)
                 for name, _, empty in REMAINING_MASK_LOOPS:
                     pixels = list(struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes()))
                     expected = [(0 if empty else x,) * 4
@@ -5407,6 +5783,39 @@ Out main(uint id : SV_VertexID) {
                 if pixels != expected:
                     raise ValueError(f"same_vcc_arm{suffix} branch join mismatch")
                 words += 4 * len(expected)
+                for narrow in (0, 1):
+                    name = f"same_first_lane_{narrow}"
+                    data = (trial / (name + suffix)).read_bytes()
+                    if data != (trial / (name + "_reference" + suffix)).read_bytes() or list(struct.iter_unpack("<4I", data)) != expected:
+                        raise ValueError(f"{name}{suffix} scalar or VCC differs from CPU or DXC")
+                    words += len(expected) * 4
+                for narrow in (0, 1):
+                    name = f"selected_first_lane_{narrow}"
+                    data = (trial / (name + suffix)).read_bytes()
+                    selected = [(int(not clipped),) * 4 if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71)
+                                for y in range(16) for x in range(16)]
+                    if data != (trial / (name + "_reference" + suffix)).read_bytes() or list(struct.iter_unpack("<4I", data)) != selected:
+                        raise ValueError(f"{name}{suffix} selected first lane differs from CPU or DXC")
+                    words += 4 * len(selected)
+                    for equal in (0, 1):
+                        name = f"relative_vote_{narrow}_{equal}"
+                        data = (trial / (name + suffix)).read_bytes()
+                        color = 11 if equal or clipped else 7
+                        vote = [(color,) * 4 if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71)
+                                for y in range(16) for x in range(16)]
+                        if data != (trial / (name + "_reference" + suffix)).read_bytes() or list(struct.iter_unpack("<4I", data)) != vote:
+                            raise ValueError(f"{name}{suffix} empty mask or relative VCC predicate differs from CPU or DXC")
+                        words += 4 * len(vote)
+                    cases = [(f"quad_sign_{narrow}_{i}", bits, False) for i, bits in enumerate(QUAD_SIGN_INPUTS)]
+                    cases.append((f"quad_sign_survivors_{narrow}_3", QUAD_SIGN_INPUTS[3], True))
+                    for name, bits, survivors in cases:
+                        data = (trial / (name + suffix)).read_bytes()
+                        color = 23 if 0x00800000 <= bits <= 0x7f800000 else 11
+                        signed = [(color,) * 4 if (not survivors or x % 2) and (not clipped or 3 <= x < 11 and 3 <= y < 11)
+                                  else (17, 29, 43, 71) for y in range(16) for x in range(16)]
+                        if data != (trial / (name + "_reference" + suffix)).read_bytes() or list(struct.iter_unpack("<4I", data)) != signed:
+                            raise ValueError(f"{name}{suffix} uniform quad sum sign differs from CPU or DXC")
+                        words += 4 * len(signed)
                 for name in ("mask_cascade", "mask_cascade_vcc", "nested_lane_masks"):
                     pixels = list(struct.iter_unpack("<4I", (trial / (name + suffix)).read_bytes()))
                     expected = [(10 * (x % 4 + 1),) * 4 if not clipped or 3 <= x < 11 and 3 <= y < 11 else (17, 29, 43, 71)
@@ -5546,6 +5955,19 @@ Out main(uint id : SV_VertexID) {
             if scratch != expected:
                 raise ValueError("scratch register readback mismatch")
             words += len(expected) // 4
+            for narrow in (0, 1):
+                for mode in ("none", "mixed", "all", "shared"):
+                    name = f"guarded_discard_{narrow}_{mode}"
+                    for clipped in (False, True):
+                        suffix = "_clipped.bin" if clipped else "_full.bin"
+                        actual = (trial / (name + suffix)).read_bytes()
+                        reference = (trial / (name + "_reference" + suffix)).read_bytes()
+                        expected = [color if (mode == "none" or (mode == "mixed" or mode == "shared" and not clipped) and x & 1)
+                                    and (not clipped or 3 <= x < 11 and 3 <= y < 11) else (17, 29, 43, 71)
+                                    for color in ((1, 23, 31, 47), (47, 31, 23, 1)) for y in range(16) for x in range(16)]
+                        if actual != reference or list(struct.iter_unpack("<4I", actual)) != expected:
+                            raise ValueError(f"{name}{suffix} discard coverage differs from CPU or DXC")
+                        words += 2 * len(actual) // 4
             for name in ("kill32", "kill64", "kill_saved32", "kill_saved64", "kill_pair", "kill_nan", "kill_lt"):
                 data = (trial / (name + "_full.bin")).read_bytes()
                 surviving = [x == 0 if name == "kill_lt" else x % 2 == (0 if name == "kill_nan" else 1) for x in range(16)]
@@ -5601,14 +6023,32 @@ Out main(uint id : SV_VertexID) {
                 words += len(pixels) // 4
             for clipped in (False, True):
                 suffix = "_clipped.bin" if clipped else "_full.bin"
-                for name in ("uniform_subset_kill", "covered_subset_kill"):
+                for name in ("uniform_subset_kill", "covered_subset_kill", "uniform_subset_kill_low_0", "uniform_subset_kill_low_1"):
                     pixels = (trial / (name + suffix)).read_bytes()
                     expected = b"".join(struct.pack("<4I", *((23 if x % 2 else 11,) * 4 if
                         not clipped or (3 <= x < 11 and 3 <= y < 11 and x % 2 == 0)
                         else (17, 29, 43, 71))) for y in range(16) for x in range(16))
+                    if name.startswith("uniform_subset_kill_low_") and pixels != (trial / (name + "_reference" + suffix)).read_bytes():
+                        raise ValueError(f"{name} differs from the DXC discard reference")
                     if pixels != expected:
                         raise ValueError(f"{name} lost its uniform discard condition")
                     words += len(pixels) // 4
+            for narrow, empty, kill in itertools.product((0, 1), repeat=3):
+                name = f"scheduled_{'kill' if kill else 'retire'}_{narrow}_{empty}"
+                for clipped in (False, True):
+                    suffix = "_clipped.bin" if clipped else "_full.bin"
+                    data = (trial / (name + suffix)).read_bytes()
+                    reference = (trial / (name + "_reference" + suffix)).read_bytes()
+                    expected = []
+                    for y in range(16):
+                        for x in range(16):
+                            selected = empty or x % 2 == 0
+                            visible = not clipped or 3 <= x < 11 and 3 <= y < 11
+                            color = 23 if kill or selected else 31
+                            expected.append((color,) * 4 if visible and not (kill and selected) else (17, 29, 43, 71))
+                    if data != reference or list(struct.iter_unpack("<4I", data)) != expected:
+                        raise ValueError(f"{name}{suffix} scheduled write or survivor coverage mismatch")
+                    words += len(data) // 4
             for name in ("kill_quad", "kill_all"):
                 for clipped in (False, True):
                     suffix = "_clipped.bin" if clipped else "_full.bin"

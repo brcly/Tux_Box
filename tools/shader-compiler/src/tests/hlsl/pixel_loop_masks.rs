@@ -20,6 +20,15 @@ fn a_complete_mask_overwrite_replaces_intermediate_numeric_scratch() {
 }
 
 #[test]
+fn retiring_lanes_preserves_a_mask_on_every_reaching_path() {
+    for (narrow, retire) in [(false, 0x8a807e00), (true, 0x8a007e00)] {
+        assert!(backedge(&[retire], narrow));
+        assert!(!backedge(&[0xbf850001, 0xbe800387, retire], narrow));
+        assert_eq!(backedge(&[0xbe810387, retire], narrow), narrow);
+    }
+}
+
+#[test]
 fn each_incoming_backedge_path_must_finish_with_a_mask() {
     // The paths write different masks but both have a normalized lane bit.
     let both = [0xbf850002, 0xbe80047e, 0xbf820001, 0xbe80246a];

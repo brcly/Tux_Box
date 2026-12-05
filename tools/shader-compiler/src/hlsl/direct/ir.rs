@@ -86,6 +86,7 @@ pub(super) struct Body {
     initial: HashMap<Reg, Value>,
     /// The type every register value has.
     word: TypeId,
+    flag: TypeId,
     zero: Value,
     /// Values the HLSL computes in `precise` variables.
     precise_roots: Vec<Value>,
@@ -94,7 +95,7 @@ pub(super) struct Body {
 impl Body {
     /// A function of `blocks` basic blocks whose registers are `word`-typed,
     /// unset registers reading `zero`.
-    pub(super) fn new(blocks: usize, word: TypeId, zero: Value) -> Self {
+    pub(super) fn new(blocks: usize, word: TypeId, flag: TypeId, zero: Value) -> Self {
         Self {
             blocks: (0..blocks)
                 .map(|_| Block { preds: Vec::new(), phis: Vec::new(), code: Vec::new(), sealed: false })
@@ -110,6 +111,7 @@ impl Body {
             replaced: HashMap::new(),
             initial: HashMap::new(),
             word,
+            flag,
             zero,
             precise_roots: Vec::new(),
         }

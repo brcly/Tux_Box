@@ -111,8 +111,10 @@ pub(super) fn close_rotated_entries(code: &mut [Insn]) {
 }
 
 /// A forward exit test followed immediately by a backward jump is one
-/// inverted loop latch. No scalar or vector work moves across the test.
+/// inverted loop latch. A remaining-mask test can likewise skip over the
+/// unconditional exit. Invert only when the jump has no independent entry.
 pub(super) fn normalize_latches(code: &mut [Insn]) {
+    let incoming: BTreeSet<_> = code.iter().filter(|op| branch(op)).filter_map(|op| target(code, op)).collect();
     for at in 0..code.len().saturating_sub(1) {
         let (test, jump) = (&code[at], &code[at + 1]);
         if !matches!(
@@ -125,15 +127,35 @@ pub(super) fn normalize_latches(code: &mut [Insn]) {
                 | "s_cbranch_execnz"
         ) || test.aux.imm <= 0
             || jump.mnemonic != "s_branch"
-            || jump.aux.imm >= 0
+            || incoming.contains(&(at + 1))
         {
             continue;
         }
-        let (Some(exit), Some(head)) = (target(code, test), target(code, jump)) else { continue };
-        if head > at || exit <= at + 1 {
+        let (Some(exit), Some(mut destination)) = (target(code, test), target(code, jump)) else { continue };
+        if destination > at {
+            let retire = at.checked_sub(1).and_then(|i| code.get(i)).is_some_and(|op| {
+                matches!(op.mnemonic.as_str(), "s_andn2_b32" | "s_andn2_b64")
+                    && matches!(op.dst.as_slice(), [r @ Opnd::Sgpr(_)] if op.src == [*r, Opnd::ExecLo])
+            });
+            if !(retire && test.mnemonic == "s_cbranch_scc1" && exit == at + 2) {
+                continue;
+            }
+            while let Some(op) = code.get(destination) {
+                let next = match op.mnemonic.as_str() {
+                    "s_nop" if destination + 1 < code.len() => destination + 1,
+                    "s_branch" if op.aux.imm >= 0 => target(code, op).unwrap_or(destination),
+                    _ => break,
+                };
+                if next <= destination {
+                    break;
+                }
+                destination = next;
+            }
+        }
+        if exit <= at + 1 {
             continue;
         }
-        let Ok(back) = i16::try_from((code[head].pc() - test.pc() - 4) / 4) else { continue };
+        let Ok(inverted) = i16::try_from((code[destination].pc() - test.pc() - 4) / 4) else { continue };
         let Ok(forward) = i16::try_from((code[exit].pc() - jump.pc() - 4) / 4) else { continue };
         let test = &mut code[at];
         test.op ^= 1;
@@ -147,8 +169,8 @@ pub(super) fn normalize_latches(code: &mut [Insn]) {
             _ => unreachable!("conditional branch opcode"),
         }
         .into();
-        test.aux.imm = i64::from(back);
-        test.raw[0] = 0xbf80_0000 | test.op << 16 | u32::from(back.cast_unsigned());
+        test.aux.imm = i64::from(inverted);
+        test.raw[0] = 0xbf80_0000 | test.op << 16 | u32::from(inverted.cast_unsigned());
         let jump = &mut code[at + 1];
         if exit == at + 2 {
             jump.op = 0;

@@ -69,6 +69,15 @@ fn transfer(state: &mut State, ins: &Insn, narrow: bool) -> Option<()> {
     {
         return None;
     }
+    // A vector comparison writes one bit per guest lane. Its scalar result
+    // occupies only one word in wave32, even for a comparison of 64-bit inputs.
+    if ins.mnemonic.starts_with("v_cmp_") && matches!(ins.enc, Enc::Vopc | Enc::Vop3) {
+        let dst = register(ins.dst.first()?)?;
+        let width = if narrow { 1 } else { 2 };
+        let exec = [state[126], state[127]];
+        state.get_mut(dst..dst + width)?.copy_from_slice(&exec[..width]);
+        return Some(());
+    }
     let old = *state;
     // Partial and multiword writes invalidate their entire physical extent.
     for n in 0..106 {
@@ -93,11 +102,6 @@ fn transfer(state: &mut State, ins: &Insn, narrow: bool) -> Option<()> {
         // operand must not manufacture a new mask provenance for it.
         state[106..108].copy_from_slice(&old[106..108]);
         state[126..128].copy_from_slice(&old[126..128]);
-    } else if m.starts_with("v_cmp_") && matches!(ins.enc, Enc::Vopc | Enc::Vop3) {
-        let dst = register(ins.dst.first()?)?;
-        for k in 0..if narrow { 1 } else { 2 } {
-            *state.get_mut(dst + k)? = old[126 + k];
-        }
     } else if matches!(ins.enc, Enc::Sop1 | Enc::Sop2) {
         let width = if m.ends_with("_b64") { 2 } else { 1 };
         if let Some(dst) = ins.dst.first().and_then(register) {
@@ -136,13 +140,13 @@ fn transfer(state: &mut State, ins: &Insn, narrow: bool) -> Option<()> {
 /// The finite lattice reaches a fixed point without assuming that a later
 /// iteration's definition is available on the first trip.
 pub(super) fn bounded(code: &[Insn], start: usize, end: usize, narrow: bool) -> bool {
-    analyze(code, start, end, narrow, None, &[])
+    analyze(code, start..end, start, narrow, None, &[])
 }
 
 /// Masks already proven to stay in the entry quads can supply restores
 /// inside a guarded block. Every later write still invalidates these facts.
 pub(super) fn bounded_with_aliases(code: &[Insn], start: usize, end: usize, narrow: bool, aliases: &[u8]) -> bool {
-    analyze(code, start, end, narrow, None, aliases)
+    analyze(code, start..end, start, narrow, None, aliases)
 }
 
 /// A loop may carry its remaining lanes in an SGPR pair. EXEC can arrive
@@ -152,12 +156,12 @@ pub(super) fn bounded_driver(code: &[Insn], start: usize, end: usize, narrow: bo
     if base > 105 || !narrow && !base.is_multiple_of(2) {
         return false;
     }
-    analyze(code, start, end, narrow, Some(base), &[])
+    analyze(code, start..end, start, narrow, Some(base), &[])
 }
 
 /// The all-dead coverage edge terminates with a null export. It cannot
 /// reactivate a quad on any path that continues to the region's join.
-fn null_exit(code: &[Insn], at: usize, target: usize, narrow: bool) -> bool {
+pub(super) fn null_exit(code: &[Insn], at: usize, target: usize, narrow: bool) -> bool {
     let Some(previous) = at.checked_sub(1).and_then(|i| code.get(i)) else { return false };
     let [keep @ Opnd::Sgpr(_)] = previous.dst.as_slice() else { return false };
     if code[at].mnemonic != "s_cbranch_scc0"
@@ -196,8 +200,29 @@ fn null_exit(code: &[Insn], at: usize, target: usize, narrow: bool) -> bool {
         && code.get(scheduling(index + 1)).is_some_and(|end| end.mnemonic == "s_endpgm")
 }
 
-fn analyze(code: &[Insn], start: usize, end: usize, narrow: bool, driver: Option<u8>, aliases: &[u8]) -> bool {
-    if start > end || end >= code.len() || !super::mode_flow::local_rounding(code, start, end) {
+pub(super) fn bounded_driver_exit(
+    code: &[Insn],
+    head: usize,
+    entry: usize,
+    end: usize,
+    narrow: bool,
+    base: u8,
+) -> bool {
+    // Start after the retirement test. A later loop trip can revisit code
+    // before this test, with only the bounds established on the back edge.
+    base <= 105 && (narrow || base.is_multiple_of(2)) && analyze(code, head..end, entry, narrow, Some(base), &[])
+}
+
+fn analyze(
+    code: &[Insn],
+    region: std::ops::Range<usize>,
+    entry_at: usize,
+    narrow: bool,
+    driver: Option<u8>,
+    aliases: &[u8],
+) -> bool {
+    let (start, end) = (region.start, region.end);
+    if !(start..=end).contains(&entry_at) || end >= code.len() || !super::mode_flow::local_rounding(code, start, end) {
         return false;
     }
     let mut entry = [Bound::Unknown; 128];
@@ -215,8 +240,8 @@ fn analyze(code: &[Insn], start: usize, end: usize, narrow: bool, driver: Option
         *word = Bound::Entry;
     }
     let mut incoming = vec![None; end - start + 1];
-    incoming[0] = Some(entry);
-    let mut pending = BTreeSet::from([start]);
+    incoming[entry_at - start] = Some(entry);
+    let mut pending = BTreeSet::from([entry_at]);
     while let Some(at) = pending.pop_first() {
         if at == end {
             continue;

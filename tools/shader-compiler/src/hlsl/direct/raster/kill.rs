@@ -110,6 +110,62 @@ pub(super) fn guarded(
     Ok((killed, alive))
 }
 
+/// EXECNZ can guard the subtraction itself. Along the empty edge the kill
+/// mask is zero, so subtracting it preserves every survivor. The live edge's
+/// temporary WQM and EXEC writes are both overwritten at the common restore.
+pub(super) fn empty_guard_live(l: &Lowering, at: usize) -> Option<u8> {
+    let code = &l.em.insns;
+    let [cmp, nonempty, empty, subtract, dead, expand, restrict, taken, ..] = &code[at..] else { return None };
+    let narrow = crate::meta::pixel_wave32(&l.em.ex.fssm);
+    let and = if narrow { "s_and_b32" } else { "s_and_b64" };
+    let wqm = if narrow { "s_wqm_b32" } else { "s_wqm_b64" };
+    let [keep @ Opnd::Sgpr(live)] = subtract.dst.as_slice() else { return None };
+    let [tmp @ Opnd::Sgpr(_)] = expand.dst.as_slice() else { return None };
+    let target = |op: &Insn| branch::target(code, op).ok();
+    if !supported_comparison(cmp)
+        || nonempty.mnemonic != "s_cbranch_execnz"
+        || target(nonempty)? != at + 3
+        || empty.mnemonic != "s_branch"
+        || taken.mnemonic != "s_branch"
+        || expand.mnemonic != wqm
+        || expand.src != [*keep]
+        || keep == tmp
+        || restrict.mnemonic != and
+        || restrict.dst != [Opnd::ExecLo]
+        || restrict.src != [Opnd::ExecLo, *tmp]
+        || !super::mask_flow::null_exit(code, at + 4, target(dead)?, narrow)
+        || code[..at].iter().any(|op| op.enc == Enc::Exp)
+    {
+        return None;
+    }
+    let join = target(taken)?;
+    let mut skip = target(empty)?;
+    if skip <= at + 7 || join + 1 >= code.len() {
+        return None;
+    }
+    while skip < join {
+        let op = &code[skip];
+        skip = match op.mnemonic.as_str() {
+            "s_branch" => target(op).filter(|&next| next > skip)?,
+            "s_nop" => skip + 1,
+            _ => return None,
+        };
+    }
+    let again = &code[join];
+    let restore = &code[join + 1];
+    if skip != join
+        || again.mnemonic != wqm
+        || again.dst != expand.dst
+        || again.src != expand.src
+        || restore.mnemonic != and
+        || restore.dst != [Opnd::ExecLo]
+        || !matches!(restore.src.as_slice(), [Opnd::Sgpr(_), source] if source == tmp)
+    {
+        return None;
+    }
+    Some(*live)
+}
+
 /// A prior selection may compute a kill mask through ordinary EXEC
 /// arithmetic. Its subtraction and terminal null edge have the same coverage
 /// semantics as the compare immediately preceding a conventional discard.
@@ -123,7 +179,8 @@ pub(super) fn mask_guarded(
     if at == 0 || !matches!(l.em.insns[at].mnemonic.as_str(), "s_andn2_b32" | "s_andn2_b64") {
         return Ok(None);
     }
-    let Ok(reg) = survivor_register(l, at - 1) else { return Ok(None) };
+    let live = survivor_register(l, at - 1).ok().or_else(|| at.checked_sub(3).and_then(|cmp| empty_guard_live(l, cmp)));
+    let Some(reg) = live else { return Ok(None) };
     let words = if crate::meta::pixel_wave32(&l.em.ex.fssm) { 1 } else { 2 };
     quad.survivor_guard_after(l, block, reg, words, quad.coverage(), defined, at + 2).map(Some)
 }

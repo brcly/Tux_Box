@@ -355,8 +355,7 @@ pub(in crate::hlsl) fn lower_raster(em: &Emitter) -> Result<Vec<u8>, String> {
                 block = forward.enter(&mut l, block, &mut state)?;
             }
         }
-        if active_loops.last().is_some_and(|frame| frame.latch == i) {
-            let frame = active_loops.pop().expect("pixel loop latch");
+        if let Some(frame) = active_loops.pop_if(|frame| frame.latch == i) {
             let (exit, repeat) = frame.finish(&mut l, block, &mut state)?;
             block = exit;
             input_use |= l.body.input_mask(repeat, &loads);
@@ -572,10 +571,18 @@ pub(in crate::hlsl) fn lower_raster(em: &Emitter) -> Result<Vec<u8>, String> {
                 return Err("direct: pending interpolation crosses a scalar branch".into());
             }
             let target = branch::target(&em.insns, ins)?;
-            if let Some((active, driver)) = state.quad.as_ref().and_then(|q| q.driver_guard(&mut l, block, target)) {
+            let loop_head = active_loops
+                .last()
+                .filter(|frame| {
+                    quad::loops::retirement_join(&em.insns, frame.latch, target, crate::meta::pixel_wave32(&ex.fssm))
+                })
+                .map(|frame| frame.start);
+            if let Some((active, driver)) =
+                state.quad.as_ref().and_then(|q| q.driver_guard(&mut l, block, target, loop_head))
+            {
                 input_use |= l.body.input_mask(active, &loads);
                 bary_use |= l.body.input_mask(active, &bary_loads);
-                let (scope, inside) = branch::Scope::guard_driver(&mut l, block, &state, target, active);
+                let (scope, inside) = branch::Scope::guard_driver(&mut l, block, &state, target, active, loop_head);
                 driver_guard = Some((inside, driver));
                 forward.add(scope);
                 block = inside;
@@ -717,6 +724,8 @@ pub(in crate::hlsl) fn lower_raster(em: &Emitter) -> Result<Vec<u8>, String> {
                         None => q.uniform_subset_kill(&mut l, block, &mut state.defined, forward.next())?,
                     }
             {
+                state.bary_overwritten |=
+                    em.insns[i..=end].iter().any(|op| matches!(op.dst.as_slice(), [Opnd::Vgpr(0 | 1)]));
                 block = next;
                 state.discard = Some(state.discard.map_or(killed, |prior| l.either(block, prior, killed)));
                 state.defined.remove(&Reg::Scc);
@@ -740,6 +749,18 @@ pub(in crate::hlsl) fn lower_raster(em: &Emitter) -> Result<Vec<u8>, String> {
                     "direct: pixel kill at {:#x} crosses the scalar branch target at {:#x}",
                     ins.offset, em.insns[next].offset
                 ));
+            }
+            if partials.is_empty()
+                && predicated.is_empty()
+                && nested_kill.is_none()
+                && active_loops.is_empty()
+                && kill::empty_guard_live(&l, i).is_some()
+            {
+                // Subtracting an empty selection is an identity. Other branches
+                // can enter the subtraction with their own selected lanes.
+                q.loop_selection(&mut l, block, ins, &mut state.defined)?;
+                instructions.nth(1);
+                continue;
             }
             let killed = if state.discard.is_none()
                 && forward.next().is_none_or(|next| next > i + 3)
@@ -877,7 +898,7 @@ pub(in crate::hlsl) fn lower_raster(em: &Emitter) -> Result<Vec<u8>, String> {
             continue;
         }
         if crate::hlsl::is_quad_exchange(ins) || ins.mnemonic == "ds_swizzle_b32" {
-            state.quad.as_ref().ok_or("direct: raster quad exchange needs whole-quad mode")?.exchange(
+            state.quad.as_mut().ok_or("direct: raster quad exchange needs whole-quad mode")?.exchange(
                 &mut l,
                 block,
                 ins,
