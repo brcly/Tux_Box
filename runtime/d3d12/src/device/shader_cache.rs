@@ -482,12 +482,12 @@ pub(super) fn prepared_compute(shader: &[u8]) -> Option<ComputeTranslation> {
 fn translate_compute(shader: &[u8]) -> Option<ComputeTranslation> {
     let source = source_digest(shader)?;
     let (request, extension) = request_key(shader, Stage::Compute, &source);
-    let code = translate_as(shader, Stage::Compute, &source, &request, extension)?;
+    let (code, request) = translate_as(shader, Stage::Compute, &source, request, extension)?;
     Some(ComputeTranslation { code, request })
 }
 
 /// The cache key and request kind of program `source`: a compute program with
-/// double adds has its own on a host with doubles (see `native_doubles`).
+/// double adds or binary32 FMA has its own on a host with doubles.
 fn request_key(shader: &[u8], stage: Stage, source: &str) -> (String, &'static str) {
     native_doubles::ordinary(source, stage == Stage::Compute && native_doubles::wanted(shader))
 }
@@ -725,11 +725,28 @@ fn translate(shader: &[u8], stage: Stage) -> Option<Vec<u8>> {
 
 fn translate_keyed(shader: &[u8], stage: Stage, source: &str) -> Option<Vec<u8>> {
     let (key, extension) = request_key(shader, stage, source);
-    translate_as(shader, stage, source, &key, extension)
+    translate_as(shader, stage, source, key, extension).map(|(code, _)| code)
 }
 
-fn translate_as(shader: &[u8], stage: Stage, source: &str, key: &str, extension: &str) -> Option<Vec<u8>> {
-    let translation = read_portable("by_source", key, stage).or_else(|| compile::keyed(shader, key, extension, stage));
+fn translate_as(
+    shader: &[u8],
+    stage: Stage,
+    source: &str,
+    mut key: String,
+    extension: &str,
+) -> Option<(Vec<u8>, String)> {
+    let translation = read_portable("by_source", &key, stage)
+        .or_else(|| {
+            // A prepared host-independent module also runs on a double-capable host.
+            // Keep its actual key for callers that request dispatch variants.
+            if extension != "f64" {
+                return None;
+            }
+            let code = read_portable("by_source", source, stage)?;
+            key = source.to_owned();
+            Some(code)
+        })
+        .or_else(|| compile::keyed(shader, &key, extension, stage));
     stage.report(source, translation.is_some());
     crate::failures::lookup(stage.short(), source, translation.is_some());
     if stage == Stage::Compute
@@ -737,7 +754,7 @@ fn translate_as(shader: &[u8], stage: Stage, source: &str, key: &str, extension:
     {
         narrow_waves::remember(code, shader);
     }
-    translation
+    translation.map(|code| (code, key))
 }
 
 #[cfg(test)]

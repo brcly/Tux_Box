@@ -430,7 +430,8 @@ fn run() -> Result<(), Error> {
             if f64_host { tuxbox_xshader::hlsl::with_host_f64(run) } else { run() }
         })
     };
-    let (mut hlsl, mut model) = translate_shader()?;
+    let (mut hlsl, mut model) =
+        if dxil_output.is_none() { tuxbox_xshader::hlsl::hlsl_only(translate_shader) } else { translate_shader() }?;
     // DXIL written directly, where the program's every part is ported.
     if let Some(path) = &dxil_output {
         let result = if matches!(shader.stage, Stage::Vertex | Stage::Pixel | Stage::Geometry | Stage::Mesh) {
@@ -448,7 +449,8 @@ fn run() -> Result<(), Error> {
     // Structured control flow can grow a program past the budget. The block
     // dispatcher form of the same program is then the one to keep, if smaller.
     if hlsl.len() > hlsl_budget(&hlsl)
-        && let Ok((flat, flat_model)) = tuxbox_xshader::hlsl::structured_cfg::without(translate_shader)
+        && let Ok((flat, flat_model)) =
+            tuxbox_xshader::hlsl::structured_cfg::without(|| tuxbox_xshader::hlsl::hlsl_only(translate_shader))
     {
         let flat_guesses = tuxbox_xshader::hlsl::take_stride_report();
         if flat.len() < hlsl.len() {

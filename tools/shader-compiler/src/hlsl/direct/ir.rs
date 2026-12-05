@@ -782,6 +782,9 @@ pub(super) fn define(dx: &mut super::dx::Dx, function: tuxbox_dxil::module::Func
         },
         |ty| matches!(dx.m.type_of(ty), Type::Half | Type::Float | Type::Double),
     );
+    if blocks.iter().flatten().any(|(_, ty)| ty.is_some_and(|t| matches!(dx.m.type_of(t), Type::Double))) {
+        dx.uses_doubles();
+    }
     dx.record_heap_use(blocks.iter().flatten().map(|(ins, _)| ins));
     dx.m.define(function, blocks);
     dx.m.set_precise(function, precise);

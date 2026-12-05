@@ -262,3 +262,40 @@ fn register_relative_moves_index_one_table_of_lane_pairs() {
     let plain = translate_paired_wave64(&program(64, &[0x7e140300, 0xbf810000])).unwrap().hlsl;
     assert!(!plain.contains("tb_v"), "{plain}");
 }
+
+#[test]
+fn host_doubles_shorten_live_default_mode_fma_only() {
+    let compile = |mode: &[u32], output: u8, doubles: bool| {
+        let inputs = [(4, 0x13572468), (5, 0x24681357), (6, 0x35792468)];
+        let mut words = mode.to_vec();
+        for &(reg, literal) in &inputs {
+            words.extend([0x7e00_02ff | (u32::from(reg) << 17), literal]);
+        }
+        words.extend([0xd54b_0007, 0x041a_0b04, 0xbf81_0000]); // v_fma_f32 v7, v4, v5, v6
+        let probe = DirectProbe { inputs: inputs.to_vec(), outputs: vec![output], stride: 4 };
+        let run = || with_direct_probe(probe, || translate_compute_dxil(&program(32, &words), false)).unwrap().bytes;
+        if doubles { with_host_f64(run) } else { run() }
+    };
+    let native = compile(&[], 7, true);
+    assert!(native.len() < compile(&[], 7, false).len());
+    let feature = |bytes: &[u8]| {
+        let container = tuxbox_dxbc::Dxbc::parse(bytes).unwrap();
+        let part = container.chunk(b"SFI0").unwrap();
+        bytes[part.offset] & 1
+    };
+    assert_eq!(feature(&native), 1);
+    assert_eq!(feature(&compile(&[], 4, true)), 0);
+    let directed = [0xba80_4801, 0xff];
+    assert_eq!(compile(&directed, 7, true), compile(&directed, 7, false));
+}
+
+#[test]
+fn hlsl_only_skips_the_optional_module_and_restores_the_default() {
+    let &(_, threads, words) = programs::PROGRAMS.iter().find(|p| p.0 == "waterfall").unwrap();
+    let shader = program(threads, words);
+    let hlsl = hlsl_only(|| translate(&shader)).unwrap();
+    assert_eq!(hlsl.direct.unwrap_err(), "direct: HLSL-only translation");
+    let both = translate(&shader).unwrap();
+    assert!(both.direct.is_ok());
+    assert_eq!(hlsl.hlsl, both.hlsl);
+}

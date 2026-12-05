@@ -233,3 +233,22 @@ fn bound_stride_uses_only_the_static_structured_srv_row() {
     volatile[60..64].copy_from_slice(&1u32.to_le_bytes());
     assert!(bindings(&make(&volatile), &volatile).unwrap().is_empty());
 }
+
+#[test]
+fn compute_fma_uses_the_host_double_profile() {
+    let fma = Shader { words: &[0xd54b_0007, 0x041a_0b04], entry: None };
+    assert!(float64::uses_host_doubles(&container(5, &[fma])));
+}
+
+#[test]
+fn native_compute_fma_uses_the_same_host_profile() {
+    let fspx = |code: &[u32]| {
+        let size = 4 * code.len() as u32;
+        let header = [u32::from_le_bytes(*b"FSPX"), 1, 1, 32 + size, 6, 32, size, 0];
+        let bytes: Vec<u8> = header.iter().chain(code).flat_map(|w| w.to_le_bytes()).collect();
+        container_with(&[(b"ACCC", &bytes)])
+    };
+    assert!(float64::uses_host_doubles(&fspx(&[0xd54b_0007, 0x041a_0b04, S_ENDPGM])));
+    // A constant after the executable region must not choose a host profile.
+    assert!(!float64::uses_host_doubles(&fspx(&[S_ENDPGM, 0xd54b_0007, 0x041a_0b04])));
+}

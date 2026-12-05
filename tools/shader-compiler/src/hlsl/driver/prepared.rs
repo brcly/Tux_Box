@@ -42,7 +42,7 @@ impl PreparedStage<'_> {
         stencil_target: Option<u32>,
         lane_read_failed: &mut bool,
     ) -> Result<Translated, String> {
-        let direct = self.lower();
+        let direct = optional_direct(|| self.lower());
         let Self {
             mut em,
             profile,

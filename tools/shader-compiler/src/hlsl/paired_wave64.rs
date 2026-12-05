@@ -146,8 +146,11 @@ pub(super) fn translate_workgroup(ex: &ShaderExtract) -> Result<Translated, Stri
 fn emit_paired(mut em: Emitter<'_>) -> Result<Translated, String> {
     let ex = em.ex;
     // The same prepared program, lowered straight to DXIL where that is ported.
-    let direct =
-        if em.workgroup_wave { Err(allocation_wave::DIRECT_REFUSAL.into()) } else { super::direct::lower(&em) };
+    let direct = if em.workgroup_wave {
+        Err(allocation_wave::DIRECT_REFUSAL.into())
+    } else {
+        super::optional_direct(|| super::direct::lower(&em))
+    };
     em.emit_body(false)?;
     em.body = super::paired_runs::merge(&em.body);
     // The console differences the four lanes of a quad. In a group that is one row those

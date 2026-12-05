@@ -89,6 +89,12 @@ def arithmetic_edges():
             y = 0x3f800000 - 2 * k
             for c in (0, 0x80000000, 0x00800000 ^ sign ^ 0x80000000):
                 rows.append((x, y, c))
+        # Binary64 can round an inexact sum to a binary32 midpoint. Test both
+        # signs of a tiny addend and a product just below half a binary32 ULP.
+        for exponent in (32, 96, 127, 192, 224):
+            for addend in (0x00800000, 0x80800000):
+                rows.append((sign ^ ((exponent << 23) + 1), 0x3fc00000, addend))
+            rows.append((sign ^ (((exponent - 24) << 23) + 1), 0x3f7ffffe, sign ^ ((exponent << 23) + 1)))
         for delta in (1, 2, 22, 23, 24, 25, 26, 31, 63, 126):
             small = (127 - delta) << 23
             for offset in (-1, 0, 1):

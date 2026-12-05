@@ -46,8 +46,7 @@ LINK_KEY = "_".join([SOURCE_KEY] * 3)
 # A compute shader again, for a host whose waves are too narrow for its ordinary
 # translation. It has its own cache entry, so other hosts keep theirs.
 WAVE32_KEY = SOURCE_KEY + r"_w32"
-# A compute shader with double adds, for a host whose shaders run doubles: its
-# adds are native where MODE allows. Only such a host asks, so others never get it.
+# Separate compute keys for hosts that support double-precision shader arithmetic.
 F64_KEY = SOURCE_KEY + r"_f64"
 WAVE32_F64_KEY = SOURCE_KEY + r"_w32_f64"
 REQUEST_PATTERNS = {".link": LINK_KEY, ".stencil": STENCIL_KEY, ".wave32": WAVE32_KEY, ".f64": F64_KEY,

@@ -74,8 +74,25 @@ pub fn set_stride_hints(hints: BTreeMap<(bool, u32, u32), u32>) {
 }
 
 thread_local! {
+    static HLSL_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The direct DXIL of this thread's last translation, or why it fell back.
     static DIRECT: std::cell::RefCell<Option<Result<Vec<u8>, String>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Emit only the HLSL side of a translation. Library callers normally receive both outputs.
+pub fn hlsl_only<T>(run: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            HLSL_ONLY.set(self.0);
+        }
+    }
+    let _restore = Restore(HLSL_ONLY.replace(true));
+    run()
+}
+
+fn optional_direct(run: impl FnOnce() -> Result<Vec<u8>, String>) -> Result<Vec<u8>, String> {
+    if HLSL_ONLY.get() { Err("direct: HLSL-only translation".into()) } else { run() }
 }
 
 /// The direct DXIL (`direct`) of this thread's last translation, or why it

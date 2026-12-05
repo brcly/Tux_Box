@@ -478,7 +478,6 @@ impl Lowering<'_, '_> {
         let words = self.body.push(block, call, Some(pair));
         let low = self.body.push(block, Instruction::ExtractValue(words, vec![0]), Some(i32));
         let high = self.body.push(block, Instruction::ExtractValue(words, vec![1]), Some(i32));
-        self.dx.uses_doubles();
         let mut r = self.wide(block, low, high);
         let magnitude_mask = self.k64(!SIGN);
         let infinity = self.k64(INFINITY);

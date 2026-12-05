@@ -3,7 +3,7 @@
 use super::Lowering;
 use super::arithmetic::Format;
 use crate::rdna2::Insn;
-use tuxbox_dxil::module::{BinOp, Predicate, Value};
+use tuxbox_dxil::module::{Attr, BinOp, Cast, Instruction, Predicate, Type, Value};
 
 struct Term {
     words: [Value; 2],
@@ -191,8 +191,102 @@ impl Lowering<'_, '_> {
         self.normalized_term(block, words, e, 46, top, sign)
     }
 
+    // For a binary32 FMA the product is exact in binary64. Recover the low
+    // part of the addition with TwoSum so a rounded binary64 midpoint
+    // can still be rounded directly to the guest format.
+    fn wide_fma32(&mut self, block: usize, args: [Value; 3]) -> Value {
+        let double = self.dx.m.ty(Type::Double);
+        let word = self.dx.t.i32;
+        let [a, b, c] = args.map(|v| {
+            let x = self.as_float(block, v);
+            self.body.push(block, Instruction::Cast(Cast::FpExt, x, double), Some(double))
+        });
+        let mut op = |op, a, b| self.body.push(block, Instruction::Binary(op, a, b), Some(double));
+        let product = op(BinOp::Mul, a, b);
+        let sum = op(BinOp::Add, product, c);
+        // Knuth TwoSum gives sum + err equal to the exact result for finite inputs.
+        // Products of two finite f32s fit in the binary64 exponent and significand.
+        let z = op(BinOp::Sub, sum, product);
+        let v = op(BinOp::Sub, sum, z);
+        let p_err = op(BinOp::Sub, product, v);
+        let c_err = op(BinOp::Sub, c, z);
+        let err = op(BinOp::Add, p_err, c_err);
+        self.body.precise(err);
+        let pair = self.dx.m.ty(Type::Struct(Some("dx.types.splitdouble".into()), vec![word, word]));
+        let split = self.dx.op("dx.op.splitDouble.f64", pair, &[double], &[Attr::NoUnwind, Attr::ReadNone]);
+        let call = self.dx.call(split, 102, &[sum]);
+        let words = self.body.push(block, call, Some(pair));
+        let [lo, hi] = [0, 1].map(|i| self.body.push(block, Instruction::ExtractValue(words, vec![i]), Some(word)));
+        let zero = self.dx.i32(0);
+        let zero_f = self.fconst(0);
+        let zero_d = self.body.push(block, Instruction::Cast(Cast::FpExt, zero_f, double), Some(double));
+        let flag = self.dx.t.i1;
+        let positive = self.body.push(block, Instruction::Compare(Predicate::FOgt, err, zero_d), Some(flag));
+        let negative = self.body.push(block, Instruction::Compare(Predicate::FOlt, err, zero_d), Some(flag));
+        let exact = self.body.push(block, Instruction::Compare(Predicate::FOeq, err, zero_d), Some(flag));
+        let neg = self.compare(block, Predicate::Slt, hi, zero);
+        let away = self.body.push(block, Instruction::Select(neg, negative, positive), Some(flag));
+        // Keep the high 23 fraction bits. At an exact binary64 midpoint the
+        // residual decides which way to round, or parity decides an exact tie.
+        let mask = self.dx.i32(0xfffff);
+        let top = self.bin(block, BinOp::And, hi, mask);
+        let k3 = self.dx.i32(3);
+        let top = self.bin(block, BinOp::Shl, top, k3);
+        let k29 = self.dx.i32(29);
+        let bottom = self.bin(block, BinOp::LShr, lo, k29);
+        let fraction = self.bin(block, BinOp::Or, top, bottom);
+        let odd = self.low_bit(block, fraction, true);
+        let odd_tie = self.both(block, exact, odd);
+        let tie_up = self.either(block, odd_tie, away);
+        let mask = self.dx.i32(0x1fffffff);
+        let tail = self.bin(block, BinOp::And, lo, mask);
+        let half = self.dx.i32(1 << 28);
+        let tie = self.compare(block, Predicate::Eq, tail, half);
+        let greater = self.compare(block, Predicate::Ugt, tail, half);
+        let tie = self.both(block, tie, tie_up);
+        let up = self.either(block, tie, greater);
+        let up = self.zext(block, up);
+        let frac = self.bin(block, BinOp::Add, fraction, up);
+        let abs = self.dx.i32(0x7fffffff);
+        let mag = self.bin(block, BinOp::And, hi, abs);
+        let k20 = self.dx.i32(20);
+        let exp = self.bin(block, BinOp::LShr, mag, k20);
+        // 1023 - 127 converts the biased exponent. At guest exponent zero,
+        // only a rounding carry into the smallest normal survives flushing.
+        let bias = self.dx.i32(896);
+        let field = self.bin(block, BinOp::Sub, exp, bias);
+        let k23 = self.dx.i32(23);
+        let field = self.bin(block, BinOp::Shl, field, k23);
+        let normal = self.bin(block, BinOp::Add, field, frac);
+        let normal_exp = self.compare(block, Predicate::Ugt, exp, bias);
+        let boundary = self.compare(block, Predicate::Eq, exp, bias);
+        let min = self.dx.i32(1 << 23);
+        let carry = self.compare(block, Predicate::Eq, frac, min);
+        let survives = self.both(block, boundary, carry);
+        let tiny = self.select(block, survives, min, zero);
+        let bits = self.select(block, normal_exp, normal, tiny);
+        let max = self.dx.i32(1150);
+        let overflow = self.compare(block, Predicate::Ugt, exp, max);
+        let inf = self.dx.i32(0x7f800000);
+        let bits = self.select(block, overflow, inf, bits);
+        let sign = self.dx.i32(0x80000000);
+        let sign = self.bin(block, BinOp::And, hi, sign);
+        let bits = self.bin(block, BinOp::Or, sign, bits);
+        let unordered = self.body.push(block, Instruction::Compare(Predicate::FUno, sum, sum), Some(flag));
+        let invalid = self.dx.i32(0xffc00000);
+        let bits = self.select(block, unordered, invalid, bits);
+        self.card_nan(block, bits, &args, true)
+    }
+
     /// Inputs have already undergone source selection, sign modifiers and source flushing.
     pub(super) fn fused_product(&mut self, block: usize, [a, b, c]: [Value; 3], mode: Value, format: Format) -> Value {
+        if self.em.is_cs
+            && format == Format::Single
+            && crate::hlsl::float64_arith::host_f64()
+            && self.known(mode).is_some_and(|m| m & 0x33 == 0)
+        {
+            return self.wide_fma32(block, [a, b, c]);
+        }
         let (zero, mask, sign_bit, infinity) =
             (self.dx.i32(0), self.dx.i32(0x7fff_ffff), self.dx.i32(0x8000_0000), self.dx.i32(0x7f80_0000));
         let product = self.product_term(block, a, b, 62);

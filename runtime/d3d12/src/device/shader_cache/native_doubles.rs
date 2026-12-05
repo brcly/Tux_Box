@@ -1,10 +1,5 @@
-//! Compute translations with native double adds, for hosts whose shaders run doubles.
-//!
-//! On such a host the compiler writes `v_add_f64` as a native add where the
-//! program's MODE allows (`xshader --f64-host`). That translation needs doubles,
-//! so it has keys of its own: `<source>_f64` and, for 32-lane hosts,
-//! `<source>_w32_f64`. A host without doubles never asks for them and keeps the
-//! ordinary keys, as does every program without a double add.
+//! Select a separate compute cache key when the host supports double arithmetic
+//! and the guest uses double adds or single-precision fused multiply-adds.
 use std::sync::atomic::{AtomicU8, Ordering};
 
 const UNKNOWN: u8 = 0;
@@ -32,9 +27,9 @@ pub(in crate::device) fn note_host(doubles: bool) {
     }
 }
 
-/// Whether compute program `shader` is asked for with native double adds.
+/// Whether compute program `shader` is asked for with host doubles.
 pub(super) fn wanted(shader: &[u8]) -> bool {
-    HOST.load(Ordering::Acquire) == DOUBLES && tuxbox_dxbc::float64::adds_f64(shader)
+    HOST.load(Ordering::Acquire) == DOUBLES && tuxbox_dxbc::float64::uses_host_doubles(shader)
 }
 
 /// The key and request kind of the ordinary translation of compute program `source`.
