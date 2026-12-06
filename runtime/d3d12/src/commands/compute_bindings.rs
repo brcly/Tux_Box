@@ -44,6 +44,14 @@ enum SceneLocation {
 }
 
 impl SceneLocation {
+    /// Whether a submission keeps the scene recorded here although the
+    /// location now names `current`. A heap descriptor may be rewritten until
+    /// the list runs, and the recorded list cannot follow it; a root view's
+    /// address is fixed in the recorded list.
+    fn keeps_recorded<T: PartialEq>(self, current: Option<&T>, recorded: &T) -> bool {
+        matches!(self, Self::Table(_)) && current != Some(recorded)
+    }
+
     /// # Safety
     ///
     /// `owner` must be the list's controlling guest device.
@@ -75,7 +83,17 @@ impl SceneCheck {
         let owner = list.parent.as_ref().ok_or(E_INVALIDARG)?;
         for ((location, recorded), scene) in self.locations.iter().zip(&self.scenes) {
             // SAFETY: `owner` is the list's controlling guest device (commands module docs).
-            if unsafe { location.resolve(owner)? } != *recorded
+            let current = unsafe { location.resolve(owner) };
+            if location.keeps_recorded(current.as_ref().ok(), recorded) {
+                // The dispatch reads the scene it recorded, whose storage
+                // `scenes` holds, rather than the batch being refused.
+                static FIRST: std::sync::Once = std::sync::Once::new();
+                crate::diagnostics::log_once(&FIRST, || {
+                    "inline ray scene descriptor rewritten after recording, keeping the recorded scene".into()
+                });
+                continue;
+            }
+            if current? != *recorded
                 // SAFETY: `owner` is the list's controlling guest device (commands module docs).
                 || unsafe { recorded.submitted_address(owner)? } != scene.1
             {

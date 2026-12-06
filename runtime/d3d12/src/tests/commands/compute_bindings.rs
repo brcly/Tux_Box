@@ -119,3 +119,14 @@ fn a_table_outside_the_heap_is_refused_without_the_index_map_and_never_missed_wi
     assert!(view_sets(false, true, true, None, None).is_err());
     assert_eq!(view_sets(true, true, true, None, None).unwrap().0, [0..100]);
 }
+
+#[test]
+fn a_rewritten_heap_descriptor_keeps_its_recorded_scene_and_a_root_view_does_not() {
+    let table = SceneLocation::Table(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0x1000 });
+    assert!(table.keeps_recorded(Some(&2), &1), "another scene");
+    assert!(table.keeps_recorded(None, &1), "no scene");
+    assert!(!table.keeps_recorded(Some(&1), &1), "the recorded scene is still checked");
+    let root = SceneLocation::Address(0x10_0000);
+    assert!(!root.keeps_recorded(Some(&2), &1));
+    assert!(!root.keeps_recorded(None, &1));
+}
