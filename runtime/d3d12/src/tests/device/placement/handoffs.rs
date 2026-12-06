@@ -1,4 +1,5 @@
-use super::boundaries;
+use super::{boundaries, order};
+use crate::device::placement::remapped::Overlap;
 
 #[test]
 fn raw_and_image_writes_reach_the_next_user_and_preserve_the_last_raw_write() {
@@ -65,4 +66,22 @@ fn one_primitive_requires_every_non_ia_access_to_be_independent() {
     assert!(ordered_inside(&draw, QueueBacked, true, |_| Ok(true)).unwrap());
     assert!(!ordered_inside(&draw, QueueBacked, true, |_| Ok(false)).unwrap());
     assert!(!ordered_inside(&draw, FixedOrMirroredBuffer, true, |_| unreachable!()).unwrap());
+}
+
+#[test]
+fn a_batch_without_phases_keeps_its_order_without_scanning_pages() {
+    let scan = || -> windows::core::Result<Overlap> { panic!("the page scan ran for a batch without phases") };
+    assert!(!order(false, true, false, || false, scan).unwrap());
+    assert!(!order(false, false, false, || false, scan).unwrap());
+}
+
+#[test]
+fn phases_run_only_for_a_conflict_they_can_order() {
+    let scanned = |overlap: Overlap| move || Ok(overlap);
+    assert!(!order(true, false, false, || false, scanned(Overlap::Independent)).unwrap());
+    assert!(order(true, false, false, || false, scanned(Overlap::QueueBacked)).unwrap());
+    assert!(order(true, true, false, || false, scanned(Overlap::Independent)).unwrap());
+    assert!(!order(true, true, false, || false, scanned(Overlap::FixedOrMirroredBuffer)).unwrap());
+    assert!(!order(true, true, true, || false, scanned(Overlap::QueueBacked)).unwrap());
+    assert!(!order(true, true, false, || true, scanned(Overlap::QueueBacked)).unwrap());
 }

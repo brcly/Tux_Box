@@ -1100,10 +1100,10 @@ pub(crate) unsafe fn submit(
     }
     // A first gather may skip an image XMem saw no write to even behind a
     // title fence wait: a write the wait still orders reaches the next batch.
-    // A queued remap not yet published can change the pages under an image.
-    let may_skip = !device.state.gpu_mappings.bindings_pending();
+    // A queued remap not yet published can change the pages under an image,
+    // which then gathers (`PendingBindings::touches`).
     let bindings = device.state.gpu_mappings.pending_bindings();
-    copies.execute(&device.native, queue, access, &placements.memory, &ordered, may_skip, &bindings, execute)?;
+    copies.execute(&device.native, queue, access, &placements.memory, &ordered, &bindings, execute)?;
     if let Some((readback, ..)) = &check {
         // SAFETY: `queue` is live, and the readback list was recorded and closed for it.
         unsafe { access.trace.list(queue, "comparison readback", &readback.list, tick) };

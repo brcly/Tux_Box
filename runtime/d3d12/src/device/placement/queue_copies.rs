@@ -1,5 +1,6 @@
 //! Move between Xbox page order and native image footprints on the guest queue.
 use super::*;
+use crate::commands::page_mapping::PendingBindings;
 use std::collections::HashSet;
 use std::mem::ManuallyDrop;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
@@ -293,7 +294,7 @@ impl QueuedCopies {
         reads: &[Arc<Texture>],
         writes: &[Arc<Texture>],
         gates: &Gates,
-        may_skip: bool,
+        may_skip: Option<&PendingBindings>,
     ) -> Result<Self> {
         let mut holds = Self::default();
         if reads.is_empty() {
@@ -301,8 +302,8 @@ impl QueuedCopies {
         }
         let dispatches = kind != D3D12_COMMAND_LIST_TYPE_COPY;
         let writers: HashSet<_> = writes.iter().map(Arc::as_ptr).collect();
-        let may_skip = may_skip && !gather_always();
-        if may_skip && reads.iter().any(|texture| lock(&texture.gathered).is_some()) {
+        let may_skip = may_skip.filter(|_| !gather_always());
+        if may_skip.is_some() && reads.iter().any(|texture| lock(&texture.gathered).is_some()) {
             // XMem's marks of CPU writes arrive with a scan.
             tracking::scan_since(tracking::arrival());
         }
@@ -310,7 +311,11 @@ impl QueuedCopies {
         // keeps overlapping textures eligible for a new gather.
         let seen = gpu_writes::begin();
         // A queued remap changes only the images over its pages.
-        let fresh: Vec<bool> = reads.iter().map(|texture| may_skip && unchanged(texture)).collect();
+        // A queued remap changes only the images over its pages.
+        let fresh: Vec<bool> = reads
+            .iter()
+            .map(|texture| may_skip.is_some_and(|pending| !pending.touches(&texture.range())) && unchanged(texture))
+            .collect();
         // Each texture moves through scratch on its own: size it to the largest.
         let (mut bytes, mut page_span) = (0, 0);
         for (texture, &fresh) in reads.iter().zip(&fresh) {

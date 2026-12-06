@@ -69,3 +69,17 @@ fn new_sparse_texture_reads_published_pages_while_a_remap_is_queued() {
     assert_eq!(read(&before), [7; 4]);
     assert_eq!(read(&after), [0; 4]);
 }
+
+#[test]
+fn a_pending_remap_touches_only_ranges_over_its_page() {
+    let mut state = State::default();
+    state.pending.insert((4, 3 * PAGE), (1, 1));
+    let pending = PendingBindings(Arc::new(Mutex::new(state)));
+    assert!(pending.any());
+    // An image elsewhere still holds what its pages held: it may skip its gather.
+    assert!(!pending.touches(&(PAGE..2 * PAGE)));
+    assert!(!pending.touches(&(4 * PAGE..5 * PAGE)));
+    // Inside the page, from an unaligned start, or across it.
+    assert!(pending.touches(&(3 * PAGE + 64..3 * PAGE + 128)));
+    assert!(pending.touches(&(2 * PAGE + 64..4 * PAGE)));
+}

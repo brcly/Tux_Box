@@ -149,6 +149,46 @@ pub(super) fn logged(planned: Result<Vec<queue_use::Batch>>) -> Result<Vec<queue
     })
 }
 
+/// Whether the batch runs in phases. Otherwise it keeps the whole-submission
+/// order, as for the aliases the submission reports, which is how such batches
+/// ran before images followed their pages: refusing them dropped every later
+/// batch on the queue.
+///
+/// Without phases that order is the only one, so the page scan (`overlap`),
+/// which visits every page of every image, is not run: it cost about 60 ms a
+/// submission once the world loaded, under the submission lock.
+fn order(
+    phases: bool,
+    direct: bool,
+    untracked: bool,
+    unbacked: impl FnOnce() -> bool,
+    overlap: impl FnOnce() -> Result<remapped::Overlap>,
+) -> Result<bool> {
+    if !phases {
+        if direct {
+            super::report_alias("an ordered batch without phases");
+        }
+        return Ok(false);
+    }
+    let overlap = overlap()?;
+    if !direct && overlap == remapped::Overlap::Independent {
+        return Ok(false);
+    }
+    let whole = if overlap == remapped::Overlap::FixedOrMirroredBuffer {
+        Some("a fixed or mirrored buffer over images in one batch")
+    } else if untracked {
+        Some("untracked copies in an ordered batch")
+    } else if unbacked() {
+        Some("an image without queue backing in an ordered batch")
+    } else {
+        None
+    };
+    if let Some(what) = whole {
+        super::report_alias(what);
+    }
+    Ok(whole.is_none())
+}
+
 /// Each image use in an ordered batch must be accounted for, including
 /// descriptors rewritten after Close. Only native page-backed resources can
 /// exchange bytes at GPU boundaries; a host upload mirror would remain stale.
@@ -165,27 +205,9 @@ pub(super) fn plan(
 ) -> Result<Vec<queue_use::Batch>> {
     let mapped = |texture: &Arc<Texture>| texture.queue_mapping().is_some() || texture.mapped_pages().is_some();
     let direct = copies.conflicts(|| reads.iter().any(mapped), || writes.iter().any(mapped));
-    let overlap = remapped::conflicts_in_batch(device, reads, writes, buffers, heaps, stable_gate)?;
-    if !direct && overlap == remapped::Overlap::Independent {
-        return Ok(Vec::new());
-    }
-    // Accesses only phases of queue-backed images can order keep the
-    // whole-submission order, as for the aliases the submission reports,
-    // which is how such batches ran before images followed their pages:
-    // refusing them dropped every later batch on the queue.
-    let whole = if phases.is_empty() {
-        Some("an ordered batch without phases")
-    } else if overlap == remapped::Overlap::FixedOrMirroredBuffer {
-        Some("a fixed or mirrored buffer over images in one batch")
-    } else if copies.untracked {
-        Some("untracked copies in an ordered batch")
-    } else if reads.iter().chain(writes).any(|t| t.queue_backing().is_none()) {
-        Some("an image without queue backing in an ordered batch")
-    } else {
-        None
-    };
-    if let Some(what) = whole {
-        super::report_alias(what);
+    let unbacked = || reads.iter().chain(writes).any(|t| t.queue_backing().is_none());
+    let overlap = || remapped::conflicts_in_batch(device, reads, writes, buffers, heaps, stable_gate);
+    if !order(!phases.is_empty(), direct, copies.untracked, unbacked, overlap)? {
         return Ok(Vec::new());
     }
     let unsupported = || windows::core::Error::from_hresult(E_NOTIMPL);

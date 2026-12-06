@@ -237,7 +237,6 @@ impl Batch {
         access: &QueueAccess,
         memory: &super::PlacementMemory,
         phases: &[Batch],
-        may_skip: bool,
         bindings: &crate::commands::page_mapping::PendingBindings,
         execute: impl FnOnce(&[super::Handoff], super::AroundWait<'_>) -> Result<()>,
     ) -> Result<()> {
@@ -260,10 +259,10 @@ impl Batch {
             phases
                 .iter()
                 .enumerate()
-                .map(|(index, part)| record(part, may_skip && index == 0))
+                .map(|(index, part)| record(part, (index == 0).then_some(bindings)))
                 .collect::<Result<Vec<_>>>()?
         } else {
-            vec![record(self, may_skip)?]
+            vec![record(self, Some(bindings))?]
         });
         let handoffs = if ordered { super::handoffs::lists(&copies) } else { Vec::new() };
         let worker = Worker::for_queue(access, &memory.queue_images, &memory.failed, device, kind)?;
@@ -354,7 +353,7 @@ impl Batch {
                     let (device, scratch, bindings) = (device.clone(), access.scratch.clone(), bindings.clone());
                     let (reads, writes, gates) = (self.reads.clone(), self.writes.clone(), self.gates.clone());
                     let again =
-                        move || QueuedCopies::record(&device, kind, &scratch, &reads, &writes, &gates, !bindings.any());
+                        move || QueuedCopies::record(&device, kind, &scratch, &reads, &writes, &gates, Some(&bindings));
                     open(&next, true, Some(Box::new(again)))?;
                     current = next;
                 }

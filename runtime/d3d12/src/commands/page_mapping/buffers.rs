@@ -116,6 +116,14 @@ impl PendingBindings {
     pub(crate) fn any(&self) -> bool {
         !self.0.lock().unwrap_or_else(|e| e.into_inner()).pending.is_empty()
     }
+
+    /// Whether a queued remap not yet published changes a page under `range`.
+    /// A remap elsewhere leaves what the range's pages hold as it was.
+    pub(crate) fn touches(&self, range: &Range<u64>) -> bool {
+        let pages = (range.start & !(PAGE - 1))..range.end;
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.pending.keys().any(|(_, va)| pages.contains(va))
+    }
 }
 
 impl State {
