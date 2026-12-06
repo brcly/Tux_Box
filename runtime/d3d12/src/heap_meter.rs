@@ -18,11 +18,33 @@ struct Counting;
 
 static HELD: AtomicUsize = AtomicUsize::new(0);
 
+// SAFETY: `GetEnvironmentVariableA` only reads the process environment and
+// writes into the caller's buffer, so no pointers outlive the call. The name
+// is static; the buffer is a stack local.
+unsafe extern "C" {
+    unsafe fn GetEnvironmentVariableA(name: *const std::ffi::c_char, buffer: *mut std::ffi::c_char, size: u32) -> u32;
+}
+
 /// Whether the ledger counts allocations. Read once; the launcher sets
 /// `TUXBOX_LOG` before the process starts, and the value cannot change mid-run.
+///
+/// The read must not go through `std::env::var_os`: this runs inside the global
+/// allocator, so an allocation made by the env lookup would re-enter
+/// [`Counting::alloc`] and recurse forever. A raw FFI read of a stack buffer
+/// never allocates.
 fn counting() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("TUXBOX_LOG").is_some())
+    *ON.get_or_init(|| {
+        // "stderr" and "1" are short; the full value is not needed.
+        const SIZE: u32 = 8;
+        let mut value = [0 as std::ffi::c_char; 8];
+        // SAFETY: `c"TUXBOX_LOG"` is a NUL-terminated literal and `value` an
+        // 8-byte stack buffer of the passed element count, so the call stays
+        // in bounds. The buffer is only read for its length.
+        let length = unsafe { GetEnvironmentVariableA(c"TUXBOX_LOG".as_ptr(), value.as_mut_ptr(), SIZE) };
+        // A nonzero return means the variable exists with content.
+        length > 0
+    })
 }
 
 // SAFETY: every call forwards to `System` with the same layout; the counter

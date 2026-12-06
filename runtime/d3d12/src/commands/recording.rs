@@ -355,7 +355,7 @@ pub(super) struct AliasSegment {
     pub(super) before_wait: usize,
 }
 
-/// Keep one entry per texture, in first-seen order. `track_texture` pushes
+/// Keep one entry per texture in first-seen order. `track_texture` pushes
 /// without scanning, so this runs once per phase instead of per insertion.
 fn dedup_first_seen(textures: &mut Vec<Arc<Texture>>) {
     if textures.len() < 2 {
@@ -366,24 +366,25 @@ fn dedup_first_seen(textures: &mut Vec<Arc<Texture>>) {
 }
 
 impl Recording {
-    /// The recording's accesses, moved into a phase instead of copied. The
-    /// phases are consumed by the batch that is built later, and dedup happens
-    /// here too, since `track_texture` does not scan.
-    pub(super) fn tail_phase(&mut self) -> placement::Phase {
-        let mut reads = std::mem::take(&mut self.placed_reads);
-        let mut writes = std::mem::take(&mut self.placed_writes);
+    /// Cloned into a phase for the batch being built. The recording retains
+    /// its working set so a replay of the same list builds the same phase
+    /// again, and dedup happens here (the O(n^2) scan is what `track_texture`
+    /// deliberately avoids at insertion time).
+    pub(super) fn tail_phase(&self) -> placement::Phase {
+        let mut reads = self.placed_reads.clone();
+        let mut writes = self.placed_writes.clone();
         dedup_first_seen(&mut reads);
         dedup_first_seen(&mut writes);
         placement::Phase {
             reads,
             writes,
-            heaps: std::mem::take(&mut self.sampled_heaps),
-            read_heaps: std::mem::take(&mut self.read_heaps),
-            fed_heaps: std::mem::take(&mut self.fed_heaps),
+            heaps: self.sampled_heaps.clone(),
+            read_heaps: self.read_heaps.clone(),
+            fed_heaps: self.fed_heaps.clone(),
             bitmaps: heap_writes::HeapWrites::submitted(&self.heap_writes).into_iter().collect(),
-            buffers: std::mem::take(&mut self.shader_buffers),
-            copies: std::mem::take(&mut self.buffer_copies),
-            command: std::mem::take(&mut self.phase_command),
+            buffers: self.shader_buffers.clone(),
+            copies: self.buffer_copies,
+            command: self.phase_command.clone(),
         }
     }
 
@@ -405,6 +406,14 @@ impl Recording {
             uses,
             before_wait: self.segments.len(),
         });
+        self.placed_reads.clear();
+        self.placed_writes.clear();
+        self.sampled_heaps.clear();
+        self.read_heaps.clear();
+        self.fed_heaps.clear();
+        self.shader_buffers = Default::default();
+        self.buffer_copies = Default::default();
+        self.phase_command = Default::default();
         // Each portion that records writes needs its own bitmap: a second
         // clear cannot wipe the first portion's evidence during replay.
         self.heap_writes = None;
