@@ -47,6 +47,10 @@ pub(super) fn buffer_at(
     use windows::Win32::Foundation::E_INVALIDARG;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
     use windows::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    // An address view of no elements still names a buffer. At a page start no
+    // import covers, 0 bytes made a buffer of width 0, which the host refuses,
+    // and the view's creation failed. One byte imports one 64 KiB page.
+    let bytes = bytes.max(1);
     if let Some(entry) = covering_buffer(device, address, bytes, stride, flags) {
         return Ok(Some(entry));
     }

@@ -335,6 +335,48 @@ void copy_memory(ID3D12Device* device) {
         throw std::runtime_error("memory copy overwrote its source");
 }
 
+// Address views (device slots 70 and 71) of no elements, each at the start of
+// title memory no import covers: the provider still names a buffer there. A
+// refusal fails the process.
+void empty_address_views(ID3D12Device* device) {
+    struct AddressSrv {
+        D3D12_SHADER_RESOURCE_VIEW_DESC view;
+        UINT64 address;
+    } srv{};
+    struct AddressUav {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC view;
+        UINT64 address, counter_address;
+        UINT memory_type;
+    } uav{};
+    // Kept for the process: the imports the views name pin these pages.
+    static Memory* read = new Memory(65536);
+    static Memory* written = new Memory(65536);
+    srv.view.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    srv.view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srv.view.Buffer.StructureByteStride = 16;
+    srv.address = read->address(0);
+    uav.view.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    uav.view.Buffer.StructureByteStride = 16;
+    uav.address = written->address(0);
+    D3D12_RESOURCE_DESC empty{};
+    empty.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    empty.Height = empty.DepthOrArraySize = empty.MipLevels = 1;
+    empty.SampleDesc.Count = 1;
+    empty.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    D3D12_DESCRIPTOR_HEAP_DESC heap_desc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
+    ComPtr<ID3D12DescriptorHeap> srv_heap, uav_heap;
+    check(device->CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(&srv_heap)), "create empty-SRV heap");
+    check(device->CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(&uav_heap)), "create empty-UAV heap");
+    using CreateAddressSrv = void(WINAPI*)(ID3D12Device*, const D3D12_RESOURCE_DESC*, const AddressSrv*,
+                                           D3D12_CPU_DESCRIPTOR_HANDLE);
+    using CreateAddressUav = void(WINAPI*)(ID3D12Device*, const D3D12_RESOURCE_DESC*, const AddressUav*,
+                                           D3D12_CPU_DESCRIPTOR_HANDLE);
+    const D3D12_CPU_DESCRIPTOR_HANDLE srv_cpu{method<frame_abi::CpuHandle>(srv_heap.Get(), 9)(srv_heap.Get())};
+    const D3D12_CPU_DESCRIPTOR_HANDLE uav_cpu{method<frame_abi::CpuHandle>(uav_heap.Get(), 9)(uav_heap.Get())};
+    method<CreateAddressSrv>(device, 70)(device, &empty, &srv, srv_cpu);
+    method<CreateAddressUav>(device, 71)(device, &empty, &uav, uav_cpu);
+}
+
 // Compare a direct queue waiting before and immediately after a buffer copy.
 // The compute producer remains unsubmitted during the observation window.
 void direct_copy_wait(ID3D12Device* device) {
@@ -6339,6 +6381,7 @@ constexpr Scenario scenarios[] = {
     {L"compute-frame", compute_frame},
     {L"skipped-command", skipped_command},
     {L"copy-memory", copy_memory},
+    {L"empty-address-views", empty_address_views},
     {L"direct-copy-wait", direct_copy_wait},
     {L"shared-texture", shared_texture},
     {L"shared-view", shared_view},
@@ -6459,7 +6502,7 @@ std::string narrow(const wchar_t* text) {
 }
 
 const wchar_t* const selftest_scenarios[] = {L"labels", L"queue-page-mappings", L"queue-texture-boundary", L"cross-queue",      L"cross-queue-late", L"compute-frame",
-                                             L"skipped-command",   L"copy-memory",      L"direct-copy-wait", L"shared-texture", L"shared-view",
+                                             L"skipped-command",   L"copy-memory",      L"empty-address-views", L"direct-copy-wait", L"shared-texture", L"shared-view",
                                              L"indirect-dispatch", L"gpu-indirect-dispatch", L"gpu-indirect-order",
                                              L"branch-chain", L"mesh-signature", L"mesh-signature-none",
                                              L"dispatch-wait", L"texture-readback", L"texture-publication", L"texture-publication-copy-queue",

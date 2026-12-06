@@ -46,7 +46,7 @@ BUILT_SUITES = {
                   ("runtime/dxc", "build.py", "Cargo.lock")),
 }
 # The scenarios of `lanes.exe --selftest`, one gate each.
-LANES_SCENARIOS = ("labels", "queue-page-mappings", "queue-texture-boundary", "cross-queue", "cross-queue-late", "compute-frame", "skipped-command", "copy-memory", "shared-texture",
+LANES_SCENARIOS = ("labels", "queue-page-mappings", "queue-texture-boundary", "cross-queue", "cross-queue-late", "compute-frame", "skipped-command", "copy-memory", "empty-address-views", "shared-texture",
                    "indirect-dispatch", "gpu-indirect-dispatch", "gpu-indirect-order", "mesh-signature",
                    "dispatch-wait", "direct-copy-wait", "texture-readback", "texture-publication", "texture-publication-copy-queue",
                    "placed-depth-uav", "xg-texture",
@@ -1789,6 +1789,7 @@ GATE_LABELS = {
     "lanes-selftest-compute-frame": "Compute queue frame submission",
     "lanes-selftest-skipped-command": "A skipped command leaving its list and fence write intact",
     "lanes-selftest-copy-memory": "CopyMemoryToMemoryX direction and contents",
+    "lanes-selftest-empty-address-views": "Address SRV and UAV of no elements at an uncovered page start",
     "lanes-selftest-shared-texture": "A waiting queue reading a texture another queue writes",
     "lanes-selftest-indirect-dispatch": "ExecuteIndirect matching a direct dispatch",
     "lanes-selftest-direct-copy-wait": "A direct queue waiting before and after a buffer copy",
