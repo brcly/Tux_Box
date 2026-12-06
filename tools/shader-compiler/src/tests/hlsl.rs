@@ -778,9 +778,11 @@ fn ff0_b64_checks_low_word_before_high_word() {
     );
 }
 
+#[cfg(feature = "direct-dxil")]
 #[path = "hlsl/direct_raster.rs"]
 mod direct_raster;
 
+#[cfg(feature = "direct-dxil")]
 #[path = "hlsl/direct_mesh_masks.rs"]
 mod direct_mesh_masks;
 
@@ -1048,6 +1050,7 @@ fn mixed_lane_wave32_preserves_width_and_encoding_guards() {
     assert!(mixed_lane_compute([32, 1, 1], &control).err().unwrap().contains("unsupported v_readlane_b32 encoding"));
 }
 
+#[cfg(feature = "direct-dxil")]
 #[test]
 fn mixed_wave32_directly_reads_a_constant_lane_of_an_ordinary_vgpr() {
     let words = [

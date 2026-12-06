@@ -155,7 +155,13 @@ MASK_CASES = tuple("mask-" + name for name in MASK)
 # it finds for these names. The half-* cases need the same lowering.
 DIRECT_MASK_CASES = ()
 DIRECT_CASES += DIRECT_MASK_CASES
-CASES = (*SOURCE_CASES, *("direct-" + case for case in DIRECT_CASES))
+# The retired direct DXIL backend draws these only with `--direct`.
+DIRECT_DRAWS = tuple("direct-" + case for case in DIRECT_CASES)
+CASES = SOURCE_CASES
+
+
+def drawn_cases(direct=False):
+    return (*CASES, *DIRECT_DRAWS) if direct else CASES
 
 # Groups of 128 vertices with this many three-component elements beside their
 # position: 58 components (29,696 bytes), and 64 components, exactly the
@@ -365,9 +371,9 @@ def varying_pixel(count):
             + "outputColor.Store(4*(uint(i.p.x)+uint(i.p.y)*8),ok);}")
 
 
-def validate(status, fields, adapter):
+def validate(status, fields, adapter, direct=False):
     expected = {f"{case}_{clip}{suffix}": adapter if suffix else "64"
-                for case in CASES for clip in ("full", "clipped") for suffix in ("", "_adapter")}
+                for case in drawn_cases(direct) for clip in ("full", "clipped") for suffix in ("", "_adapter")}
     return status == 0 and fields == expected
 
 
@@ -377,6 +383,8 @@ def main():
                  "compiler-dir", "work", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--adapter", required=True)
+    parser.add_argument("--direct", action="store_true",
+                        help="also draw the retired direct DXIL backend's output (needs xshader built with direct-dxil)")
     a = parser.parse_args()
     if a.work.exists() or a.output.exists():
         parser.error("fresh work and output required")
@@ -443,7 +451,7 @@ def main():
                            check=True, timeout=30)
             subprocess.run([a.dxv, dxil], check=True, timeout=30)
             hashes[case] = hashlib.sha256(source.read_bytes()).hexdigest()
-            if case in DIRECT_CASES:
+            if a.direct and case in DIRECT_CASES:
                 unsigned = trial / (case + ".direct")
                 signed = trial / ("direct-" + case + ".cso")
                 subprocess.run([a.emitter, source, "--dxil-out", unsigned, "--profile-out", profile],
@@ -481,14 +489,15 @@ def main():
         _, status, fields = run_gpu_guest(SRC/"translated_guest.cpp", "translated-mesh.exe", trial,
             a.work, a.proton, a.prefix, a.provider, a.compiler_dir,
             extra_env={"TUXBOX_NULL_PIPELINES": "0"}, timeout=90)
-    passed = validate(status, fields, a.adapter.lower())
+    passed = validate(status, fields, a.adapter.lower(), a.direct)
+    cases = drawn_cases(a.direct)
     report = dict(passed=passed, scope="Synthetic console NGG translated to desktop D3D12 mesh shader",
-                  adapter=a.adapter.lower(), cases=len(CASES)*2, compared_words=len(CASES)*128,
+                  adapter=a.adapter.lower(), cases=len(cases)*2, compared_words=len(cases)*128,
                   receipts=fields, source_sha256=hashes, declared_source_sha256=declared_hashes, guest_exit=status)
     with a.output.open("x") as stream:
         json.dump(report, stream, indent=2)
         stream.write("\n")
-    print(f"{len(CASES)*2} mesh draws; {len(CASES)*128} words expected; {'PASS' if passed else 'FAIL'}")
+    print(f"{len(cases)*2} mesh draws; {len(cases)*128} words expected; {'PASS' if passed else 'FAIL'}")
     return int(not passed)
 
 

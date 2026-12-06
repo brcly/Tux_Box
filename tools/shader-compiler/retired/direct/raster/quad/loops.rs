@@ -3,7 +3,7 @@
 use super::*;
 
 #[cfg(test)]
-#[path = "../../../../tests/hlsl/pixel_loop_masks.rs"]
+#[path = "../../../../src/tests/hlsl/pixel_loop_masks.rs"]
 mod tests;
 
 pub(in super::super) struct Frame {

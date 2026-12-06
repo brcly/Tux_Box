@@ -1,16 +1,16 @@
-import os
 from pathlib import Path
 import shutil
 import struct
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
+from tools.retired_direct import direct_compiler
 from tools.check_translated_mesh_gpu import CASES, assemble, program, shader, validate
 
 class TranslatedMeshControlTests(unittest.TestCase):
     def test_mesh_heap_declaration_requires_the_feature_bit(self):
         from examples.lanes.raster_fixture import mesh_heap_read
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         data = mesh_heap_read()
@@ -29,7 +29,7 @@ class TranslatedMeshControlTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 0 if enabled else 65, result.stderr)
 
     def test_mesh_declared_bindings_match_the_verified_root(self):
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         assembler = shutil.which("llvm-mc")
         if not compiler or not assembler:
             self.skipTest("requires xshader and llvm-mc")
@@ -69,7 +69,7 @@ class TranslatedMeshControlTests(unittest.TestCase):
         self.assertIn("widest-128", CASES)
 
     def test_direct_mesh_translates_a_vertex_count_guard(self):
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         assembler = shutil.which("llvm-mc")
         if not compiler or not assembler:
             self.skipTest("requires xshader and llvm-mc")
@@ -83,7 +83,7 @@ class TranslatedMeshControlTests(unittest.TestCase):
                     self.assertTrue(output.exists())
 
     def test_direct_mesh_requires_each_clip_and_packed_parameter_channel(self):
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         assembler = shutil.which("llvm-mc")
         if not compiler or not assembler:
             self.skipTest("requires xshader and llvm-mc")
@@ -103,7 +103,7 @@ class TranslatedMeshControlTests(unittest.TestCase):
                     self.assertEqual(output.exists(), name == "complete")
 
     def test_direct_mesh_scratch_read_needs_its_own_write(self):
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         assembler = shutil.which("llvm-mc")
         if not compiler or not assembler:
             self.skipTest("requires xshader and llvm-mc")
@@ -117,7 +117,7 @@ class TranslatedMeshControlTests(unittest.TestCase):
             self.assertFalse(output.exists())
 
     def test_raw_mesh_requires_the_complete_bound_descriptor(self):
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         assembler = shutil.which("llvm-mc")
         if not compiler or not assembler:
             self.skipTest("requires xshader and llvm-mc")
@@ -152,7 +152,7 @@ class TranslatedMeshControlTests(unittest.TestCase):
 
     def test_heap_read_and_indexed_read_use_the_mesh_pipeline_root(self):
         from examples.lanes.raster_fixture import MESH_HEAP_READ_CODE, mesh_heap_read, mesh_heap_stride, pack
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         # b500, followed by the runtime's slot map at t0,space32766 and,
@@ -203,7 +203,7 @@ class TranslatedMeshControlTests(unittest.TestCase):
                     self.assertEqual(output.exists(), valid)
 
     def test_mesh_first_lane_buffer_read_requires_a_converged_broadcast(self):
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         assembler = shutil.which("llvm-mc")
         if not compiler or not assembler:
             self.skipTest("requires xshader and llvm-mc")
@@ -228,7 +228,7 @@ class TranslatedMeshControlTests(unittest.TestCase):
                     self.assertEqual(out.exists(), valid)
 
     def test_direct_mesh_branch_requires_initialized_values_on_each_path(self):
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         assembler = shutil.which("llvm-mc")
         if not compiler or not assembler:
             self.skipTest("requires xshader and llvm-mc")

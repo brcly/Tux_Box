@@ -287,19 +287,22 @@ fn explicit_gather_mip_is_independent_of_entry_name() {
 
 #[test]
 fn scalar_store_uses_the_bound_class_only_for_its_register_and_space() {
-    use crate::hlsl::{translate_compute_dxil, with_store_view};
+    use crate::hlsl::with_store_view;
     use tuxbox_dxbc::store_view::Component;
     let shader = program("uint", words!(set(0, 0), set(1, 0), set(2, 0), set(3, ONE), [0xf020_1110, 0x0002_0704]));
+    #[cfg(feature = "direct-dxil")]
     let mut outputs = std::collections::BTreeSet::new();
     for (class, ty) in [(Component::Uint, "uint"), (Component::Sint, "int"), (Component::Float, "float")] {
         with_store_view(Some((1, 0, class)), || {
             let hlsl = super::translate(&shader).unwrap().hlsl;
             assert!(hlsl.contains(&format!("RWTexture3D<{ty}>")), "{hlsl}");
-            assert!(outputs.insert(translate_compute_dxil(&shader, false).unwrap().bytes));
+            #[cfg(feature = "direct-dxil")]
+            assert!(outputs.insert(crate::hlsl::translate_compute_dxil(&shader, false).unwrap().bytes));
         });
     }
+    #[cfg(feature = "direct-dxil")]
     with_store_view(Some((1, 1, Component::Sint)), || {
-        assert!(translate_compute_dxil(&shader, false).is_err());
+        assert!(crate::hlsl::translate_compute_dxil(&shader, false).is_err());
     });
     assert!(super::translate(&shader).unwrap().hlsl.contains("RWTexture3D<float4>"));
 }
@@ -378,6 +381,7 @@ fn integer_d16_images_for_the_gpu_check() {
     println!("BEGIN_HLSL\n{text}END_HLSL");
 }
 
+#[cfg(feature = "direct-dxil")]
 /// Print a direct DXIL fixture and the expected texels in lane-major order.
 fn print_direct_case(name: &str, shader: &ShaderExtract, registers: &[u8], expected: &str) {
     use crate::hlsl::{DirectProbe, translate_compute_dxil, with_direct_probe};
@@ -388,6 +392,7 @@ fn print_direct_case(name: &str, shader: &ShaderExtract, registers: &[u8], expec
     println!("//// {name} float | {expected}\n{hex}");
 }
 
+#[cfg(feature = "direct-dxil")]
 /// One group samples an 8x8 two-mip texture before, inside and after a counted
 /// loop. Moving U by 1/4 per lane selects mip 1 with derivatives. The loop's
 /// compatibility lowering selects mip 0, then the following sample uses quads again.

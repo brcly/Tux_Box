@@ -186,5 +186,5 @@ fn propagate(
 }
 
 #[cfg(test)]
-#[path = "../../../tests/hlsl/pixel_mask_equal.rs"]
+#[path = "../../../src/tests/hlsl/pixel_mask_equal.rs"]
 mod tests;

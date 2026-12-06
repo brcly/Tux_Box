@@ -541,5 +541,5 @@ pub(super) fn merge_defs(
 }
 
 #[cfg(test)]
-#[path = "../../../tests/hlsl/raster_branch.rs"]
+#[path = "../../../src/tests/hlsl/raster_branch.rs"]
 mod merge_numeric;

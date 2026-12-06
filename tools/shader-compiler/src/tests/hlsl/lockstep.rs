@@ -555,6 +555,7 @@ fn a_permute_behind_a_branch_keeps_the_wave_together() {
     assert_eq!(translated(&send).unwrap_err(), PERMUTE_BEHIND_BRANCH);
 }
 
+#[cfg(feature = "direct-dxil")]
 #[test]
 fn standalone_backward_permute_keeps_wave32_branches_and_rejects_scatter() {
     let direct = |words: &[u32], dims: [u32; 3], wave32_host| {
@@ -685,6 +686,7 @@ fn a_walk_in_a_group_of_32_with_rows_is_numbered_by_the_lane() {
     for group in [[8, 4, 1], [4, 8, 1]] {
         let shader = sweep_program(group);
         let translated = crate::hlsl::translate(&shader).expect("the walk translates");
+        #[cfg(feature = "direct-dxil")]
         assert_eq!(
             crate::hlsl::translate_compute_dxil(&shader, false).unwrap().bytes,
             *translated.direct.as_ref().unwrap()

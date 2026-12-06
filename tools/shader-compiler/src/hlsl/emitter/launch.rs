@@ -88,6 +88,7 @@ fn assigned(prologue: &str) -> BTreeSet<&str> {
 }
 
 impl Emitter<'_> {
+    #[cfg(feature = "direct-dxil")]
     /// The pixel primitive mask follows the last user-data register. The
     /// rasterizer supplies the corresponding primitive for host interpolation.
     pub(in crate::hlsl) fn pixel_primitive_mask(&self) -> Option<u8> {

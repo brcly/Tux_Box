@@ -210,9 +210,13 @@ int main() {
             if (id.rfind("plain-", 0) == 0 || id == "bad-index" || id == "clip-attributes-3" || id == "scratch-3"
                 || id.rfind("branch-", 0) == 0 || id.rfind("count-", 0) == 0 || id.rfind("guard-first-", 0) == 0 || id.rfind("scalar-", 0) == 0
                 || id == "wide-128" || id == "widest-128" || id.rfind("bound-", 0) == 0 || id.rfind("heap-", 0) == 0) {
+                // Direct DXIL is staged only when the check runs the retired
+                // direct backend (`--direct`).
                 const auto direct = "direct-" + id;
-                run(direct.c_str(), draw, false, file);
-                run(direct.c_str(), draw, true, file);
+                if (std::ifstream(direct + ".cso", std::ios::binary)) {
+                    run(direct.c_str(), draw, false, file);
+                    run(direct.c_str(), draw, true, file);
+                }
             }
         }
     } catch (const std::exception& e) {

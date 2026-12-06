@@ -184,6 +184,7 @@ fn loop_in_whole_console_waves_runs_two_lanes_per_thread() {
     for threads in [64, 128] {
         let shader = fixture::shader_loop_wave64(0x801b, threads);
         let translated = translate(&shader).unwrap();
+        #[cfg(feature = "direct-dxil")]
         assert_eq!(
             crate::hlsl::translate_compute_dxil(&shader, true).unwrap().bytes,
             *translated.direct.as_ref().unwrap()
@@ -204,6 +205,7 @@ fn loop_in_whole_console_waves_runs_two_lanes_per_thread() {
     }
 }
 
+#[cfg(feature = "direct-dxil")]
 #[test]
 fn standalone_swizzle_loop_requires_a_whole_wave_step() {
     use crate::hlsl::translate_compute_dxil;
@@ -220,6 +222,7 @@ fn standalone_swizzle_loop_requires_a_whole_wave_step() {
     }
 }
 
+#[cfg(feature = "direct-dxil")]
 #[test]
 fn direct_swizzle_loop_step_for_the_gpu_check() {
     use crate::hlsl::{DirectProbe, translate_compute_dxil, with_direct_probe};
@@ -241,6 +244,7 @@ fn direct_swizzle_loop_step_for_the_gpu_check() {
     println!("BEGIN_DIRECT\n{hex}\nEND_DIRECT");
 }
 
+#[cfg(feature = "direct-dxil")]
 #[test]
 fn paired_swizzle_loop_needs_group_uniform_arrival_at_a_group_barrier() {
     let mut shader = fixture::shader_loop_wave64(0x801b, 128);

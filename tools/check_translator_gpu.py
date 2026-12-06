@@ -4,6 +4,9 @@
 Each check assembles or builds synthetic console programs, translates them,
 runs the result on the GPU and compares every output word with a reference
 model. No game data is used. Builds the translator's example emitters first.
+
+The checks of the retired direct DXIL backend run only with `--direct`, which
+builds the translator with its `direct-dxil` feature.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -27,12 +30,20 @@ class Check:
 
     `emitter` names an example binary, or `xshader` for the compiler itself.
     `capture` names a unit test that prints the translation the tool runs and
-    the option that takes it.
+    the option that takes it. A capture taken with `--direct`, and the
+    `direct_extra` options, add the retired direct backend's program to a
+    check; `direct` marks a check of nothing else.
     """
 
-    def __init__(self, tool, *, emitter=None, capture=None, llvm=False, dxc=False, dxv=False, extra=()):
+    def __init__(self, tool, *, emitter=None, capture=None, llvm=False, dxc=False, dxv=False, extra=(),
+                 direct=False, direct_extra=()):
         self.tool, self.emitter, self.capture = tool, emitter, capture
         self.llvm, self.dxc, self.dxv, self.extra = llvm, dxc, dxv, extra
+        self.direct, self.direct_extra = direct, direct_extra
+
+    def captures(self, direct):
+        """Whether this run takes the unit test's program."""
+        return bool(self.capture) and (direct or self.capture[1] != "--direct")
 
 
 def assembled(tool, *extra):
@@ -96,7 +107,8 @@ CHECKS = {
     "straight-pixel-quads": Check("check_straight_pixel_quads", emitter="straight_pixel_quads", dxc=True),
     "quad-guard": Check("check_quad_guard_gpu", emitter="quad_guard", dxc=True),
     "pixel-interp": Check("check_pixel_interp", emitter="pixel_interp", dxc=True),
-    "translated-mesh": Check("check_translated_mesh_gpu", emitter="xshader", llvm=True, dxc=True),
+    "translated-mesh": Check("check_translated_mesh_gpu", emitter="xshader", llvm=True, dxc=True,
+                             direct_extra=("--direct",)),
     "bvh64-query": Check("check_bvh64_query", dxc=True,
                          capture=("bvh64_walk_for_the_gpu_check", "--hlsl")),
     "bvh32-query": Check("check_bvh64_query", dxc=True,
@@ -113,15 +125,18 @@ CHECKS = {
     "pixel-code-offset": Check("check_pixel_code_offset",
                                capture=("pixel_embedded_table_offset_is_bounded_and_aligned", "--hlsl"), dxc=True),
     "buffer-loads": Check("check_buffer_loads", capture=("buffer_loads_for_the_gpu_check", "--hlsl")),
-    "direct-sample-lod": Check("check_image_ops", capture=("direct_compute_sample_lod_for_the_gpu_check", "--direct")),
+    "direct-sample-lod": Check("check_image_ops", capture=("direct_compute_sample_lod_for_the_gpu_check", "--direct"),
+                               direct=True),
     "image-ops": Check("check_image_ops", capture=("image_ops_for_the_gpu_check", "--hlsl")),
     "image-d16-integer": Check("check_image_ops", capture=("integer_d16_images_for_the_gpu_check", "--hlsl")),
-    "direct-raster": Check("check_direct_raster", emitter="xshader", dxv=True),
-    "direct-heap-bitmap": Check("check_direct_heap_bitmap", emitter="xshader", dxc=True),
-    "direct-readlane-loop": Check("check_direct_readlane_loop", emitter="xshader", llvm=True, dxc=True),
-    "direct-heap-stride": Check("check_direct_heap_stride", emitter="xshader", dxc=True),
-    "direct-buffer-count": Check("check_buffer_count", capture=("direct_buffer_counts_for_the_gpu_check", "--direct")),
-    "direct-descriptor-size": Check("check_descriptor_size", capture=("direct_descriptor_size_for_the_gpu_check", "--direct")),
+    "direct-raster": Check("check_direct_raster", emitter="xshader", dxv=True, direct=True),
+    "direct-heap-bitmap": Check("check_direct_heap_bitmap", emitter="xshader", dxc=True, direct=True),
+    "direct-readlane-loop": Check("check_direct_readlane_loop", emitter="xshader", llvm=True, dxc=True, direct=True),
+    "direct-heap-stride": Check("check_direct_heap_stride", emitter="xshader", dxc=True, direct=True),
+    "direct-buffer-count": Check("check_buffer_count", capture=("direct_buffer_counts_for_the_gpu_check", "--direct"),
+                                 direct=True),
+    "direct-descriptor-size": Check("check_descriptor_size",
+                                    capture=("direct_descriptor_size_for_the_gpu_check", "--direct"), direct=True),
     "buffer-count": Check("check_buffer_count",
                           capture=("buffer_record_counts_for_the_gpu_check", "--hlsl")),
     "descriptor-size": Check("check_descriptor_size",
@@ -140,11 +155,21 @@ CHECKS = {
 }
 CARGO = ["--release", "--locked", "--target", TARGET, "--manifest-path", str(MANIFEST),
          "--target-dir", str(ROOT / "build/shader-compiler")]
+DIRECT_FEATURE = ["--features", "direct-dxil"]
 
 
-def build_emitters():
+def selected(only, direct):
+    """The checks to run: those named, or every check of the backends built."""
+    names = list(only or (name for name, check in CHECKS.items() if direct or not check.direct))
+    retired = [name for name in names if CHECKS[name].direct and not direct]
+    if retired:
+        raise ValueError(f"{', '.join(retired)} check the retired direct DXIL backend: pass --direct")
+    return names
+
+
+def build_emitters(direct=False):
     """Build the compiler and the example emitters. Returns each one's path."""
-    command = ["cargo", "build", *CARGO, "--bins"]
+    command = ["cargo", "build", *CARGO, *(DIRECT_FEATURE if direct else []), "--bins"]
     examples = sorted({check.emitter for check in CHECKS.values()} - {None, "xshader"})
     for example in examples:
         command += ["--example", example]
@@ -162,9 +187,10 @@ def printed_block(output):
     return found.group(2)
 
 
-def capture(test, path):
+def capture(test, path, direct=False):
     """Save the program that the shader compiler's unit test `test` prints."""
-    run = subprocess.run(["cargo", "test", *CARGO, "--lib", test, "--", "--nocapture", "--test-threads=1"],
+    features = DIRECT_FEATURE if direct else []
+    run = subprocess.run(["cargo", "test", *CARGO, *features, "--lib", test, "--", "--nocapture", "--test-threads=1"],
                          check=True, cwd=ROOT, capture_output=True, text=True, timeout=600)
     path.write_text(printed_block(run.stdout))
 
@@ -174,19 +200,21 @@ def capture_path(name, work):
     return work / f"{name}.{suffix}"
 
 
-def command_for(name, emitters, tools, host, work):
+def command_for(name, emitters, tools, host, work, direct=False):
     check = CHECKS[name]
     command = [sys.executable, str(ROOT / "tools" / f"{check.tool}.py"), *check.extra]
+    if direct:
+        command += check.direct_extra
     if check.emitter:
         command += ["--emitter", str(emitters[check.emitter])]
-    if check.capture:
+    if check.captures(direct):
         command += [check.capture[1], str(capture_path(name, work))]
 
     if check.llvm:
         command += ["--llvm-mc", str(tools["llvm-mc"])]
     if check.dxc:
         command += ["--dxc", str(tools["dxc"])]
-    if check.dxc or check.dxv or (check.capture and check.capture[1] == "--direct"):
+    if check.dxc or check.dxv or (check.captures(direct) and check.capture[1] == "--direct"):
         command += ["--dxv", str(tools["dxv"])]
     for option, value in host.items():
         command += [f"--{option}", str(value)]
@@ -249,7 +277,13 @@ def main(argv=None):
     ap.add_argument("--llvm-mc", default="llvm-mc")
     ap.add_argument("--adapter", required=True)
     ap.add_argument("--only", choices=tuple(CHECKS), action="append")
+    ap.add_argument("--direct", action="store_true",
+                    help="also check the retired direct DXIL backend (builds xshader with direct-dxil)")
     a = ap.parse_args(argv)
+    try:
+        names = selected(a.only, a.direct)
+    except ValueError as error:
+        ap.error(str(error))
     llvm_mc = shutil.which(a.llvm_mc)
     if not llvm_mc:
         ap.error("install llvm-mc from LLVM, or pass --llvm-mc")
@@ -261,7 +295,7 @@ def main(argv=None):
     if work.exists():
         ap.error("choose a fresh work directory")
     work.mkdir(parents=True)
-    emitters = build_emitters()
+    emitters = build_emitters(a.direct)
     device = select_adapter(a.adapter)
     print(f"adapter {a.adapter.lower()}: {device or 'default Vulkan device (vulkaninfo did not list it)'}",
           flush=True)
@@ -272,10 +306,10 @@ def main(argv=None):
         log = work / f"{name}.log"
         with log.open("w") as stream:
             try:
-                if CHECKS[name].capture:
-                    capture(CHECKS[name].capture[0], capture_path(name, work))
-                status = subprocess.run(command_for(name, emitters, tools, host, work), cwd=ROOT, stdout=stream,
-                                        stderr=subprocess.STDOUT, timeout=600).returncode
+                if CHECKS[name].captures(a.direct):
+                    capture(CHECKS[name].capture[0], capture_path(name, work), a.direct)
+                status = subprocess.run(command_for(name, emitters, tools, host, work, a.direct), cwd=ROOT,
+                                        stdout=stream, stderr=subprocess.STDOUT, timeout=600).returncode
             except subprocess.TimeoutExpired:
                 status = "timed out"
             except (subprocess.CalledProcessError, ValueError) as error:
@@ -291,7 +325,7 @@ def main(argv=None):
     # Each check has its own work directory, Wine prefix and sandbox. Results are
     # reported in the listed order.
     with ThreadPoolExecutor(check_jobs()) as pool:
-        for row, lines in pool.map(run_check, a.only or CHECKS):
+        for row, lines in pool.map(run_check, names):
             results.append(row)
             print(f"{'PASS' if row['passed'] else 'FAIL'}  {row['check']}  {row['summary']}", flush=True)
             if not row["passed"]:

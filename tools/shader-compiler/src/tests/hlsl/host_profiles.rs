@@ -96,11 +96,14 @@ fn every_host_profile_receives_the_recorded_translation() {
 fn direct_wave32_host_pairs_a_single_wave_first_lane_loop() {
     let &(_, threads, words) = programs::PROGRAMS.iter().find(|p| p.0 == "waterfall").unwrap();
     let shader = program(threads, words);
-    let wide = translate_compute_dxil(&shader, false).unwrap();
-    let narrow = translate_compute_dxil(&shader, true).expect("wave32 host can run two guest lanes per thread");
-    let paired = translate_paired_wave64(&shader).unwrap().direct.unwrap();
-    assert_eq!(narrow.bytes, paired);
-    assert_ne!(wide.bytes, narrow.bytes);
+    #[cfg(feature = "direct-dxil")]
+    {
+        let wide = translate_compute_dxil(&shader, false).unwrap();
+        let narrow = translate_compute_dxil(&shader, true).expect("wave32 host can run two guest lanes per thread");
+        let paired = translate_paired_wave64(&shader).unwrap().direct.unwrap();
+        assert_eq!(narrow.bytes, paired);
+        assert_ne!(wide.bytes, narrow.bytes);
+    }
     for other_size in [32, 63, 128] {
         assert!(!paired_wave64::single_wave_control(&program(other_size, words), other_size));
     }
@@ -121,9 +124,12 @@ fn single_guest_wave_votes_across_both_halves_on_a_wave32_host() {
             0xbf81_0000,
         ];
         let shader = program(64, &words);
-        let paired = translate_paired_wave64(&shader).unwrap().direct.unwrap();
-        let narrow = translate_compute_dxil(&shader, true).unwrap();
-        assert_eq!(narrow.bytes, paired);
+        #[cfg(feature = "direct-dxil")]
+        {
+            let paired = translate_paired_wave64(&shader).unwrap().direct.unwrap();
+            let narrow = translate_compute_dxil(&shader, true).unwrap();
+            assert_eq!(narrow.bytes, paired);
+        }
         for threads in [32, 128] {
             assert!(!paired_wave64::single_wave_control(&program(threads, &words), threads));
         }
@@ -189,6 +195,7 @@ fn a_group_of_32_threads_runs_as_the_lower_half_of_a_console_wave() {
     assert!(whole.contains("[numthreads(32, 1, 1)]") && whole.contains("exec_hi = 0xffffffffu,"), "{whole}");
 }
 
+#[cfg(feature = "direct-dxil")]
 #[test]
 fn direct_wave64_reduction_pads_a_single_partial_group() {
     let &(_, _, words) = programs::PROGRAMS.iter().find(|program| program.0 == "lane-sum-half-wave").unwrap();
@@ -263,6 +270,7 @@ fn register_relative_moves_index_one_table_of_lane_pairs() {
     assert!(!plain.contains("tb_v"), "{plain}");
 }
 
+#[cfg(feature = "direct-dxil")]
 #[test]
 fn host_doubles_shorten_live_default_mode_fma_only() {
     let compile = |mode: &[u32], output: u8, doubles: bool| {
@@ -294,8 +302,15 @@ fn hlsl_only_skips_the_optional_module_and_restores_the_default() {
     let &(_, threads, words) = programs::PROGRAMS.iter().find(|p| p.0 == "waterfall").unwrap();
     let shader = program(threads, words);
     let hlsl = hlsl_only(|| translate(&shader)).unwrap();
-    assert_eq!(hlsl.direct.unwrap_err(), "direct: HLSL-only translation");
     let both = translate(&shader).unwrap();
-    assert!(both.direct.is_ok());
+    #[cfg(feature = "direct-dxil")]
+    {
+        assert_eq!(hlsl.direct.as_ref().unwrap_err(), "direct: HLSL-only translation");
+        assert!(both.direct.is_ok());
+    }
+    #[cfg(not(feature = "direct-dxil"))]
+    for translated in [&hlsl, &both] {
+        assert_eq!(translated.direct.as_ref().unwrap_err(), crate::hlsl::DIRECT_RETIRED);
+    }
     assert_eq!(hlsl.hlsl, both.hlsl);
 }

@@ -23,6 +23,7 @@ impl WaitBarriers {
         }
     }
 
+    #[cfg(feature = "direct-dxil")]
     pub(super) fn needs_walk(&self, insns: &[Insn]) -> bool {
         if self.restored.is_empty() {
             return false;

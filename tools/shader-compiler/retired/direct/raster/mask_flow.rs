@@ -315,5 +315,5 @@ fn analyze(
 }
 
 #[cfg(test)]
-#[path = "../../../tests/hlsl/pixel_mask_flow.rs"]
+#[path = "../../../src/tests/hlsl/pixel_mask_flow.rs"]
 mod tests;

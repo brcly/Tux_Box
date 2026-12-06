@@ -215,6 +215,7 @@ pub(crate) fn waterfall_reads(body: &[Insn]) -> BTreeSet<usize> {
     found
 }
 
+#[cfg(feature = "direct-dxil")]
 /// Compare, EXEC update and loop-back of a recognized waterfall. Each mesh
 /// thread already holds its own index, so those instructions are not lowered.
 pub(crate) fn waterfall_skip(body: &[Insn]) -> BTreeSet<usize> {

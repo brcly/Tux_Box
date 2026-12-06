@@ -9,14 +9,21 @@ description = "Translate Xbox Series shader programs for the TuxBox host shader 
 [features]
 default = ["legacy-hlsl"]
 legacy-hlsl = []
+# The retired RDNA 2 → DXIL backend (`retired/direct`). Translations go through
+# HLSL and DXC; this keeps the old backend buildable for comparison.
+direct-dxil = ["dep:tuxbox-dxil"]
 
 [[bin]]
 name = "xshader"
 path = "src/main.rs"
 
+[[example]]
+name = "direct_registers"
+required-features = ["direct-dxil"]
+
 [dependencies]
 tuxbox-dxbc = { path = "../../runtime/dxbc", features = ["native-bindings"] }
-tuxbox-dxil = { path = "../dxil" }
+tuxbox-dxil = { path = "../dxil", optional = true }
 
 [lints]
 workspace = true

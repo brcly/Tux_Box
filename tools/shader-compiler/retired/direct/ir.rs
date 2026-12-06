@@ -791,5 +791,5 @@ pub(super) fn define(dx: &mut super::dx::Dx, function: tuxbox_dxil::module::Func
 }
 
 #[cfg(test)]
-#[path = "../../tests/hlsl/constant_phi.rs"]
+#[path = "../../src/tests/hlsl/constant_phi.rs"]
 mod constant_phi_tests;

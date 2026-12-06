@@ -795,6 +795,7 @@ fn sampler_waterfall_ignores_leading_null_moves() {
 }
 
 #[test]
+#[cfg(feature = "direct-dxil")]
 fn host_layout_rewrites_a_title_table_register() {
     use tuxbox_dxbc::rootsig::{RootParam, RootParamKind, RootRange, RootSig};
 

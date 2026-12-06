@@ -111,6 +111,7 @@ fn a_heap_buffer_read_is_not_noted() {
     assert!(!hlsl.contains("tb_note_heap_read(0xffffffffu)"), "{hlsl}");
 }
 
+#[cfg(feature = "direct-dxil")]
 #[test]
 fn standalone_image_store_and_load_accept_the_heap_bitmap_root() {
     for mut words in [STORE.to_vec(), LOAD.to_vec()] {
@@ -120,6 +121,7 @@ fn standalone_image_store_and_load_accept_the_heap_bitmap_root() {
     }
 }
 
+#[cfg(feature = "direct-dxil")]
 #[test]
 fn a_masked_heap_store_can_leave_only_bound_bitmap_accesses() {
     let features = |masked| {

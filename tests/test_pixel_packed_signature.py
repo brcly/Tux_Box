@@ -6,6 +6,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 
+from tools.retired_direct import direct_compiler
 from tools.check_direct_raster import program
 from tools.compare_direct_dxil import parts
 
@@ -25,7 +26,7 @@ def packed_pixel_program(registers=18, packed=(6, 7, 8)):
 
 class PackedPixelSignature(unittest.TestCase):
     def test_live_packed_rows_have_distinct_serialized_keys(self):
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:

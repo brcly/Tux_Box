@@ -179,5 +179,5 @@ impl Body {
 }
 
 #[cfg(test)]
-#[path = "../../../tests/hlsl/ssa_mask_bounds.rs"]
+#[path = "../../../src/tests/hlsl/ssa_mask_bounds.rs"]
 mod tests;

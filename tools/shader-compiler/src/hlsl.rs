@@ -19,9 +19,26 @@ use crate::{ShaderExtract, Stage};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
+// The direct DXIL backend is retired in favour of HLSL and DXC; its code is
+// kept in `retired/direct` and builds only with the `direct-dxil` feature.
+#[cfg(feature = "direct-dxil")]
+#[path = "../retired/direct/mod.rs"]
+mod direct;
+#[cfg(not(feature = "direct-dxil"))]
+#[path = "hlsl/direct_retired.rs"]
 mod direct;
 /// Registers in and out of a test program's records (`examples/direct_registers`).
+#[cfg(feature = "direct-dxil")]
 pub use direct::{Probe as DirectProbe, with_probe as with_direct_probe};
+
+/// Why a translation has no direct DXIL when the backend is not built.
+pub(in crate::hlsl) const DIRECT_RETIRED: &str =
+    "direct: the direct DXIL backend is retired (build with --features direct-dxil)";
+
+/// Whether this build lowers programs straight to DXIL (`direct-dxil`).
+pub(in crate::hlsl) const fn direct_enabled() -> bool {
+    cfg!(feature = "direct-dxil")
+}
 mod driver;
 mod emitter;
 use emitter::not_skipping;
@@ -92,7 +109,13 @@ pub fn hlsl_only<T>(run: impl FnOnce() -> T) -> T {
 }
 
 fn optional_direct(run: impl FnOnce() -> Result<Vec<u8>, String>) -> Result<Vec<u8>, String> {
-    if HLSL_ONLY.get() { Err("direct: HLSL-only translation".into()) } else { run() }
+    if !direct_enabled() {
+        Err(DIRECT_RETIRED.into())
+    } else if HLSL_ONLY.get() {
+        Err("direct: HLSL-only translation".into())
+    } else {
+        run()
+    }
 }
 
 /// The direct DXIL (`direct`) of this thread's last translation, or why it

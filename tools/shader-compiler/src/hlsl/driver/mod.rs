@@ -21,6 +21,9 @@ pub use probes::*;
 /// # Errors
 /// Returns the unsupported stage, instruction or interface when lowering cannot preserve it.
 pub fn translate_dxil(ex: &ShaderExtract, wave32_host: bool) -> Result<ShaderDxil, String> {
+    if !direct_enabled() {
+        return Err(DIRECT_RETIRED.into());
+    }
     if ex.stage == Stage::Compute {
         return translate_compute_dxil(ex, wave32_host);
     }

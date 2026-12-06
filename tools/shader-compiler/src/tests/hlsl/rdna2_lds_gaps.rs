@@ -161,6 +161,7 @@ fn group_memory_is_the_console_allocation_in_its_granules() {
     assert_eq!(lds_words_declared(Vec::new()), "#define TB_LDS_WORDS 8192u");
 }
 
+#[cfg(feature = "direct-dxil")]
 /// Exchange words between the two halves of a 64-lane group. The second
 /// exchange overwrites the first tile, so it also needs a read-to-write barrier.
 #[test]

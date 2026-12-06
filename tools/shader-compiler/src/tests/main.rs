@@ -60,4 +60,6 @@ fn formats_stride_report_and_capabilities_json() {
     assert!(caps.contains(r#""--stride-report""#), "{caps}");
     assert!(caps.contains(r#""--stride-hints""#), "{caps}");
     assert!(caps.contains(r#""--f64-host""#), "{caps}");
+    // Direct DXIL output is offered only where the retired backend is built.
+    assert_eq!(caps.contains(r#""--dxil-out""#), cfg!(feature = "direct-dxil"), "{caps}");
 }

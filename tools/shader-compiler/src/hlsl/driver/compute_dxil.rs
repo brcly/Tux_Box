@@ -20,6 +20,9 @@ pub type ComputeDxil = ShaderDxil;
 /// Reports unsupported stages, incomplete programs, incompatible wave sizes,
 /// and operations or binding plans the direct backend cannot reproduce.
 pub fn translate_compute_dxil(ex: &ShaderExtract, wave32_host: bool) -> Result<ComputeDxil, String> {
+    if !direct_enabled() {
+        return Err(DIRECT_RETIRED.into());
+    }
     if ex.stage != Stage::Compute {
         return Err(format!("direct: {:?} stage is not supported", ex.stage));
     }

@@ -196,6 +196,7 @@ fn texture_size_from_descriptor_fields_for_the_gpu_check() {
     println!("BEGIN_HLSL\n{}\nEND_HLSL", translated.hlsl);
 }
 
+#[cfg(feature = "direct-dxil")]
 /// Capture standalone DXIL whose output registers hold the bound view's dimensions.
 #[test]
 fn direct_descriptor_size_for_the_gpu_check() {
@@ -251,6 +252,7 @@ fn a_count_with_no_host_buffer_to_ask_is_refused() {
     let refused = |ex: &ShaderExtract| {
         let expected = "buffer record count read from a descriptor with no one host buffer";
         assert!(translate(ex).err().expect("refused").contains(expected));
+        #[cfg(feature = "direct-dxil")]
         assert_eq!(crate::hlsl::translate_compute_dxil(ex, false).err().expect("direct refusal"), expected);
     };
     // PSV names no buffer at t1.
@@ -306,6 +308,7 @@ fn buffer_record_counts_for_the_gpu_check() {
     println!("BEGIN_HLSL\n{text}END_HLSL");
 }
 
+#[cfg(feature = "direct-dxil")]
 /// The direct program copies the queried count to v4 for the readback probe.
 #[test]
 fn direct_buffer_counts_for_the_gpu_check() {

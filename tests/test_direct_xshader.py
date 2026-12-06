@@ -1,18 +1,17 @@
-import os
 from pathlib import Path
-import shutil
 import struct
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 
+from tools.retired_direct import direct_compiler
 from tools.reference.scarlett_worker_fixture import uav_shader
 
 
 class DirectCompute(unittest.TestCase):
     def test_uniform_branch_recovers_a_guarded_scalar_word(self):
         from tools.check_direct_raster import conditional_word_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("shader compiler unavailable")
         with TemporaryDirectory() as temp:
@@ -31,7 +30,7 @@ class DirectCompute(unittest.TestCase):
 
     def test_remaining_mask_loop_reads_a_fixed_typed_srv(self):
         from tools.check_direct_raster import remaining_mask_loop_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -45,7 +44,7 @@ class DirectCompute(unittest.TestCase):
 
     def test_remaining_masks_flow_through_loop_header_phis(self):
         from tools.check_direct_raster import remaining_mask_loop_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -65,7 +64,7 @@ class DirectCompute(unittest.TestCase):
 
     def test_quad_range_reduction_respects_quad_and_control_flow_boundaries(self):
         from tools.check_direct_raster import quad_range_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -80,7 +79,7 @@ class DirectCompute(unittest.TestCase):
 
     def test_raster_full_word_packs_and_wave32_numeric_vcc_high(self):
         from tools.check_direct_raster import raster_byte_pack_program, wave32_scalar_hi_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -96,7 +95,7 @@ class DirectCompute(unittest.TestCase):
 
     def test_scalar_loop_execz_guards_cannot_reactivate_skipped_quads(self):
         from tools.check_direct_raster import masked_scalar_loop_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -115,7 +114,7 @@ class DirectCompute(unittest.TestCase):
 
     def test_scalar_loops_can_restore_and_reselect_exec_on_each_trip(self):
         from tools.check_direct_raster import masked_scalar_loop_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -130,7 +129,7 @@ class DirectCompute(unittest.TestCase):
 
     def test_nested_scalar_loops_keep_separate_headers_and_round_counters(self):
         from tools.check_direct_raster import nested_counted_loop_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -146,7 +145,7 @@ class DirectCompute(unittest.TestCase):
 
     def test_shrinking_loops_accept_temporary_masks_and_scalar_branches(self):
         from tools.check_direct_raster import shrinking_exec_loop_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -161,7 +160,7 @@ class DirectCompute(unittest.TestCase):
 
     def test_pixel_loops_can_reduce_exec_until_every_quad_is_done(self):
         from tools.check_direct_raster import shrinking_exec_loop_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -181,7 +180,7 @@ class DirectCompute(unittest.TestCase):
 
     def test_a_selected_mask_has_no_bits_outside_its_parent(self):
         from tools.check_direct_raster import mask_difference_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -199,7 +198,7 @@ class DirectCompute(unittest.TestCase):
 
     def test_scalar_counter_after_a_pixel_selection_without_execz(self):
         from tools.check_direct_raster import unskipped_counter_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -214,7 +213,7 @@ class DirectCompute(unittest.TestCase):
 
     def test_scalar_counted_loops_inside_an_execz_guard(self):
         from tools.check_direct_raster import selected_counted_loop_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -234,7 +233,7 @@ class DirectCompute(unittest.TestCase):
 
     def test_pixel_texture_min_requires_covered_defined_nonreturning_inputs(self):
         from tools.check_direct_raster import texture_min_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -254,7 +253,7 @@ class DirectCompute(unittest.TestCase):
 
     def test_mask_changes_join_before_the_ancestor_restore(self):
         from tools.check_direct_raster import forward_mask_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -269,7 +268,7 @@ class DirectCompute(unittest.TestCase):
 
     def test_execz_can_guard_an_existing_selection(self):
         from tools.check_direct_raster import shared_restore_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -284,7 +283,7 @@ class DirectCompute(unittest.TestCase):
 
     def test_uniform_branch_can_join_at_the_exec_restore(self):
         from tools.check_direct_raster import guarded_branch_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -297,7 +296,7 @@ class DirectCompute(unittest.TestCase):
 
     def test_nested_saveexec_can_share_its_ancestor_restore(self):
         from tools.check_direct_raster import shared_restore_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -313,7 +312,7 @@ class DirectCompute(unittest.TestCase):
 
     def test_uniform_data_flow_through_ported_numeric_operations(self):
         from tools.check_direct_raster import uniform_chain_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -328,7 +327,7 @@ class DirectCompute(unittest.TestCase):
 
     def test_uniform_value_survives_a_strict_subset_of_its_mask(self):
         from tools.check_direct_raster import uniform_chain_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -341,7 +340,7 @@ class DirectCompute(unittest.TestCase):
 
     def test_forward_mask_flow_keeps_exec_inside_the_guard(self):
         from tools.check_direct_raster import forward_mask_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -356,7 +355,7 @@ class DirectCompute(unittest.TestCase):
                         self.assertEqual(result.returncode, 65 if shape in ("widen", "scalar_escape") else 0, result.stderr)
 
     def test_dxil_only_compute_cli(self):
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("set TUXBOX_XSHADER to exercise the compiler")
         with TemporaryDirectory() as work:
@@ -399,7 +398,7 @@ class DirectCompute(unittest.TestCase):
 class DirectRaster(unittest.TestCase):
     def test_selected_half_to_float_with_output_scaling(self):
         from tools.check_direct_raster import program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -419,7 +418,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_conservative_depth_uses_mrtz_x_and_preserves_the_semantic(self):
         from tools.check_direct_raster import program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         code = (0x7e0002ff, 0x3e000000, 0xf8001881, 0, 0xbf810000)
@@ -439,7 +438,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_conservative_depth_requires_the_guest_position_mode(self):
         from tools.check_direct_raster import conservative_position_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -457,7 +456,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_uniform_quad_exchange_controls_wave_branch(self):
         from tools.check_direct_raster import quad_sum_branch_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -474,7 +473,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_nested_numeric_arm_can_have_a_guarded_complement(self):
         from tools.check_direct_raster import unskipped_nested_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -491,7 +490,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_guarded_uniform_select_can_feed_readfirstlane(self):
         from tools.check_direct_raster import combined_vcc_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -509,7 +508,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_terminal_null_export_allows_scheduling_waits(self):
         from tools.check_direct_raster import survivor_execz_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -521,7 +520,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_acyclic_backward_edges_are_not_treated_as_loops(self):
         from tools.check_direct_raster import backward_diamond_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -536,7 +535,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_parent_vector_definitions_survive_a_subset_mask_restore(self):
         from tools.check_direct_raster import subset_restore_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -551,7 +550,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_scalar_loops_preserve_proven_entry_exec_and_relative_predicates(self):
         from tools.check_direct_raster import PARENT_PREDICATES, parent_predicate_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -571,7 +570,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_uniform_branches_join_known_saved_masks_and_vcc_predicates(self):
         from tools.check_direct_raster import JOINED_MASKS, joined_mask_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -594,7 +593,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_pixel_typed_buffer_reads_require_a_typed_view_and_element_index(self):
         from tools.check_direct_raster import TYPED_BUFFER_READS, typed_buffer_read_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -613,7 +612,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_texture_extrema_validate_volume_coordinates_and_atomic_flags(self):
         from tools.check_direct_raster import TEXTURE_EXTREMA, texture_min_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -632,7 +631,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_uniform_predicates_can_be_restricted_to_a_child_exec(self):
         from tools.check_direct_raster import PARENT_PREDICATES, parent_predicate_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -651,7 +650,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_nested_vcc_loops_keep_invariant_vector_broadcasts_after_sealing(self):
         from tools.check_direct_raster import nested_vcc_loop_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -666,7 +665,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_heap_texture_dimension_queries_validate_the_complete_descriptor(self):
         from tools.check_direct_raster import HEAP_RESOURCE_INFOS, resource_info_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -685,7 +684,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_texture_dimension_queries_pack_only_requested_fields(self):
         from tools.check_direct_raster import RESOURCE_INFOS, resource_info_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -704,7 +703,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_loop_invariant_table_high_words_remain_known_constants(self):
         from tools.check_direct_raster import descriptor_loop_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -719,7 +718,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_numeric_vcc_words_have_a_distinct_lifetime_from_lane_predicates(self):
         from tools.check_direct_raster import scalar_vcc_scratch_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -740,7 +739,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_uniform_vcc_loops_can_load_and_sample_resources(self):
         from tools.check_direct_raster import counted_resource_loop_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -758,7 +757,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_typed_buffer_extrema_preserve_unsigned_and_signed_comparisons(self):
         from tools.check_direct_raster import TYPED_EXTREMA, buffer_extremum_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -772,7 +771,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_buffer_extrema_need_covered_nonreturning_defined_operands(self):
         from tools.check_direct_raster import BUFFER_EXTREMA, buffer_extremum_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -791,7 +790,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_unskipped_selection_can_discard_its_complement(self):
         from tools.check_direct_raster import complement_kill_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -806,7 +805,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_selected_arm_can_join_before_a_narrower_restore(self):
         from tools.check_direct_raster import aliased_saveexec_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -821,7 +820,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_saveexec_can_restore_an_unclobbered_alias_of_its_entry(self):
         from tools.check_direct_raster import aliased_saveexec_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -840,7 +839,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_guarded_uniform_mask_combinations_keep_their_exec_domain(self):
         from tools.check_direct_raster import combined_vcc_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -865,7 +864,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_guarded_quad_broadcasts_keep_inactive_sources_zero(self):
         from tools.check_direct_raster import GUARDED_QUADS, guarded_quad_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -885,7 +884,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_vertex_cmpx_preserves_only_unwritten_vcc(self):
         from tools.check_direct_raster import flat_heap_texel_vertex_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -900,7 +899,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_vertex_narrowing_regions_share_only_the_enclosing_restore(self):
         from tools.check_direct_raster import shared_heap_texel_vertex_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -918,7 +917,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_vertex_readonly_regions_preserve_mask_and_scalar_lifetimes(self):
         from tools.check_direct_raster import guarded_heap_texel_vertex_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -941,7 +940,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_vertex_heap_texture_loads_require_a_complete_descriptor(self):
         from tools.check_direct_raster import heap_texel_vertex_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -966,7 +965,7 @@ class DirectRaster(unittest.TestCase):
     def test_vertex_and_pixel_comparison_matches_standalone(self):
         from tools.check_direct_raster import programs
 
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("set TUXBOX_XSHADER to exercise the compiler")
         with TemporaryDirectory() as work:
@@ -998,7 +997,7 @@ class DirectRaster(unittest.TestCase):
     def test_merged_vertex_requires_its_own_lane_record_and_next_stage(self):
         from tools.check_direct_raster import merged_vertex_code, program
 
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("set TUXBOX_XSHADER to exercise the compiler")
         inputs = [("POSITION", 0, 0, 3, 0, 3, 3), ("TEXCOORD", 1, 0, 3, 1, 3, 3)]
@@ -1026,7 +1025,7 @@ class DirectRaster(unittest.TestCase):
         from examples.lanes.raster_fixture import SAMPLER_PIXEL_RESOURCES, SAMPLER_PIXEL_USED, SAMPLER_PIXEL_USER
         from tools.check_direct_raster import masked_sample_code, program
 
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("set TUXBOX_XSHADER to exercise the compiler")
         cases = [
@@ -1053,7 +1052,7 @@ class DirectRaster(unittest.TestCase):
         from examples.lanes.raster_fixture import SAMPLER_PIXEL_RESOURCES, SAMPLER_PIXEL_USED, SAMPLER_PIXEL_USER
         from tools.check_direct_raster import masked_compare_code, program
 
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("set TUXBOX_XSHADER to exercise the compiler")
         with TemporaryDirectory() as work:
@@ -1073,7 +1072,7 @@ class DirectRaster(unittest.TestCase):
     def test_nested_exec_edges_preserve_lane_and_scalar_definitions(self):
         from tools.check_direct_raster import program
 
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("set TUXBOX_XSHADER to exercise the compiler")
         # s10 saves original coverage. s12 saves the outer selected mask.
@@ -1098,7 +1097,7 @@ class DirectRaster(unittest.TestCase):
     def test_only_an_empty_mask_can_ignore_an_uninitialized_move(self):
         from tools.check_direct_raster import survivor_execz_program
 
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("set TUXBOX_XSHADER to exercise the compiler")
         # Restore survivors before the v99 read. The move now has active lanes.
@@ -1111,7 +1110,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_pixel_scalar_counted_loops_preserve_their_entry_state(self):
         from tools.check_direct_raster import COUNTED_LOOPS, counted_loop_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -1130,7 +1129,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_pixel_typed_stores_require_covered_lanes_and_all_four_words(self):
         from tools.check_direct_raster import TYPED_BUFFER_STORES, typed_buffer_store_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -1145,7 +1144,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_raster_integer_operations_check_their_consumed_words(self):
         from tools.check_direct_raster import vector_limits_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -1159,7 +1158,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_rotated_vector_copy_runs_only_on_the_back_edge(self):
         from tools.check_direct_raster import rotated_copy_loop_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -1173,7 +1172,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_remaining_mask_guards_only_proven_nonempty_loop_comparisons(self):
         from tools.check_direct_raster import rotated_predicate_loop_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -1188,7 +1187,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_loop_complement_preserves_its_incoming_broadcast(self):
         from tools.check_direct_raster import loop_complement_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -1202,7 +1201,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_loop_header_preserves_predicate_type(self):
         from tools.check_direct_raster import predicate_loop_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -1216,7 +1215,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_pixel_scalar_loops_load_and_sample_with_stable_bindings(self):
         from tools.check_direct_raster import COUNTED_RESOURCE_LOOPS, counted_resource_loop_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -1241,7 +1240,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_nested_predication_accepts_scalar_selected_lane_masks(self):
         from tools.check_direct_raster import MASK_SELECTIONS, selected_mask_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -1261,7 +1260,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_nested_sampling_accepts_heap_samplers_and_explicit_lod(self):
         from tools.check_direct_raster import nested_sample_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -1281,7 +1280,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_unskipped_inner_masks_reconverge_inside_the_outer_arm(self):
         from tools.check_direct_raster import unskipped_nested_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -1302,7 +1301,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_guarded_vcc_requires_uniform_inputs_and_its_own_exec_guard(self):
         from tools.check_direct_raster import GUARDED_VCCS, guarded_vcc_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -1325,7 +1324,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_predicated_immediate_scalar_comparison_defines_scc(self):
         from tools.check_direct_raster import guarded_branch_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -1341,7 +1340,7 @@ class DirectRaster(unittest.TestCase):
     def test_pixel_loop_rejects_varying_induction(self):
         from tools.check_direct_raster import uniform_loop_program
 
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("set TUXBOX_XSHADER to exercise the compiler")
         with TemporaryDirectory() as tmp:
@@ -1354,7 +1353,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_nested_exec_regions_keep_their_own_restore(self):
         from tools.check_direct_raster import nested_guard_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -1371,7 +1370,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_nested_cmpx_can_share_a_terminal_restore(self):
         from tools.check_direct_raster import nested_guard_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -1383,7 +1382,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_nested_sample_regions_translate_both_mask_forms(self):
         from tools.check_direct_raster import nested_sample_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -1398,7 +1397,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_nested_heap_sample_uses_the_same_exec_guards(self):
         from tools.check_direct_raster import nested_sample_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -1412,7 +1411,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_signed_minimum_and_maximum_use_the_vector_backend(self):
         from tools.check_direct_raster import signed_minmax_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -1424,7 +1423,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_guarded_cube_sample_preserves_the_inactive_lanes(self):
         from tools.check_direct_raster import cube_sample_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -1436,7 +1435,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_heap_cube_samples_on_both_wave_widths(self):
         from tools.check_direct_raster import cube_sample_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -1450,7 +1449,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_pixel_gradient_sample_reads_the_trailing_clamp(self):
         from tools.check_direct_raster import cube_sample_program, planar_gradient_clamp_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -1475,7 +1474,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_heap_cube_explicit_lod_requires_its_fourth_address(self):
         from tools.check_direct_raster import cube_sample_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -1489,7 +1488,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_guarded_scalar_branch_stays_inside_its_exec_region(self):
         from tools.check_direct_raster import guarded_branch_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as work:
@@ -1505,7 +1504,7 @@ class DirectRaster(unittest.TestCase):
     def test_guarded_first_lane_checks_its_input_and_output_scope(self):
         from tools.check_direct_raster import guarded_first_lane_program, guarded_scalar_program
 
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("set TUXBOX_XSHADER to exercise the compiler")
         cases = [
@@ -1525,7 +1524,7 @@ class DirectRaster(unittest.TestCase):
     def test_vertex_complement_cannot_supply_wave_scc(self):
         from tools.check_direct_raster import raw_vertex_program
 
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("set TUXBOX_XSHADER to exercise the compiler")
         # An always-true comparison sets active bits. Inverting all 64 bits
@@ -1540,7 +1539,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_a_bounded_execz_guard_proves_a_nonempty_first_lane_read(self):
         from tools.check_direct_raster import alias_guard_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as tmp:
@@ -1554,7 +1553,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_array_depth_comparisons_validate_the_reference_and_layer(self):
         from tools.check_direct_raster import ARRAY_COMPARISONS, array_comparison_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as tmp:
@@ -1570,7 +1569,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_secondary_carry_masks_cannot_escape_a_skipped_quad(self):
         from tools.check_direct_raster import GUARDED_CARRIES, guarded_carry_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as tmp:
@@ -1584,7 +1583,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_rotated_mask_loops_evaluate_the_entry_test_before_the_body(self):
         from tools.check_direct_raster import rotated_predicate_loop_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as tmp:
@@ -1607,7 +1606,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_guarded_rounding_changes_cannot_escape_to_later_half_operations(self):
         from tools.check_direct_raster import GUARDED_ROUNDING, guarded_rounding_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as tmp:
@@ -1624,7 +1623,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_pixel_uint64_texture_atomics_validate_both_data_words(self):
         from tools.check_direct_raster import WIDE_TEXTURE_ATOMICS, texture_min_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as tmp:
@@ -1641,7 +1640,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_covered_arithmetic_preserves_partial_lanes_until_restore(self):
         from tools.check_direct_raster import covered_alu_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as tmp:
@@ -1655,7 +1654,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_full_word_proofs_win_over_overlapping_low_half_proofs(self):
         from tools.check_direct_raster import strongest_definition_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as tmp:
@@ -1671,7 +1670,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_nested_lane_regions_do_not_define_untouched_high_halves(self):
         from tools.check_direct_raster import nested_partial_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as tmp:
@@ -1685,7 +1684,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_execz_guards_preserve_proven_entry_mask_aliases(self):
         from tools.check_direct_raster import alias_guard_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as tmp:
@@ -1703,7 +1702,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_joined_mask_phis_retain_each_arms_initialization(self):
         from tools.check_direct_raster import joined_validity_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as tmp:
@@ -1721,7 +1720,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_mask_snapshots_retain_initialized_low_halves(self):
         from tools.check_direct_raster import partial_mask_restore_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as tmp:
@@ -1737,7 +1736,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_pixel_dimensional_texel_loads_use_all_coordinates(self):
         from tools.check_direct_raster import DIMENSIONAL_LOADS, dimensional_load_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as tmp:
@@ -1753,7 +1752,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_rotated_mask_loops_skip_the_back_edge_restore_on_the_first_trip(self):
         from tools.check_direct_raster import rotated_mask_loop_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as tmp:
@@ -1769,7 +1768,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_pixel_sdwa_comparisons_keep_source_selection_and_mask_destinations(self):
         from tools.check_direct_raster import SDWA_COMPARES, sdwa_compare_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as tmp:
@@ -1785,7 +1784,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_pixel_carry_outputs_supply_verified_predicate_inputs(self):
         from tools.check_direct_raster import CARRY_CHAINS, carry_chain_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as tmp:
@@ -1806,7 +1805,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_pixel_pair_shifts_validate_both_input_and_output_words(self):
         from tools.check_direct_raster import PAIR_SHIFTS, pair_shift_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as tmp:
@@ -1822,7 +1821,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_independent_waterfall_lanes_use_their_own_descriptor_group(self):
         from tools.check_direct_raster import LANE_WATERFALLS, lane_waterfall_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as tmp:
@@ -1846,7 +1845,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_relocation_preserves_private_sampler_site_bindings(self):
         from tools.check_direct_raster import private_sampler_layout_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as tmp:
@@ -1859,7 +1858,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_uniform_waterfalls_execute_one_guest_iteration(self):
         from tools.check_direct_raster import uniform_waterfall_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as tmp:
@@ -1874,7 +1873,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_whole_quad_initialization_survives_further_discards(self):
         from tools.check_direct_raster import shrinking_quad_validity_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as tmp:
@@ -1888,7 +1887,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_vector_validity_accumulates_across_masked_writes(self):
         from tools.check_direct_raster import accumulated_validity_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as tmp:
@@ -1902,7 +1901,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_pixel_predicates_validate_half_and_pair_operands(self):
         from tools.check_direct_raster import NARROW_COMPARES, narrow_compare_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as tmp:
@@ -1919,7 +1918,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_pixel_samples_support_declared_line_and_volume_views(self):
         from tools.check_direct_raster import DIMENSIONAL_SAMPLES, dimensional_sample_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as tmp:
@@ -1932,7 +1931,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_half_conversions_preserve_partial_register_initialization(self):
         from tools.check_direct_raster import HALF_CONVERSIONS, half_conversion_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as tmp:
@@ -1949,7 +1948,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_a_loop_header_cannot_broadcast_a_conditionally_updated_vector(self):
         from tools.check_direct_raster import loop_uniformity_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as tmp:
@@ -1963,7 +1962,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_unskipped_cmpx_chains_restore_their_original_mask(self):
         from tools.check_direct_raster import UNSKIPPED_CHAINS, unskipped_chain_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as tmp:
@@ -1980,7 +1979,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_terminal_exports_share_one_verified_valid_pixel_mask(self):
         from tools.check_direct_raster import TERMINAL_EXPORTS, terminal_export_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as tmp:
@@ -1998,7 +1997,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_nested_live_mask_updates_can_rejoin_unselected_quads(self):
         from tools.check_direct_raster import nested_live_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as tmp:
@@ -2013,7 +2012,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_shared_exec_backups_survive_bypassed_scalar_writes(self):
         from tools.check_direct_raster import shared_backup_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as tmp:
@@ -2027,7 +2026,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_uniform_indexed_buffer_reads_supply_first_lane_values(self):
         from tools.check_direct_raster import UNIFORM_BUFFERS, uniform_buffer_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as tmp:
@@ -2044,7 +2043,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_scalar_extrema_keep_unsigned_values_and_scc(self):
         from tools.check_direct_raster import SCALAR_LIMITS, scalar_limits_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as tmp:
@@ -2057,7 +2056,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_uniform_texture_samples_supply_first_lane_reads(self):
         from tools.check_direct_raster import UNIFORM_SAMPLES, uniform_sample_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as tmp:
@@ -2073,7 +2072,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_selections_can_cross_a_scalar_branch_join(self):
         from tools.check_direct_raster import crossing_nested_program, crossing_selection_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as tmp:
@@ -2090,7 +2089,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_scalar_joins_preserve_parent_relative_predicates(self):
         from tools.check_direct_raster import relative_join_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as tmp:
@@ -2105,7 +2104,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_empty_discard_edge_preserves_scalar_side_effects(self):
         from tools.check_direct_raster import guarded_discard_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as tmp:
@@ -2120,7 +2119,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_guarded_discard_restores_coverage_without_wqm(self):
         from tools.check_direct_raster import guarded_coverage_kill_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("requires xshader")
         with TemporaryDirectory() as tmp:
@@ -2134,7 +2133,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_vcc_arm_requires_equal_live_results(self):
         from tools.check_direct_raster import quad_sign_program, same_first_lane_program, selected_first_lane_program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("set TUXBOX_XSHADER to exercise the compiler")
         with TemporaryDirectory() as tmp:
@@ -2156,7 +2155,7 @@ class DirectRaster(unittest.TestCase):
 
     def test_straight_line_nested_selection_before_discard(self):
         from tools.check_direct_raster import program
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("set TUXBOX_XSHADER to exercise the compiler")
         with TemporaryDirectory() as tmp:
@@ -2182,7 +2181,7 @@ class DirectRaster(unittest.TestCase):
     def test_uniform_subset_kill_checks_its_condition_and_skipped_scalar(self):
         from tools.check_direct_raster import uniform_subset_kill_program
 
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("set TUXBOX_XSHADER to exercise the compiler")
         cases = [
@@ -2202,7 +2201,7 @@ class DirectRaster(unittest.TestCase):
     def test_varying_accumulator_cannot_supply_a_uniform_branch(self):
         from tools.check_direct_raster import program
 
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("set TUXBOX_XSHADER to exercise the compiler")
         # Both factors are 1, but the destination initially holds fragment X.
@@ -2219,7 +2218,7 @@ class DirectRaster(unittest.TestCase):
     def test_pixel_uniform_join_requires_a_uniform_value_on_each_edge(self):
         from tools.check_direct_raster import program
 
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("set TUXBOX_XSHADER to exercise the compiler")
         # v4 is uniform before the branch. On one edge it receives pixel X,
@@ -2239,7 +2238,7 @@ class DirectRaster(unittest.TestCase):
     def test_complement_cannot_reuse_scalar_overwritten_in_guarded_arm(self):
         from tools.check_direct_raster import program
 
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("set TUXBOX_XSHADER to exercise the compiler")
         # s16 starts at 9. One quad can replace it with a CBV word while a
@@ -2261,7 +2260,7 @@ class DirectRaster(unittest.TestCase):
     def test_interleaved_interpolation_uses_the_rasterizer_only_for_complete_pairs(self):
         from tools.check_direct_raster import program
 
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("set TUXBOX_XSHADER to exercise the compiler")
         inputs = [("TEXCOORD", 0, 0, 3, 0, 3, 3)]
@@ -2283,7 +2282,7 @@ class DirectRaster(unittest.TestCase):
     def test_vertex_raw_srv_requires_a_complete_matching_argument(self):
         from tools.check_direct_raster import raw_vertex_program, raw_vertex_root
 
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("set TUXBOX_XSHADER to exercise the compiler")
         cases = {
@@ -2329,7 +2328,7 @@ class DirectRaster(unittest.TestCase):
     def test_geometry_rejects_invalid_addresses_and_incomplete_vertices(self):
         from tools.check_direct_raster import geometry_code, geometry_program
 
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("set TUXBOX_XSHADER to exercise the compiler")
         cases = [(0x000a04b0, 0x000a04af, "geometry"),  # wrong primitive stride
@@ -2352,7 +2351,7 @@ class DirectRaster(unittest.TestCase):
     def test_vertex_heap_load_needs_all_four_descriptor_words(self):
         from tools.check_direct_raster import heap_vertex_code, heap_vertex_program
 
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("set TUXBOX_XSHADER to exercise the compiler")
         # Overwrite the high descriptor word before the scalar or vector load.
@@ -2370,7 +2369,7 @@ class DirectRaster(unittest.TestCase):
     def test_vertex_store_requires_a_complete_restore_and_a_local_descriptor(self):
         from tools.check_direct_raster import vertex_store_code, vertex_store_program
 
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("set TUXBOX_XSHADER to exercise the compiler")
         # Clobber the saved pair, restore from a different pair, jump into the
@@ -2390,7 +2389,7 @@ class DirectRaster(unittest.TestCase):
     def test_geometry_rejects_inaccessible_root_tables(self):
         from tools.check_direct_raster import geometry_code, geometry_program, geometry_root
 
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("set TUXBOX_XSHADER to exercise the compiler")
         with TemporaryDirectory() as work:
@@ -2407,7 +2406,7 @@ class DirectRaster(unittest.TestCase):
         from examples.lanes.raster_fixture import SAMPLER_PIXEL_CODE, SAMPLER_PIXEL_RESOURCES, SAMPLER_PIXEL_USED, SAMPLER_PIXEL_USER
         from tools.check_direct_raster import program
 
-        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        compiler = direct_compiler()
         if not compiler:
             self.skipTest("set TUXBOX_XSHADER to exercise the compiler")
         output = [("SV_Target", 0, 64, 1, 0, 1, 0)]

@@ -7,6 +7,7 @@ pub(super) fn read(ex: &ShaderExtract) -> Option<MeshBindings> {
     MeshBindings::read(&ex.fssm, &resources, ex.root_sig.as_ref()?)
 }
 
+#[cfg(feature = "direct-dxil")]
 /// Bindings against the host root the mesh stage actually reads.
 ///
 /// The title's root can name different registers or spaces, or deny mesh

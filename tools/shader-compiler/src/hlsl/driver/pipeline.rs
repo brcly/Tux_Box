@@ -273,7 +273,13 @@ fn translate_outputs_once_impl(
         let compute = ex.stage == Stage::Compute;
         let direct = ex
             .psv_threads
-            .filter(|_| !HLSL_ONLY.get() && compute && ex.resources.is_empty() && crate::rdna2::empty_dispatch(&ex.isa))
+            .filter(|_| {
+                direct_enabled()
+                    && !HLSL_ONLY.get()
+                    && compute
+                    && ex.resources.is_empty()
+                    && crate::rdna2::empty_dispatch(&ex.isa)
+            })
             .map(direct::empty)
             .ok_or_else(|| "direct: not attempted on this path".to_owned());
         return Ok(Translated {

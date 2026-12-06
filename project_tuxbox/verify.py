@@ -865,15 +865,20 @@ def lanes_compute_heap_scene(host, check, gpu_args, pci, memory_symbols):
             requests.mkdir()
             stop = Event()
             def compile_requests():
-                emitter, _, validator = compiler_tools()
+                emitter, compiler, validator = compiler_tools()
                 while not stop.is_set():
                     for request in requests.glob("*.dxbc"):
                         if request.stem in replies:
                             continue
                         if digest(request) != request.stem:
                             raise ValueError("scene shader request digest mismatch")
+                        hlsl, profile = session / "request.hlsl", session / "request.profile"
                         unsigned, signed = session / "unsigned", session / "signed"
-                        subprocess.run([emitter, request, "--dxil-out", unsigned], check=True, timeout=30)
+                        # The launcher's route: translate to HLSL, compile it with DXC.
+                        subprocess.run([emitter, request, "--hlsl-out", hlsl, "--profile-out", profile],
+                                       check=True, timeout=30)
+                        subprocess.run([compiler, "-T", profile.read_text().strip(), "-E", "main", "-Fo", unsigned,
+                                        hlsl], check=True, timeout=60)
                         subprocess.run([validator, unsigned, "-o", signed], check=True, timeout=30)
                         signed.replace(session / (request.stem + ".cso"))
                         replies.append(request.stem)

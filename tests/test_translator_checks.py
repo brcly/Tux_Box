@@ -1,7 +1,8 @@
 from pathlib import Path
 import unittest
 
-from tools.check_translator_gpu import CHECKS, ROOT, command_for, device_filter, printed_block, vulkan_device, vulkan_device_name
+from tools.check_translator_gpu import (CHECKS, ROOT, command_for, device_filter, printed_block, selected, vulkan_device,
+                                        vulkan_device_name)
 
 
 class TranslatorCheckListTests(unittest.TestCase):
@@ -19,10 +20,26 @@ class TranslatorCheckListTests(unittest.TestCase):
         tools = {"llvm-mc": "mc", "dxc": "dxc", "dxv": "dxv"}
         emitters = {check.emitter: Path("/emitters") / str(check.emitter) for check in CHECKS.values()}
         for name in CHECKS:
-            command = command_for(name, emitters, tools, {"adapter": "10de:2705"}, Path("/work"))
-            source = Path(command[1]).read_text(encoding="utf-8")
-            for option in (word for word in command[2:] if word.startswith("--")):
-                self.assertIn(option.removeprefix("--"), source, f"{name} {option}")
+            for direct in (False, True):
+                command = command_for(name, emitters, tools, {"adapter": "10de:2705"}, Path("/work"), direct=direct)
+                source = Path(command[1]).read_text(encoding="utf-8")
+                for option in (word for word in command[2:] if word.startswith("--")):
+                    self.assertIn(option.removeprefix("--"), source, f"{name} {option}")
+
+    def test_the_retired_direct_backend_runs_only_when_asked(self):
+        tools = {"llvm-mc": "mc", "dxc": "dxc", "dxv": "dxv"}
+        emitters = {check.emitter: Path("/emitters") / str(check.emitter) for check in CHECKS.values()}
+        default = selected(None, direct=False)
+        self.assertTrue(default)
+        self.assertFalse([name for name in default if CHECKS[name].direct])
+        self.assertEqual(set(selected(None, direct=True)), set(CHECKS))
+        for name in default:
+            command = command_for(name, emitters, tools, {}, Path("/work"))
+            self.assertNotIn("--direct", command, name)
+        for name in ("translated-mesh", "lds-bounds", "swizzle-loop-step"):
+            self.assertIn("--direct", command_for(name, emitters, tools, {}, Path("/work"), direct=True), name)
+        with self.assertRaises(ValueError):
+            selected(["direct-raster"], direct=False)
 
     def test_names_the_vulkan_device_for_an_adapter(self):
         summary = ("Devices:\n========\nGPU0:\n\tvendorID           = 0x10de\n\tdeviceID           = 0x2b85\n"

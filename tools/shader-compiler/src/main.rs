@@ -325,8 +325,12 @@ fn run() -> Result<(), Error> {
             return Err(format!("duplicate option {argument:?}").into());
         }
     }
+    if dxil_output.is_some() && !cfg!(feature = "direct-dxil") {
+        return Err("--dxil-out needs the retired direct DXIL backend (build with --features direct-dxil)".into());
+    }
     if output.is_none() && dxil_output.is_none() {
-        return Err("--dxil-out or --hlsl-out is required".into());
+        let required = if cfg!(feature = "direct-dxil") { "--dxil-out or --hlsl-out" } else { "--hlsl-out" };
+        return Err(format!("{required} is required").into());
     }
     if consumer.is_some() && stencil_target.is_some() {
         return Err("a stencil export requires an unlinked pixel shader".into());
@@ -521,7 +525,12 @@ fn main() -> std::process::ExitCode {
 }
 
 fn capabilities_json() -> &'static str {
-    r#"{"options":["--hlsl-out","--profile-out","--dxil-out","--source-isa","--link-pixel","--pixel-order","--stencil-target","--wave32-host","--f64-host","--stride-table","--root","--stride-report","--stride-hints"]}"#
+    // `--dxil-out` needs the retired direct backend (`direct-dxil`).
+    if cfg!(feature = "direct-dxil") {
+        r#"{"options":["--hlsl-out","--profile-out","--dxil-out","--source-isa","--link-pixel","--pixel-order","--stencil-target","--wave32-host","--f64-host","--stride-table","--root","--stride-report","--stride-hints"]}"#
+    } else {
+        r#"{"options":["--hlsl-out","--profile-out","--source-isa","--link-pixel","--pixel-order","--stencil-target","--wave32-host","--f64-host","--stride-table","--root","--stride-report","--stride-hints"]}"#
+    }
 }
 
 fn format_stride_report(guesses: &[tuxbox_xshader::hlsl::StrideGuess]) -> String {

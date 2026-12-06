@@ -59,11 +59,16 @@ fn accesses(insns: &[Insn]) -> usize {
 #[test]
 fn a_loop_of_lane_reads_that_spills_scalars_runs_as_a_paired_wave() {
     let shader = program(SPILL_LOOP);
+    // The host flag only selects the direct comparison.
+    #[cfg_attr(not(feature = "direct-dxil"), expect(unused_variables))]
     for (wave32_host, translated) in [(false, translate(&shader)), (true, translate_for_wave32_host(&shader))] {
         let translated = translated.expect("a spill reads and writes one scalar of the wave");
         assert_eq!(translated.required_wave_size, Some(32));
-        let dxil = translate_compute_dxil(&shader, wave32_host).expect("standalone paired scalar spills");
-        assert_eq!(&dxil.bytes, translated.direct.as_ref().unwrap());
+        #[cfg(feature = "direct-dxil")]
+        {
+            let dxil = translate_compute_dxil(&shader, wave32_host).expect("standalone paired scalar spills");
+            assert_eq!(&dxil.bytes, translated.direct.as_ref().unwrap());
+        }
         let hlsl = translated.hlsl;
         assert!(hlsl.contains("WaveReadLaneAt(v4__[1], tb_leader - 32u)"), "{hlsl}");
         // The spilled scalars live in three registers of their own.

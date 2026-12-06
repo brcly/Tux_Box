@@ -34,9 +34,12 @@ fn split_exec_wave64_row_scan_selects_exact_paired_execution() {
             let actual = translate(&shader).expect("preserve the scan's per-instruction semantics with paired waves");
             assert_eq!(actual.required_wave_size, Some(32));
             assert_eq!(actual.hlsl, expected.hlsl);
-            let paired = expected.direct.unwrap();
-            for wave32_host in [false, true] {
-                assert_eq!(translate_compute_dxil(&shader, wave32_host).unwrap().bytes, paired);
+            #[cfg(feature = "direct-dxil")]
+            {
+                let paired = expected.direct.unwrap();
+                for wave32_host in [false, true] {
+                    assert_eq!(translate_compute_dxil(&shader, wave32_host).unwrap().bytes, paired);
+                }
             }
         }
     }

@@ -216,6 +216,7 @@ fn a_write_before_exec_is_restored_is_not_an_arm() {
     assert!(!arm(&[SAVE_EXEC, FLOAT_WRITE, RESTORE]));
 }
 
+#[cfg(feature = "direct-dxil")]
 #[test]
 fn a_buffer_load_overwrites_the_old_address_in_its_destination() {
     // The buffer index v1 is one word. v2 used to hold the low word of
@@ -254,6 +255,7 @@ fn a_heap_selected_scene_uses_the_dispatch_scene_table() {
     assert!(hlsl.contains("register(t1, space901)"));
     assert!(hlsl.contains("s8 = tb_heap_scene("));
     assert!(hlsl.contains("s9 = 0u;"));
+    #[cfg(feature = "direct-dxil")]
     translate_compute_dxil(&ex, false).unwrap();
 }
 

@@ -1153,5 +1153,5 @@ pub(in crate::hlsl) fn lower_raster(em: &Emitter) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(test)]
-#[path = "../../tests/hlsl/raster_tail.rs"]
+#[path = "../../src/tests/hlsl/raster_tail.rs"]
 mod tail_tests;
