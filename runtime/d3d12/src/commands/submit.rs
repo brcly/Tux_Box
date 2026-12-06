@@ -322,10 +322,12 @@ unsafe fn execute_locked(queue: &Queue, count: u32, lists: *const *mut c_void, f
             }
             uses.needs_single_scope |=
                 state.single_scope || !state.scene_commands.is_empty() || state.active_queries != 0;
+            // The recording is dropped at the end of this closure, so the
+            // segments' accesses move into the batch instead of being copied.
             uses.prefixes.try_reserve(state.alias_segments.len()).map_err(|_| E_OUTOFMEMORY)?;
-            for segment in &state.alias_segments {
+            for segment in &mut state.alias_segments {
                 uses.prefixes.push((list_index, segment.native.clone()));
-                uses.include(segment.uses.clone(), keep_phases)?;
+                uses.include(std::mem::take(&mut segment.uses), keep_phases)?;
             }
             uses.include(state.tail_phase(), keep_phases)?;
             batch_writes.extend_from(&state.written_ranges);

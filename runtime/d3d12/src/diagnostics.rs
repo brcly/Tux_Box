@@ -10,15 +10,21 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::System::Diagnostics::Debug::OutputDebugStringA;
 use windows::core::PCSTR;
 
+/// The `TUXBOX_LOG` target, read once. The launcher sets it before the
+/// process starts, and no code path changes it mid-run, so the value is
+/// cached at first use instead of re-reading the process environment on
+/// every log call.
+fn target() -> Option<&'static OsStr> {
+    static TARGET: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
+    TARGET.get_or_init(|| std::env::var_os("TUXBOX_LOG")).as_deref()
+}
+
 pub(crate) fn logging() -> bool {
-    matches!(
-        std::env::var_os("TUXBOX_LOG").as_deref(),
-        Some(target) if target == OsStr::new("stderr") || target == OsStr::new("1")
-    )
+    matches!(target(), Some(target) if target == OsStr::new("stderr") || target == OsStr::new("1"))
 }
 
 pub(crate) fn log(detail: &str) {
-    let Some(target) = std::env::var_os("TUXBOX_LOG") else { return };
+    let Some(target) = target() else { return };
     if target == OsStr::new("stderr") {
         // A closed console must not interrupt the game's rendering thread.
         // Build the complete line before writing it; formatting fragments

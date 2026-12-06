@@ -355,18 +355,35 @@ pub(super) struct AliasSegment {
     pub(super) before_wait: usize,
 }
 
+/// Keep one entry per texture, in first-seen order. `track_texture` pushes
+/// without scanning, so this runs once per phase instead of per insertion.
+fn dedup_first_seen(textures: &mut Vec<Arc<Texture>>) {
+    if textures.len() < 2 {
+        return;
+    }
+    let mut seen = std::collections::HashSet::new();
+    textures.retain(|texture| seen.insert(Arc::as_ptr(texture)));
+}
+
 impl Recording {
-    pub(super) fn tail_phase(&self) -> placement::Phase {
+    /// The recording's accesses, moved into a phase instead of copied. The
+    /// phases are consumed by the batch that is built later, and dedup happens
+    /// here too, since `track_texture` does not scan.
+    pub(super) fn tail_phase(&mut self) -> placement::Phase {
+        let mut reads = std::mem::take(&mut self.placed_reads);
+        let mut writes = std::mem::take(&mut self.placed_writes);
+        dedup_first_seen(&mut reads);
+        dedup_first_seen(&mut writes);
         placement::Phase {
-            reads: self.placed_reads.clone(),
-            writes: self.placed_writes.clone(),
-            heaps: self.sampled_heaps.clone(),
-            read_heaps: self.read_heaps.clone(),
-            fed_heaps: self.fed_heaps.clone(),
+            reads,
+            writes,
+            heaps: std::mem::take(&mut self.sampled_heaps),
+            read_heaps: std::mem::take(&mut self.read_heaps),
+            fed_heaps: std::mem::take(&mut self.fed_heaps),
             bitmaps: heap_writes::HeapWrites::submitted(&self.heap_writes).into_iter().collect(),
-            buffers: self.shader_buffers.clone(),
-            copies: self.buffer_copies,
-            command: self.phase_command.clone(),
+            buffers: std::mem::take(&mut self.shader_buffers),
+            copies: std::mem::take(&mut self.buffer_copies),
+            command: std::mem::take(&mut self.phase_command),
         }
     }
 
@@ -388,14 +405,6 @@ impl Recording {
             uses,
             before_wait: self.segments.len(),
         });
-        self.placed_reads.clear();
-        self.placed_writes.clear();
-        self.sampled_heaps.clear();
-        self.read_heaps.clear();
-        self.fed_heaps.clear();
-        self.shader_buffers = Default::default();
-        self.buffer_copies = Default::default();
-        self.phase_command = Default::default();
         // Each portion that records writes needs its own bitmap: a second
         // clear cannot wipe the first portion's evidence during replay.
         self.heap_writes = None;
@@ -519,11 +528,11 @@ impl Recording {
         Ok((closed, self.allocator.clone()))
     }
 
+    /// Push the texture the batch's accesses name. Dedup happens at phase
+    /// build time (`tail_phase`), so this is O(1) per insertion.
     pub(super) fn track_texture(accesses: &mut Vec<Arc<Texture>>, texture: &Arc<Texture>) -> Result<(), HRESULT> {
-        if !accesses.iter().any(|known| Arc::ptr_eq(known, texture)) {
-            accesses.try_reserve(1).map_err(|_| E_OUTOFMEMORY)?;
-            accesses.push(Arc::clone(texture));
-        }
+        accesses.try_reserve(1).map_err(|_| E_OUTOFMEMORY)?;
+        accesses.push(Arc::clone(texture));
         Ok(())
     }
 

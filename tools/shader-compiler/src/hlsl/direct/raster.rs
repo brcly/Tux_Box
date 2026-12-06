@@ -355,8 +355,7 @@ pub(in crate::hlsl) fn lower_raster(em: &Emitter) -> Result<Vec<u8>, String> {
                 block = forward.enter(&mut l, block, &mut state)?;
             }
         }
-        if active_loops.last().is_some_and(|frame| frame.latch == i) {
-            let frame = active_loops.pop().expect("pixel loop latch");
+        if let Some(frame) = active_loops.pop_if(|frame| frame.latch == i) {
             let (exit, repeat) = frame.finish(&mut l, block, &mut state)?;
             block = exit;
             input_use |= l.body.input_mask(repeat, &loads);
