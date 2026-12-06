@@ -57,11 +57,47 @@ struct Job {
     writes: bool,
     // Keep the recording, scratch, mapped buffers and tile heaps alive until completion.
     _copies: Arc<Vec<QueuedCopies>>,
-    /// Gathers recorded again after a label wait (`Batch::execute`).
-    _regathers: Arc<std::sync::Mutex<Vec<QueuedCopies>>>,
+    /// The gather to record once the queue has passed a label wait.
+    regather: Option<Box<dyn FnOnce() -> Result<QueuedCopies> + Send>>,
 }
 
 pub(super) struct Worker(mpsc::Sender<Job>);
+
+/// Opens the gate (`fence` to 2) of a queue that has passed a label wait,
+/// once what its images' pages hold now is gathered. Recorded here rather
+/// than at submission, the gather can skip an image nothing wrote during the
+/// wait: by now each write the wait ordered is in title memory or the
+/// provider's records. The copies run on a queue of the worker's own, made by
+/// `queue` the first time there are any, and the gate opens behind them.
+/// The result keeps them alive until the gated queue's segment ends.
+fn regather(
+    fence: &ID3D12Fence,
+    record: impl FnOnce() -> Result<QueuedCopies>,
+    queue: impl FnOnce() -> Result<ID3D12CommandQueue>,
+) -> Result<QueuedCopies> {
+    let run = || -> Result<QueuedCopies> {
+        let copies = record()?;
+        if copies.before.is_empty() {
+            return Ok(copies);
+        }
+        let queue = queue()?;
+        let lists: Vec<Option<ID3D12CommandList>> = copies.before.iter().cloned().map(Some).collect();
+        // SAFETY: the lists are closed recordings of the queue's type, kept
+        // alive by `copies`; the fence is the gated queue's private one.
+        unsafe {
+            queue.ExecuteCommandLists(&lists);
+            queue.Signal(fence, 2)?;
+        }
+        Ok(copies)
+    };
+    let result = run();
+    if result.as_ref().is_ok_and(|copies| copies.before.is_empty()) || result.is_err() {
+        // A queue held forever stops the title; a failure is reported instead.
+        // SAFETY: this private fence releases only the gated queue.
+        unsafe { fence.Signal(2).or_else(|_| fence.Signal(2))? };
+    }
+    result
+}
 
 fn wait(waiter: &crate::diagnostics::WorkerFenceWait, fence: &ID3D12Fence, value: u64) -> Result<()> {
     let _ = waiter.wait("queued texture copy", fence, value);
@@ -80,13 +116,21 @@ fn wait(waiter: &crate::diagnostics::WorkerFenceWait, fence: &ID3D12Fence, value
 }
 
 impl Worker {
-    fn for_queue<'a>(access: &'a QueueAccess, images: &Arc<Images>, failed: &Arc<AtomicI32>) -> Result<&'a Self> {
+    fn for_queue<'a>(
+        access: &'a QueueAccess,
+        images: &Arc<Images>,
+        failed: &Arc<AtomicI32>,
+        device: &ID3D12Device,
+        kind: D3D12_COMMAND_LIST_TYPE,
+    ) -> Result<&'a Self> {
         if let Some(worker) = access.copies.get() {
             return Ok(worker);
         }
         let (sender, jobs) = mpsc::channel::<Job>();
         let images = images.clone();
         let errors = [access.error.clone(), failed.clone()];
+        let device = device.clone();
+        let mut own: Option<ID3D12CommandQueue> = None;
         std::thread::Builder::new()
             .name("TuxBox queued texture copies".into())
             .spawn(move || {
@@ -100,14 +144,33 @@ impl Worker {
                     }
                     result
                 };
-                for job in jobs {
+                for mut job in jobs {
+                    let mut _kept = None;
                     let done = images.at_head(
                         &job.images,
                         job.hold,
                         || wait(&waiter, &job.fence, 1),
                         || {
-                            // SAFETY: this private fence releases only this recording on its native queue.
-                            let _ = remember(unsafe { job.fence.Signal(2).or_else(|_| job.fence.Signal(2)) });
+                            if let Some(record) = job.regather.take() {
+                                let queue = || -> Result<ID3D12CommandQueue> {
+                                    if let Some(queue) = &own {
+                                        return Ok(queue.clone());
+                                    }
+                                    let desc = D3D12_COMMAND_QUEUE_DESC { Type: kind, ..Default::default() };
+                                    // SAFETY: `device` is live; the description is a local.
+                                    let made: ID3D12CommandQueue = unsafe { device.CreateCommandQueue(&desc)? };
+                                    Ok(own.insert(made).clone())
+                                };
+                                match regather(&job.fence, record, queue) {
+                                    Ok(copies) => _kept = Some(copies),
+                                    Err(error) => {
+                                        let _ = remember(Err(error));
+                                    }
+                                }
+                            } else {
+                                // SAFETY: this private fence releases only this recording on its native queue.
+                                let _ = remember(unsafe { job.fence.Signal(2).or_else(|_| job.fence.Signal(2)) });
+                            }
                             wait(&waiter, &job.fence, 3)?;
                             if job.writes {
                                 remapped::PUBLICATIONS.fetch_add(1, Ordering::Release);
@@ -159,6 +222,7 @@ impl Batch {
         memory: &super::PlacementMemory,
         phases: &[Batch],
         may_skip: bool,
+        bindings: &crate::commands::page_mapping::PendingBindings,
         execute: impl FnOnce(&[super::Handoff], super::AroundWait<'_>) -> Result<()>,
     ) -> Result<()> {
         if self.reads.is_empty() {
@@ -186,9 +250,8 @@ impl Batch {
             vec![record(self, may_skip)?]
         });
         let handoffs = if ordered { super::handoffs::lists(&copies) } else { Vec::new() };
-        let worker = Worker::for_queue(access, &memory.queue_images, &memory.failed)?;
+        let worker = Worker::for_queue(access, &memory.queue_images, &memory.failed, device, kind)?;
         let keys: Vec<usize> = self.reads.iter().map(|texture| texture.native.as_raw().addr()).collect();
-        let regathers = Arc::new(std::sync::Mutex::new(Vec::new()));
         // Take the images for the commands up to the next label wait or the
         // end: the queue signals 1 on arrival and waits for 2, which the
         // worker gives once no other queue holds them; the segment ends at 3,
@@ -199,14 +262,17 @@ impl Batch {
         // alive through the fence.
         let nothing_to_copy =
             !ordered && copies[0].before.is_empty() && copies[0].after.is_empty() && self.writes.is_empty();
-        let open = |fence: &ID3D12Fence, hold: bool| -> Result<()> {
+        let open = |fence: &ID3D12Fence,
+                    hold: bool,
+                    regather: Option<Box<dyn FnOnce() -> Result<QueuedCopies> + Send>>|
+         -> Result<()> {
             let job = Job {
                 fence: fence.clone(),
                 images: keys.clone(),
                 hold,
                 writes: !self.writes.is_empty(),
                 _copies: copies.clone(),
-                _regathers: regathers.clone(),
+                regather,
             };
             // SAFETY: the queue signals arrival behind prior GPU work, then waits for exclusive image access.
             unsafe {
@@ -227,7 +293,7 @@ impl Batch {
                 queue.Wait(fence, 4)
             }
         };
-        open(&fence, !nothing_to_copy)?;
+        open(&fence, !nothing_to_copy, None)?;
         if !ordered {
             for list in &copies[0].before {
                 // SAFETY: each closed list matches this queue; the worker retains its backing through fence 3.
@@ -249,26 +315,31 @@ impl Batch {
                 return Ok(());
             }
             match point {
-                super::WaitPoint::Before => {
-                    for list in &copies[0].after {
-                        // SAFETY: the scatter list matches this queue; the worker retains its recording.
-                        unsafe { access.trace.list(queue, "texture scatter", list, current.as_raw().addr() as u64) };
+                super::WaitPoint::Before { issued } => {
+                    // With no guest command since the gather (or the last
+                    // wait's regather), every image still holds what its
+                    // pages hold: copying it back changes nothing.
+                    if issued {
+                        for list in &copies[0].after {
+                            // SAFETY: the scatter list matches this queue; the worker retains its recording.
+                            unsafe {
+                                access.trace.list(queue, "texture scatter", list, current.as_raw().addr() as u64)
+                            };
+                        }
                     }
                     close(&current)?;
                 }
                 super::WaitPoint::After => {
                     // SAFETY: `device` is live, and the call takes values only.
                     let next: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? };
-                    open(&next, true)?;
+                    // The wait lets the title write the pages after this is
+                    // submitted, so the worker records this gather once the
+                    // queue has passed it (`regather`).
+                    let (device, scratch, bindings) = (device.clone(), access.scratch.clone(), bindings.clone());
+                    let (reads, writes) = (self.reads.clone(), self.writes.clone());
+                    let again = move || QueuedCopies::record(&device, kind, &scratch, &reads, &writes, !bindings.any());
+                    open(&next, true, Some(Box::new(again)))?;
                     current = next;
-                    // The wait let the title write the pages after this was
-                    // submitted, so this gather cannot be skipped.
-                    let again = record(self, false)?;
-                    for list in &again.before {
-                        // SAFETY: a fresh gather for this queue, retained with the segment's job.
-                        unsafe { access.trace.list(queue, "texture regather", list, current.as_raw().addr() as u64) };
-                    }
-                    regathers.lock().unwrap_or_else(|e| e.into_inner()).push(again);
                 }
             }
             Ok(())

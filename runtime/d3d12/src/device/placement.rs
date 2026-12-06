@@ -277,8 +277,8 @@ pub(crate) struct Texture {
     /// The GPU's newest bytes are not yet in title memory, whose pages are
     /// inaccessible until something touches them (`lazy`).
     deferred: AtomicBool,
-    /// The frame plus one when a bindless program last read it (`read_residency`).
-    read_frame: AtomicU64,
+    /// When a bindless program last read it (`read_residency`).
+    read: read_residency::ReadStamp,
 }
 
 /// Frames presented so far.
@@ -548,7 +548,7 @@ impl Texture {
             stable: AtomicU32::new(0),
             checked_frame: AtomicU64::new(0),
             deferred: AtomicBool::new(false),
-            read_frame: AtomicU64::new(0),
+            read: read_residency::ReadStamp::default(),
             cached_not_xmem: AtomicBool::new(false),
             cached_not_xmem_state: AtomicU64::new(0),
         }
@@ -1101,7 +1101,8 @@ pub(crate) unsafe fn submit(
     // title fence wait: a write the wait still orders reaches the next batch.
     // A queued remap not yet published can change the pages under an image.
     let may_skip = !device.state.gpu_mappings.bindings_pending();
-    copies.execute(&device.native, queue, access, &placements.memory, &ordered, may_skip, execute)?;
+    let bindings = device.state.gpu_mappings.pending_bindings();
+    copies.execute(&device.native, queue, access, &placements.memory, &ordered, may_skip, &bindings, execute)?;
     if let Some((readback, ..)) = &check {
         // SAFETY: `queue` is live, and the readback list was recorded and closed for it.
         unsafe { access.trace.list(queue, "comparison readback", &readback.list, tick) };

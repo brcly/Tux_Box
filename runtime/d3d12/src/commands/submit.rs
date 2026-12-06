@@ -405,6 +405,13 @@ unsafe fn execute_locked(queue: &Queue, count: u32, lists: *const *mut c_void, f
                         }
                         let retire =
                             if !pending.is_empty() { Some(queue.state.retire_fence(&queue.native)?) } else { None };
+                        // A texture regathered behind another queue's label
+                        // wait checks these writes once the label is written,
+                        // which the lists can do before this thread returns.
+                        let gpu_writes = (!batch_writes.is_empty()).then(|| {
+                            let recorded = batch_writes.recorded();
+                            placement::gpu_writes::submitting(recorded.named, recorded.lost, recorded.unknown)
+                        });
                         time(kind, Stage::Host, || {
                             if handoffs.is_empty() {
                                 return memory_wait::submit(queue, host, splits, pending_waits, around);
@@ -454,16 +461,9 @@ unsafe fn execute_locked(queue: &Queue, count: u32, lists: *const *mut c_void, f
                             completed_fence = Some(pair.clone());
                             Ok(pair)
                         };
-                        if !batch_writes.is_empty() {
+                        if let Some(gpu_writes) = gpu_writes {
                             let (fence, value) = signal_batch_fence()?;
-                            let recorded = batch_writes.recorded();
-                            placement::gpu_writes::submitted(
-                                recorded.named,
-                                recorded.lost,
-                                recorded.unknown,
-                                &fence,
-                                value,
-                            );
+                            gpu_writes.submitted(&fence, value);
                             memory_wait::label_writes_submitted(label_writes.take(), &queue.native, &fence, value);
                             memory_wait::record_in_flight_writes(device_key, fence, value, batch_writes);
                         }

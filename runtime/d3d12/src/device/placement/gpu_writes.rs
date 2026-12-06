@@ -56,6 +56,8 @@ pub(in super::super) enum Reach {
 }
 
 struct Batch {
+    /// Names the batch to its [`Submitting`]; zero for a test's.
+    id: u64,
     ranges: Vec<Range<u64>>,
     /// A command of the batch may have written through a view nobody
     /// resolved.
@@ -78,6 +80,8 @@ struct Writes {
     finished: VecDeque<Batch>,
     /// Batches that finished at or below this were forgotten.
     forgotten: u64,
+    /// The last [`Submitting`] given out.
+    next_id: u64,
     /// Imported buffers a write that names no range can reach, while their
     /// import lives.
     writable: Vec<(Range<u64>, Reach, Weak<dyn Send + Sync>)>,
@@ -172,20 +176,37 @@ pub(in super::super) fn writable<T: Send + Sync + 'static>(range: Range<u64>, re
     })
 }
 
-/// Notes a submitted batch with write records: the `ranges` they name, which
-/// are incomplete when `lost`, and whether one was `unknown`. The writes are
-/// done when `fence` reaches `value`.
-pub(crate) fn submitted(ranges: &[Range<u64>], lost: bool, unknown: bool, fence: &ID3D12Fence, value: u64) {
+/// A batch's writes, in flight from before its lists are executed: the queue
+/// can run them, and a label after them release another queue, before the
+/// submitting thread gets back. They are done once [`Self::submitted`] has
+/// named the batch's fence and it has been reached. One dropped without a
+/// fence stays in flight, as its lists may have reached the GPU.
+#[must_use]
+pub(crate) struct Submitting(u64);
+
+/// Notes a batch about to be executed with write records: the `ranges` they
+/// name, which are incomplete when `lost`, and whether one was `unknown`.
+pub(crate) fn submitting(ranges: &[Range<u64>], lost: bool, unknown: bool) -> Submitting {
     with(|writes| {
         let writes = writes.get_or_insert_default();
-        writes.in_flight.push(Batch {
-            ranges: ranges.to_vec(),
-            unknown,
-            lost,
-            fence: Some((fence.clone(), value)),
-            done: 0,
-        });
+        writes.next_id += 1;
+        let id = writes.next_id;
+        writes.in_flight.push(Batch { id, ranges: ranges.to_vec(), unknown, lost, fence: None, done: u64::MAX });
+        Submitting(id)
     })
+}
+
+impl Submitting {
+    /// The batch's writes are done when `fence` reaches `value`.
+    pub(crate) fn submitted(self, fence: &ID3D12Fence, value: u64) {
+        with(|writes| {
+            if let Some(batch) =
+                writes.as_mut().and_then(|writes| writes.in_flight.iter_mut().find(|batch| batch.id == self.0))
+            {
+                batch.fence = Some((fence.clone(), value));
+            }
+        })
+    }
 }
 
 /// Starts a refresh: batches whose fence has completed are finished from here
@@ -203,7 +224,8 @@ pub(super) fn begin() -> u64 {
                 // A lost device reports `u64::MAX`.
                 // SAFETY: the fence is a live COM object.
                 Some((fence, value)) => (unsafe { fence.GetCompletedValue() }) >= *value,
-                // A test's batch, until the test ends it.
+                // Not yet given a fence (`Submitting`), or a test's batch
+                // until the test ends it.
                 None => batch.done != u64::MAX,
             };
             if !done {
@@ -257,7 +279,14 @@ pub(super) fn reset() {
 pub(super) fn submitted_for_test(ranges: &[Range<u64>], unknown: bool) {
     with(|writes| {
         let writes = writes.get_or_insert_default();
-        writes.in_flight.push(Batch { ranges: ranges.to_vec(), unknown, lost: false, fence: None, done: u64::MAX });
+        writes.in_flight.push(Batch {
+            id: 0,
+            ranges: ranges.to_vec(),
+            unknown,
+            lost: false,
+            fence: None,
+            done: u64::MAX,
+        });
     })
 }
 
@@ -270,6 +299,10 @@ pub(super) fn finish() {
         }
     })
 }
+
+#[cfg(test)]
+#[path = "../../tests/device/placement/gpu_writes.rs"]
+mod tests;
 
 #[cfg(test)]
 pub(super) fn writable_for_test(range: Range<u64>, reach: Reach) {

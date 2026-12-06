@@ -57,6 +57,13 @@ fn detile_tables_split_long_runs_and_refuse_partial_words() {
     assert!(detile::table(&[Run { tiled: 2, linear: 0, bytes: 4 }]).is_none());
 }
 
+#[test]
+fn staged_page_ranges_join_shared_and_adjacent_bytes_once() {
+    // Packed mips share bytes; adjacent mips touch; empty ranges are dropped.
+    let joined = merged(vec![300..400, 0..100, 50..120, 120..150, 500..500, 380..390]);
+    assert_eq!(joined, vec![0..150, 300..400]);
+}
+
 mod gpu {
     use super::super::super::{Images, Texture, color_plane};
     use super::*;

@@ -145,6 +145,18 @@ fn named_ranges_survive_an_unknown_write_and_merging() {
 }
 
 #[test]
+fn a_wait_right_after_another_follows_no_guest_command() {
+    // Before each wait the placed textures the batch may write are copied
+    // back to their pages. A batch whose waits came one after another copied
+    // all of them back once per wait, about a second each in ProjectScarlett,
+    // with nothing written in between.
+    assert!(issued_since(0, 3, false), "lists before the first wait");
+    assert!(!issued_since(0, 0, false), "a wait before the first list");
+    assert!(!issued_since(3, 3, false), "a second wait at the same list");
+    assert!(issued_since(3, 3, true), "the part of the list before the wait");
+}
+
+#[test]
 #[cfg_attr(miri, ignore = "calls GetErrorInfo, which Miri cannot emulate")]
 fn monotonic_fence_pairs_are_strictly_increasing_and_overflow_safe() {
     let counter = AtomicU64::new(0);

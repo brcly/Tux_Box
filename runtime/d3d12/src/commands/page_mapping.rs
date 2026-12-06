@@ -16,7 +16,7 @@ mod ranges;
 mod reset;
 mod retirement;
 pub(crate) mod texture;
-pub(crate) use buffers::{BufferMapping, Buffers, FixedPlacement, TextureBacking, update_tiles};
+pub(crate) use buffers::{BufferMapping, Buffers, FixedPlacement, PendingBindings, TextureBacking, update_tiles};
 pub(crate) use pins::{GPU_APERTURE, ImportPin, retire_from_xmem};
 pub(crate) use reset::reset_from_xmem;
 pub(super) use retirement::Retirement;

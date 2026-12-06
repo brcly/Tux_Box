@@ -924,6 +924,13 @@ fn report_stall(address: u64, comparison: Comparison, target: u64, value: u64) {
 
 pub(super) type Splits = Vec<(usize, Arc<Segment>)>;
 
+/// Whether a wait at list `index` follows guest commands issued since the
+/// last wait, at list `start`: lists between them, or the part of the list
+/// at `index` before the wait (its prefix).
+fn issued_since(start: usize, index: usize, prefix: bool) -> bool {
+    index > start || prefix
+}
+
 /// # Safety
 ///
 /// Each entry must be a live, closed native command list of this queue's type.
@@ -991,12 +998,13 @@ pub(super) unsafe fn submit(
     };
     let mut start = 0;
     for (index, segment) in splits {
+        let issued = issued_since(start, index, segment.prefix.is_some());
         run(&host[start..index]);
         start = index;
         if let Some((prefix, _allocator)) = &segment.prefix {
             run(&[prefix.as_raw()]);
         }
-        around(crate::device::placement::WaitPoint::Before)?;
+        around(crate::device::placement::WaitPoint::Before { issued })?;
         let (signal_val, release_val) = worker.next_gate()?;
         WAITS_SUBMITTED.fetch_add(1, Ordering::Relaxed);
         // `signal_val` retires the prefix before the CPU reads the guest word.

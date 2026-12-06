@@ -38,7 +38,9 @@ pub(crate) struct Phase {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum WaitPoint {
     /// The commands before the wait have been issued; the wait has not.
-    Before,
+    /// `issued` says whether any guest command was, since the batch began or
+    /// its last wait.
+    Before { issued: bool },
     /// The queue now waits; nothing after the wait has been issued.
     After,
 }

@@ -58,6 +58,7 @@ pub(super) struct QueuedCopies {
     allocators: Vec<ID3D12CommandAllocator>,
     textures: Vec<(Arc<Texture>, residency::Held)>,
     scratch: Option<ID3D12Resource>,
+    staging: Option<ID3D12Resource>,
     tables: Vec<(detile::Kernel, Arc<detile::Table>)>,
 }
 
@@ -66,9 +67,35 @@ pub(super) struct QueuedCopies {
 /// one queue never use it at once; and each texture's mips pass through it in
 /// turn, so it holds the largest texture rather than a whole batch. One
 /// buffer per batch, sized to all its textures, let batches waiting behind
-/// label waits hold gigabytes until the driver ran out of memory.
-#[derive(Default)]
-pub(crate) struct QueueScratch(Mutex<Option<ID3D12Resource>>);
+/// label waits hold gigabytes until the driver ran out of memory. The queue's
+/// copy worker shares it, to record a gather after a label wait.
+///
+/// A second buffer holds a copy of a scattered texture's pages (`Slot::Pages`).
+#[derive(Clone, Default)]
+pub(crate) struct QueueScratch(Arc<Mutex<[Option<ID3D12Resource>; 2]>>);
+
+/// Which of a queue's scratch buffers.
+#[derive(Clone, Copy)]
+enum Slot {
+    /// The image's mips, each at its linear footprint.
+    Footprints = 0,
+    /// A scattered image's pages in Xbox order, at their offsets in the queue backing.
+    Pages = 1,
+}
+
+/// Page ranges sorted, with overlapping and adjacent ranges joined. Packed
+/// mips can share bytes, and one copy of each byte keeps the copies apart.
+fn merged(mut ranges: Vec<Range<u64>>) -> Vec<Range<u64>> {
+    ranges.sort_by_key(|range| range.start);
+    let mut joined: Vec<Range<u64>> = Vec::with_capacity(ranges.len());
+    for range in ranges.into_iter().filter(|range| !range.is_empty()) {
+        match joined.last_mut() {
+            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+            _ => joined.push(range),
+        }
+    }
+    joined
+}
 
 /// Scratch grows in steps of this size.
 const SCRATCH_STEP: u64 = 16 << 20;
@@ -80,8 +107,9 @@ fn width(buffer: &ID3D12Resource) -> u64 {
 
 impl QueueScratch {
     /// The queue's buffer, made larger first when it cannot hold `bytes`.
-    fn at_least(&self, device: &ID3D12Device, bytes: u64, unordered: bool) -> Result<ID3D12Resource> {
-        let mut slot = lock(&self.0);
+    fn at_least(&self, device: &ID3D12Device, which: Slot, bytes: u64, unordered: bool) -> Result<ID3D12Resource> {
+        let mut slots = lock(&self.0);
+        let slot = &mut slots[which as usize];
         if let Some(buffer) = slot.as_ref().filter(|buffer| width(buffer) >= bytes) {
             return Ok(buffer.clone());
         }
@@ -278,9 +306,10 @@ impl QueuedCopies {
         let seen = gpu_writes::begin();
         let fresh: Vec<bool> = reads.iter().map(|texture| may_skip && unchanged(texture)).collect();
         // Each texture moves through scratch on its own: size it to the largest.
-        let mut bytes = 0;
+        let (mut bytes, mut page_span) = (0, 0);
         for (texture, &fresh) in reads.iter().zip(&fresh) {
-            if fresh && !writers.contains(&Arc::as_ptr(texture)) {
+            let writes = writers.contains(&Arc::as_ptr(texture));
+            if fresh && !writes {
                 continue;
             }
             // A writeback may only scatter mips for which the host image has storage.
@@ -292,12 +321,18 @@ impl QueuedCopies {
                 end = next_footprint(end, mip.bytes)?.end;
             }
             bytes = bytes.max(end);
+            if writes && dispatches {
+                let subpage = texture.address % u64::from(D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES);
+                let last = texture.mips.iter().map(|mip| mip.source.end).max().unwrap_or(0);
+                page_span = page_span.max(subpage.checked_add(last).ok_or(E_INVALIDARG)?);
+            }
         }
         if bytes == 0 {
             holds.textures = reads.iter().map(|texture| (texture.clone(), texture.hold())).collect();
             return Ok(holds);
         }
-        let scratch = scratch.at_least(device, bytes, dispatches)?;
+        let staging = (page_span != 0).then(|| scratch.at_least(device, Slot::Pages, page_span, true)).transpose()?;
+        let scratch = scratch.at_least(device, Slot::Footprints, bytes, dispatches)?;
         let mut recording = || -> Result<ID3D12GraphicsCommandList> {
             let (allocator, list) = writeback::recording(device, kind)?;
             holds.allocators.push(allocator);
@@ -436,25 +471,68 @@ impl QueuedCopies {
                     image_copy(scatter, *level, footprint, mip, false);
                 }
                 scatter_states.to(scatter, &scratch, read_state);
-                for (_, mip, footprint, start, way) in &mips {
-                    let pitch = mip.footprint.Footprint.RowPitch;
-                    match way {
-                        Move::Kernel(kernel) => {
-                            scatter_states.to(scatter, raw, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                            detile::record(
-                                scatter,
-                                kernel,
-                                (raw, subpage, *start),
-                                (&scratch, footprint.start, pitch),
-                                false,
-                            )?;
+                // The kernel's stores land in a copy of the pages in video
+                // memory, which goes back in one copy per range. The pages are
+                // usually host memory over the bus, where the kernel's stores
+                // ran at a tenth of a plain copy's speed or less. The copy
+                // first takes the pages' bytes, so those between runs are kept.
+                let staged = merged(
+                    mips.iter()
+                        .filter(|(.., way)| matches!(way, Move::Kernel(_)))
+                        .map(|(_, mip, _, start, _)| *start..*start + (mip.source.end - mip.source.start))
+                        .collect(),
+                );
+                let pages = match staging.as_ref().filter(|_| !staged.is_empty()) {
+                    Some(staging) => {
+                        scatter_states.to(scatter, raw, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                        scatter_states.to(scatter, staging, D3D12_RESOURCE_STATE_COPY_DEST);
+                        for range in &staged {
+                            // SAFETY: the range lies inside the texture's pages, and staging was sized to them.
+                            unsafe {
+                                scatter.CopyBufferRegion(
+                                    staging,
+                                    range.start,
+                                    raw,
+                                    range.start,
+                                    range.end - range.start,
+                                )
+                            };
                         }
-                        Move::Copies(found) => {
-                            scatter_states.to(scatter, raw, D3D12_RESOURCE_STATE_COPY_DEST);
-                            for run in found {
-                                // SAFETY: the reverse copy uses the same run, excluding tile and row padding.
-                                unsafe { scatter.CopyBufferRegion(raw, run.tiled, &scratch, run.linear, run.bytes) };
-                            }
+                        staging
+                    }
+                    None => raw,
+                };
+                for (_, mip, footprint, start, way) in &mips {
+                    if let Move::Kernel(kernel) = way {
+                        let pitch = mip.footprint.Footprint.RowPitch;
+                        scatter_states.to(scatter, pages, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                        detile::record(
+                            scatter,
+                            kernel,
+                            (pages, subpage, *start),
+                            (&scratch, footprint.start, pitch),
+                            false,
+                        )?;
+                    }
+                }
+                if pages.as_raw() != raw.as_raw() {
+                    scatter_states.to(scatter, pages, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    scatter_states.to(scatter, raw, D3D12_RESOURCE_STATE_COPY_DEST);
+                    for range in &staged {
+                        // SAFETY: as for the copy into staging, the other way.
+                        unsafe {
+                            scatter.CopyBufferRegion(raw, range.start, pages, range.start, range.end - range.start)
+                        };
+                    }
+                }
+                // After the staged copy back, which would otherwise restore
+                // the old bytes of a packed mip these runs share pages with.
+                for (.., way) in &mips {
+                    if let Move::Copies(found) = way {
+                        scatter_states.to(scatter, raw, D3D12_RESOURCE_STATE_COPY_DEST);
+                        for run in found {
+                            // SAFETY: the reverse copy uses the same run, excluding tile and row padding.
+                            unsafe { scatter.CopyBufferRegion(raw, run.tiled, &scratch, run.linear, run.bytes) };
                         }
                     }
                 }
@@ -478,6 +556,7 @@ impl QueuedCopies {
             holds.after = vec![close(&scatter)?];
         }
         holds.scratch = Some(scratch);
+        holds.staging = staging;
         Ok(holds)
     }
 }

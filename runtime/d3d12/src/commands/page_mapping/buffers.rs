@@ -108,6 +108,16 @@ pub(crate) struct Buffers {
     has_updates: std::sync::atomic::AtomicBool,
 }
 
+/// Whether a queued remap is still to be published.
+#[derive(Clone)]
+pub(crate) struct PendingBindings(Arc<Mutex<State>>);
+
+impl PendingBindings {
+    pub(crate) fn any(&self) -> bool {
+        !self.0.lock().unwrap_or_else(|e| e.into_inner()).pending.is_empty()
+    }
+}
+
 impl State {
     fn prune(&mut self) {
         self.buffers.retain(|weak| weak.strong_count() != 0);
@@ -633,7 +643,12 @@ impl Buffers {
     }
 
     pub(crate) fn bindings_pending(&self) -> bool {
-        !self.state.lock().unwrap_or_else(|e| e.into_inner()).pending.is_empty()
+        self.pending_bindings().any()
+    }
+
+    /// [`Self::bindings_pending`] for another thread to ask later.
+    pub(crate) fn pending_bindings(&self) -> PendingBindings {
+        PendingBindings(self.state.clone())
     }
 
     pub(in crate::commands) fn tracks_textures(&self) -> bool {

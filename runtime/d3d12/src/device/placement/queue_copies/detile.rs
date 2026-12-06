@@ -207,14 +207,17 @@ pub(super) fn record(
     (footprint, offset, pitch): (&ID3D12Resource, u64, u32),
     gather: bool,
 ) -> Result<()> {
-    let groups = table.count.div_ceil(GROUP);
-    let x = groups.min(65_535);
-    let y = groups.div_ceil(x.max(1));
     let word = |offset: u64| u32::try_from(offset).map_err(|_| windows::core::Error::from(E_INVALIDARG));
     let (page_base, shape) = match table.separable {
         Some((base, shape)) => (word(plane.checked_add(base).ok_or(E_INVALIDARG)?)?, shape),
         None => (word(mip)?, [0; 4]),
     };
+    // One thread per word of each run (`detile.hlsl`).
+    let words = if table.separable.is_some() { shape[2] / 4 } else { word(CHUNK / 4)? };
+    let threads = table.count.checked_mul(words).ok_or(E_INVALIDARG)?;
+    let groups = threads.div_ceil(GROUP);
+    let x = groups.min(65_535);
+    let y = groups.div_ceil(x.max(1));
     let constants = [
         table.count,
         x,
