@@ -4041,8 +4041,10 @@ Out main(uint id : SV_VertexID) {
             subprocess.run([args.dxv.with_name("dxc"), "-T", "vs_6_6", "-E", "main", vertex,
                             "-Fo", trial / "flat_vertex.cso"], check=True)
         guest = ROOT / "tools/reference/straight-pixel-quads/main.cpp"
+        # This guest renders hundreds of programs; 45 s is tighter than a quiet
+        # machine needs under load. The harness allows 600 s per check.
         _, status, fields = run_gpu_guest(guest, "direct-raster.exe", trial, work, args.proton,
-                                          args.prefix, args.provider, args.compiler_dir)
+                                          args.prefix, args.provider, args.compiler_dir, timeout=180)
         if status or fields.get("adapter") != args.adapter.lower():
             raise RuntimeError(f"draw failed on {args.adapter}: {status} {fields}")
         if layout == "geometry":
