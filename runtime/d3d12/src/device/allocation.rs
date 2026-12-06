@@ -318,23 +318,29 @@ pub(crate) fn initialize_gpu_tiles(
     })
 }
 
-pub(crate) fn reset_gpu_tiles(
-    device: &Device,
-    resource: &ID3D12Resource,
-    changes: &[(u32, Option<super::GpuTile>)],
-) -> windows::core::Result<()> {
-    reset_native_gpu_tiles(&device.native, &device.state.init_transition, resource, changes)
+pub(crate) fn reset_gpu_tiles(device: &Device, resets: &[TileReset<'_>]) -> windows::core::Result<()> {
+    reset_native_gpu_tiles(&device.native, &device.state.init_transition, resets)
 }
 
+/// A reserved resource and the tiles to bind in it.
+pub(crate) type TileReset<'a> = (&'a ID3D12Resource, &'a [(u32, Option<super::GpuTile>)]);
+
+/// Bind the tiles of every resource on the initialization queue, then wait
+/// for them once. A wait per resource stalled the caller for each of the
+/// hundreds of page buffers one guest remap can touch.
 pub(crate) fn reset_native_gpu_tiles(
     device: &ID3D12Device,
     slot: &std::sync::Mutex<Option<InitTransition>>,
-    resource: &ID3D12Resource,
-    changes: &[(u32, Option<super::GpuTile>)],
+    resets: &[TileReset<'_>],
 ) -> windows::core::Result<()> {
-    let binds: Vec<_> = changes.iter().map(|(index, tile)| (*index, tile.as_ref())).collect();
+    if resets.iter().all(|(_, changes)| changes.is_empty()) {
+        return Ok(());
+    }
     with_init_transition(device, slot, |runner| {
-        crate::commands::page_mapping::update_tiles(&runner.queue, resource, &binds, D3D12_TILE_MAPPING_FLAG_NONE);
+        for (resource, changes) in resets {
+            let binds: Vec<_> = changes.iter().map(|(index, tile)| (*index, tile.as_ref())).collect();
+            crate::commands::page_mapping::update_tiles(&runner.queue, resource, &binds, D3D12_TILE_MAPPING_FLAG_NONE);
+        }
         runner.wait_for_queue()
     })
 }

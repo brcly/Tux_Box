@@ -202,6 +202,7 @@ impl State {
         }
         // A CPU map is visible to any later submission, even on a different queue.
         // Complete these tile updates on the provider's initialization queue before use.
+        let mut resets = Vec::new();
         for buffer in self.buffers.iter().filter_map(Weak::upgrade) {
             let mut changed = BTreeMap::new();
             for range in &self.refresh {
@@ -218,12 +219,15 @@ impl State {
                 }
             }
             if !changed.is_empty() {
-                let changed: Vec<_> = changed.into_iter().collect();
-                device::reset_gpu_tiles(device, &buffer.native, &changed)?;
-                let mut tiles = buffer.tiles.lock().unwrap_or_else(|e| e.into_inner());
-                for (index, tile) in changed {
-                    tiles[index as usize] = tile;
-                }
+                resets.push((buffer, changed.into_iter().collect::<Vec<_>>()));
+            }
+        }
+        let binds: Vec<_> = resets.iter().map(|(buffer, changed)| (&buffer.native, changed.as_slice())).collect();
+        device::reset_gpu_tiles(device, &binds)?;
+        for (buffer, changed) in resets {
+            let mut tiles = buffer.tiles.lock().unwrap_or_else(|e| e.into_inner());
+            for (index, tile) in changed {
+                tiles[index as usize] = tile;
             }
         }
         for mapping in self.textures.values().filter(|m| m.reset) {
@@ -396,7 +400,11 @@ impl State {
                 update.tile = source.resolve(&self.published)?;
             }
         }
-        for buffer in self.buffers.iter().filter_map(Weak::upgrade) {
+        // Every buffer stays locked from its bind until the queue has run it,
+        // so a reader of its tiles never sees one the GPU does not have yet.
+        let buffers: Vec<_> = self.buffers.iter().filter_map(Weak::upgrade).collect();
+        let mut locked = Vec::new();
+        for buffer in &buffers {
             let mut binds = Vec::new();
             let mut held = buffer.tiles.lock().unwrap_or_else(|e| e.into_inner());
             for (&va, update) in
@@ -410,16 +418,22 @@ impl State {
                 }
             }
             if !binds.is_empty() {
-                if let Err(error) = device::reset_native_gpu_tiles(native, slot, &buffer.native, &binds) {
-                    // A failed wait can follow a native bind. Keep both the
-                    // resource with its old heap markers and the new heaps.
-                    std::mem::forget(buffer.clone());
-                    std::mem::forget(binds);
-                    return Err(error);
-                }
-                for (index, tile) in binds {
-                    held[index as usize] = tile;
-                }
+                locked.push((buffer, held, binds));
+            }
+        }
+        let resets: Vec<_> = locked.iter().map(|(buffer, _, binds)| (&buffer.native, binds.as_slice())).collect();
+        if let Err(error) = device::reset_native_gpu_tiles(native, slot, &resets) {
+            // A failed wait can follow a native bind. Keep both the
+            // resources with their old heap markers and the new heaps.
+            for (buffer, _, binds) in locked {
+                std::mem::forget(Arc::clone(buffer));
+                std::mem::forget(binds);
+            }
+            return Err(error);
+        }
+        for (_, mut held, binds) in locked {
+            for (index, tile) in binds {
+                held[index as usize] = tile;
             }
         }
         Ok(())

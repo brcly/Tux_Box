@@ -1071,3 +1071,45 @@ fn r9g9b9e5_uav_gpu_roundtrip_and_negative_control() {
     }
     drop(proxy_device);
 }
+
+#[test]
+#[cfg_attr(miri, ignore = "calls CreateDXGIFactory1, which Miri cannot emulate")]
+fn tile_resets_across_buffers_wait_for_the_queue_once() {
+    let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else { return };
+    let mut device: Option<ID3D12Device> = None;
+    let mut index = 0;
+    while device.is_none()
+        && let Ok(adapter) = unsafe { factory.EnumAdapters1(index) }
+    {
+        index += 1;
+        if unsafe { adapter.GetDesc1() }.is_ok_and(|desc| desc.Flags & 2 == 0) {
+            let _ = unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device) };
+        }
+    }
+    let Some(device) = device else { return };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: 2 * 65536,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let buffers: Vec<ID3D12Resource> = (0..3)
+        .map(|_| {
+            let mut resource = None;
+            unsafe { device.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut resource) }.unwrap();
+            resource.unwrap()
+        })
+        .collect();
+    let clear = [(0, None), (1, None)];
+    let resets: Vec<_> = buffers.iter().map(|buffer| (buffer, &clear[..])).collect();
+    let slot = std::sync::Mutex::new(None);
+    super::reset_native_gpu_tiles(&device, &slot, &resets).unwrap();
+    // One remap reached hundreds of page buffers in ProjectScarlett. A wait
+    // for each held the submission for each buffer in turn.
+    let waits = slot.lock().unwrap().as_ref().map(|runner: &super::InitTransition| runner.value);
+    assert_eq!(waits, Some(1));
+}
