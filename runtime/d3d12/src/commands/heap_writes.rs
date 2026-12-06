@@ -55,6 +55,15 @@ impl Heap {
             && self.arena.as_ref().map(std::sync::Arc::as_ptr) == other.arena.as_ref().map(std::sync::Arc::as_ptr)
     }
 
+    /// The guest slot at `position` in this heap's range, the reverse of
+    /// [`Self::position`], if any.
+    pub(crate) fn guest_slot(&self, position: u32) -> Option<u32> {
+        match &self.arena {
+            Some(arena) => arena.guest_slot(position),
+            None => Some(position),
+        }
+    }
+
     /// Where guest slot `slot` sits in this heap's range, if anywhere.
     pub(crate) fn position(&self, slot: u32) -> Option<u32> {
         match &self.arena {

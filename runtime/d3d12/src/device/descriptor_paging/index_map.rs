@@ -74,6 +74,8 @@ impl Drop for Upload {
 struct Resident {
     upload: Upload,
     slots: Vec<u32>,
+    // The index each slot was last given to, `u32::MAX` for none.
+    owners: Vec<u32>,
     // Indices with a slot, in the order they got one.
     mapped: Vec<u32>,
     // Indices whose slot holds a view resolved from a record the title copied
@@ -138,6 +140,21 @@ impl Arena {
         match tables.direct.resident.as_ref() {
             Some(resident) => resident.slots.get(logical as usize).copied().filter(|&slot| slot != u32::MAX),
             None => Some(logical),
+        }
+    }
+
+    /// The guest index whose view resident slot `slot` holds, the reverse of
+    /// [`Self::resident_slot`]: the index last given the slot, if it still
+    /// has it, or the slot itself without an index map.
+    pub(crate) fn guest_slot(&self, slot: u32) -> Option<u32> {
+        let tables = self.tables();
+        match tables.direct.resident.as_ref() {
+            Some(resident) => resident
+                .owners
+                .get(slot as usize)
+                .copied()
+                .filter(|&index| resident.slots.get(index as usize) == Some(&slot)),
+            None => Some(slot),
         }
     }
 
@@ -213,13 +230,19 @@ impl Resident {
         let mut copied = Vec::new();
         copied.try_reserve_exact((count as usize).div_ceil(64)).map_err(|_| E_OUTOFMEMORY)?;
         copied.resize((count as usize).div_ceil(64), 0);
-        Ok(Self { upload, slots, mapped: Vec::new(), copies: HashMap::new(), copied })
+        Ok(Self { upload, slots, owners: Vec::new(), mapped: Vec::new(), copies: HashMap::new(), copied })
     }
 
     fn assign(&mut self, i: usize, slot: u32) {
+        let index = u32::try_from(i).expect("a slot index of a 32-bit count");
         if self.slots[i] == u32::MAX {
-            self.mapped.push(u32::try_from(i).expect("a slot index of a 32-bit count"));
+            self.mapped.push(index);
         }
+        let at = slot as usize;
+        if self.owners.len() <= at {
+            self.owners.resize(at + 1, u32::MAX);
+        }
+        self.owners[at] = index;
         self.slots[i] = slot;
         self.upload.set(i, slot);
     }

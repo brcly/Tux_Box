@@ -953,7 +953,8 @@ pub(crate) unsafe fn submit(
         None => slot.insert(Submissions { transfer: upload::Transfer::new(&device.native)?, writes: Vec::new() }),
     };
     submission.writes.try_reserve(may_write.len()).map_err(|_| E_OUTOFMEMORY)?;
-    let copies = queue_use::Batch::new(textures, &may_write);
+    let gates = heap_writes::gates(bitmaps, &candidates);
+    let copies = queue_use::Batch::new(textures, &may_write, |t| writes.iter().any(|w| core::ptr::eq(&**w, t)), gates);
     if !copies.reads.is_empty() {
         textures.extend(copies.writes.iter().cloned());
         unique(textures);

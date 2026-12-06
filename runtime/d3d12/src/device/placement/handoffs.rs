@@ -102,6 +102,8 @@ impl Phase {
         let mut candidates = Vec::new();
         views.writable(&ranges, &mut candidates);
         let shader_writes_image = writes.len() != self.writes.len() || !candidates.is_empty();
+        let known: Vec<*const Texture> = writes.iter().map(Arc::as_ptr).collect();
+        let gates = super::heap_writes::gates(&self.bitmaps, &candidates);
         writes.extend(candidates.into_iter().map(|(_, texture)| texture));
         let unsupported = || windows::core::Error::from_hresult(E_NOTIMPL);
         if self.copies.conflicts(|| !reads.is_empty(), || !writes.is_empty()) {
@@ -133,7 +135,7 @@ impl Phase {
         })? {
             return Err(unsupported());
         }
-        Ok(queue_use::Batch::new(&reads, &writes))
+        Ok(queue_use::Batch::new(&reads, &writes, |texture| known.contains(&core::ptr::from_ref(texture)), gates))
     }
 }
 
@@ -193,7 +195,7 @@ pub(super) fn plan(
     };
     // Per-phase heap resolution can expose additional readers or writers that
     // aggregate heap narrowing dropped. The outer image lease must cover all of them.
-    let aggregate = queue_use::Batch::new(reads, writes);
+    let aggregate = queue_use::Batch::new(reads, writes, |_| true, Default::default());
     let mut all_reads = std::collections::BTreeSet::new();
     let mut all_writes = std::collections::BTreeSet::new();
     for batch in &batches {

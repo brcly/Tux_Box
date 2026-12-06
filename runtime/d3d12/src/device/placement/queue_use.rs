@@ -192,26 +192,42 @@ impl Worker {
 pub(super) struct Batch {
     pub(super) reads: Vec<Arc<Texture>>,
     pub(super) writes: Vec<Arc<Texture>>,
+    /// What gates the scatters of writers the batch only may write.
+    pub(super) gates: Arc<super::queue_copies::Gates>,
 }
 
 fn copy_views<T: Clone>(
     reads: impl Iterator<Item = T>,
     writes: impl Iterator<Item = T>,
     native: impl Fn(&T) -> usize,
+    known: impl Fn(&T) -> bool,
 ) -> (Vec<T>, Vec<T>) {
+    let writes: Vec<_> = writes.collect();
+    let known: HashSet<usize> = writes.iter().filter(|view| known(view)).map(&native).collect();
     let mut seen = HashSet::new();
-    let writes: Vec<_> = writes.filter(|view| seen.insert(native(view))).collect();
+    let mut writes: Vec<_> = writes.into_iter().filter(|view| seen.insert(native(view))).collect();
+    // Writers scatter in this order, so where two share pages the later one's
+    // bytes stay. An image the batch only may write puts back the bytes it
+    // gathered when the batch began; an image it is known to write goes after.
+    writes.sort_by_key(|view| known.contains(&native(view)));
     // The gather and scatter must use the same representative view of a writer.
     let reads = writes.iter().cloned().chain(reads.filter(|view| seen.insert(native(view)))).collect();
     (reads, writes)
 }
 
 impl Batch {
-    pub(super) fn new(textures: &[Arc<Texture>], writers: &[Arc<Texture>]) -> Self {
+    /// `known` names the writers the batch is known to write, rather than
+    /// only may write; they scatter last.
+    pub(super) fn new(
+        textures: &[Arc<Texture>],
+        writers: &[Arc<Texture>],
+        known: impl Fn(&Texture) -> bool,
+        gates: super::queue_copies::Gates,
+    ) -> Self {
         let reads = textures.iter().filter(|t| t.queue_backing().is_some()).cloned();
         let writes = writers.iter().filter(|t| t.queue_backing().is_some()).cloned();
-        let (reads, writes) = copy_views(reads, writes, |texture| texture.native.as_raw().addr());
-        Self { reads, writes }
+        let (reads, writes) = copy_views(reads, writes, |texture| texture.native.as_raw().addr(), |t| known(t));
+        Self { reads, writes, gates: Arc::new(gates) }
     }
 
     pub(super) fn execute(
@@ -234,7 +250,7 @@ impl Batch {
         // Record all transfers before issuing the first guest list. A later
         // recording failure must not submit a prefix of the guest's batch.
         let record = |part: &Batch, may_skip| {
-            QueuedCopies::record(device, kind, &access.scratch, &part.reads, &part.writes, may_skip)
+            QueuedCopies::record(device, kind, &access.scratch, &part.reads, &part.writes, &part.gates, may_skip)
         };
         let ordered = !phases.is_empty();
         // A later phase follows a handoff inside this submission: an earlier
@@ -336,8 +352,9 @@ impl Batch {
                     // submitted, so the worker records this gather once the
                     // queue has passed it (`regather`).
                     let (device, scratch, bindings) = (device.clone(), access.scratch.clone(), bindings.clone());
-                    let (reads, writes) = (self.reads.clone(), self.writes.clone());
-                    let again = move || QueuedCopies::record(&device, kind, &scratch, &reads, &writes, !bindings.any());
+                    let (reads, writes, gates) = (self.reads.clone(), self.writes.clone(), self.gates.clone());
+                    let again =
+                        move || QueuedCopies::record(&device, kind, &scratch, &reads, &writes, &gates, !bindings.any());
                     open(&next, true, Some(Box::new(again)))?;
                     current = next;
                 }

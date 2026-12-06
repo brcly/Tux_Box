@@ -62,9 +62,26 @@ fn shared_format_views_gather_once_and_publish_through_a_writer() {
         [(1, "float"), (2, "other"), (1, "normalized")].into_iter(),
         [(1, "integer"), (1, "unsigned")].into_iter(),
         |&(image, _)| image,
+        |_| true,
     );
     assert_eq!(reads, [(1, "integer"), (2, "other")]);
     assert_eq!(writes, [(1, "integer")]);
+}
+
+#[test]
+fn known_writes_scatter_after_images_the_batch_only_may_write() {
+    // Writers scatter in order, so where two share pages the later one's
+    // bytes stay. One the batch only may write puts back the bytes it
+    // gathered when the batch began, which must not cover a known write's.
+    let (reads, writes) = copy_views(
+        [(5, false)].into_iter(),
+        [(1, true), (2, false), (3, true), (4, false)].into_iter(),
+        |&(image, _)| image,
+        |&(_, known)| known,
+    );
+    assert_eq!(writes, [(2, false), (4, false), (1, true), (3, true)]);
+    // The gather and scatter use the same representative views.
+    assert_eq!(reads, [(2, false), (4, false), (1, true), (3, true), (5, false)]);
 }
 
 #[test]

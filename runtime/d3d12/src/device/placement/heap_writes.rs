@@ -267,6 +267,66 @@ pub(super) fn named<'a, T>(
         .collect()
 }
 
+/// The bits of a batch's bitmaps that would say the view at `handle` was
+/// stored through: for each list (by index) whose heaps hold the view, the
+/// bit of the guest slot `guest` gives its position, `slot + 1`, or the
+/// unknown bit 0 for a slot the bitmap does not name one by one. `None` when
+/// a position holds no guest slot or the handle is not on a view, so no bit
+/// could say.
+pub(super) fn bits_naming(
+    handle: usize,
+    lists: &[&[(Range<usize>, usize)]],
+    guest: impl Fn(usize, usize, u32) -> Option<u32>,
+) -> Option<Vec<(usize, u32)>> {
+    let mut bits = Vec::new();
+    for (list, heaps) in lists.iter().enumerate() {
+        for (heap, (range, stride)) in heaps.iter().enumerate() {
+            if !range.contains(&handle) {
+                continue;
+            }
+            let offset = handle - range.start;
+            if *stride == 0 || !offset.is_multiple_of(*stride) {
+                return None;
+            }
+            let slot = guest(list, heap, u32::try_from(offset / stride).ok()?)?;
+            bits.push((list, if slot < tuxbox_dxbc::heap_writes::SLOTS { slot + 1 } else { 0 }));
+        }
+    }
+    Some(bits)
+}
+
+/// One list's bitmap bit that, set, says the batch may have written a texture.
+#[derive(Clone)]
+pub(crate) struct Gate {
+    pub(crate) bitmap: ID3D12Resource,
+    pub(crate) bit: u32,
+}
+
+/// For each candidate texture, by native address, the bits whose being set
+/// (or the unknown bit's) says the batch wrote it. A candidate the bitmaps
+/// cannot name has no entry: it is scattered as before.
+pub(super) fn gates(uses: &[Use], candidates: &[(usize, Arc<Texture>)]) -> std::collections::HashMap<usize, Vec<Gate>> {
+    let heaps: Vec<Vec<(Range<usize>, usize)>> =
+        uses.iter().map(|used| used.heaps.iter().map(|heap| (heap.range.clone(), heap.stride)).collect()).collect();
+    let lists: Vec<&[(Range<usize>, usize)]> = heaps.iter().map(Vec::as_slice).collect();
+    let guest = |list: usize, heap: usize, position: u32| uses[list].heaps[heap].guest_slot(position);
+    let mut found: std::collections::HashMap<usize, Option<Vec<Gate>>> = std::collections::HashMap::new();
+    for (handle, texture) in candidates {
+        let entry = found.entry(texture.native.as_raw().addr()).or_insert_with(|| Some(Vec::new()));
+        let Some(gates) = entry else { continue };
+        match bits_naming(*handle, &lists, guest) {
+            Some(bits) => {
+                gates.extend(bits.into_iter().map(|(list, bit)| Gate { bitmap: uses[list].bitmap.clone(), bit }))
+            }
+            None => *entry = None,
+        }
+    }
+    found
+        .into_iter()
+        .filter_map(|(key, gates)| gates.filter(|gates| !gates.is_empty()).map(|gates| (key, gates)))
+        .collect()
+}
+
 /// The heap handles `slots` sit at, each placed by `position` (a guest slot
 /// through the index map, or a host index as it is), sorted and without repeats.
 pub(super) fn handles(

@@ -698,6 +698,24 @@ fn an_index_whose_table_was_evicted_does_not_read_the_table_that_took_its_slot()
 }
 
 #[test]
+fn a_resident_slot_names_the_guest_index_that_holds_it() {
+    let arena = test_arena(32, 16);
+    // Without an index map a slot is its guest index.
+    assert_eq!(arena.guest_slot(9), Some(9));
+    let mut leases = DescriptorLeases::default();
+    arena.gpu_table(addr_of(&arena, 4), 1, &[], &mut leases).unwrap();
+    leases.clear();
+    arena.publish(addr_of(&arena, 8) as usize, 1);
+    index_map::activate_for_test(&arena, &mut arena.tables_mut(), &mut RetiredViews::default()).unwrap();
+    for logical in [4, 8] {
+        let slot = arena.resident_slot(logical).unwrap();
+        assert_eq!(arena.guest_slot(slot), Some(logical), "slot {slot} of index {logical}");
+    }
+    // A slot no index holds names none.
+    assert_eq!(arena.guest_slot(15), None);
+}
+
+#[test]
 fn a_paged_heaps_stride_is_the_hosts_though_it_has_a_descriptor_more_than_its_range() {
     // Eight tracked slots of 32 bytes, and the null view after them.
     let arena = test_arena(32, 8);

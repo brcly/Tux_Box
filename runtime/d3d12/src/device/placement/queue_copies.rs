@@ -4,6 +4,10 @@ use std::collections::HashSet;
 use std::mem::ManuallyDrop;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
+/// The bitmap bits gating each candidate writer's scatter, by native address
+/// (`heap_writes::gates`).
+pub(super) type Gates = std::collections::HashMap<usize, Vec<super::heap_writes::Gate>>;
+
 mod detile;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -288,6 +292,7 @@ impl QueuedCopies {
         scratch: &QueueScratch,
         reads: &[Arc<Texture>],
         writes: &[Arc<Texture>],
+        gates: &Gates,
         may_skip: bool,
     ) -> Result<Self> {
         let mut holds = Self::default();
@@ -304,6 +309,7 @@ impl QueuedCopies {
         // Use one fence snapshot for this recording. A completion seen later
         // keeps overlapping textures eligible for a new gather.
         let seen = gpu_writes::begin();
+        // A queued remap changes only the images over its pages.
         let fresh: Vec<bool> = reads.iter().map(|texture| may_skip && unchanged(texture)).collect();
         // Each texture moves through scratch on its own: size it to the largest.
         let (mut bytes, mut page_span) = (0, 0);
@@ -351,6 +357,8 @@ impl QueuedCopies {
             let raw = texture.queue_backing().ok_or(E_INVALIDARG)?;
             let subpage = texture.address % u64::from(D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES);
             let writes = writers.contains(&Arc::as_ptr(texture));
+            // Only a writer the batch may not have written is gated.
+            let gated = if writes { gates.get(&texture.native.as_raw().addr()) } else { None };
             holds.textures.push((texture.clone(), texture.hold()));
             if fresh && !writes {
                 continue;
@@ -375,7 +383,7 @@ impl QueuedCopies {
                     Ok(found)
                 };
                 let kernel = if dispatches {
-                    detile::prepare(device, texture, level, || {
+                    detile::prepare(device, texture, level, gated.is_some(), || {
                         // The table holds offsets from the mip's first byte in both layouts.
                         Ok(collect()?
                             .into_iter()
@@ -447,6 +455,7 @@ impl QueuedCopies {
                                 (raw, subpage, *start),
                                 (&scratch, footprint.start, pitch),
                                 true,
+                                None,
                             )?;
                         }
                         Move::Copies(found) => {
@@ -506,13 +515,18 @@ impl QueuedCopies {
                     if let Move::Kernel(kernel) = way {
                         let pitch = mip.footprint.Footprint.RowPitch;
                         scatter_states.to(scatter, pages, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                        detile::record(
-                            scatter,
-                            kernel,
-                            (pages, subpage, *start),
-                            (&scratch, footprint.start, pitch),
-                            false,
-                        )?;
+                        let to = (pages, subpage, *start);
+                        let from = (&scratch, footprint.start, pitch);
+                        match gated {
+                            // Once per list whose bitmap could name it: a second
+                            // move writes the same bytes again.
+                            Some(gates) => {
+                                for gate in gates {
+                                    detile::record(scatter, kernel, to, from, false, Some((&gate.bitmap, gate.bit)))?;
+                                }
+                            }
+                            None => detile::record(scatter, kernel, to, from, false, None)?,
+                        }
                     }
                 }
                 if pages.as_raw() != raw.as_raw() {

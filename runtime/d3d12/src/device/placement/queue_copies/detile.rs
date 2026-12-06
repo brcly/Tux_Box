@@ -85,10 +85,14 @@ static CACHE: LazyLock<Mutex<Option<Cache>>> = LazyLock::new(|| Mutex::new(None)
 
 /// The kernel and the mip's run table, built at the mip shape's first use.
 /// `None` when copy commands should move this mip.
+///
+/// `gated` asks for the kernel even for a mip of few runs, which copy
+/// commands would move faster, since only the kernel can skip a gated move.
 pub(super) fn prepare(
     device: &ID3D12Device,
     texture: &Texture,
     level: usize,
+    gated: bool,
     collect: impl FnOnce() -> Result<Vec<Run>>,
 ) -> Result<Option<(Kernel, Arc<Table>)>> {
     let Some(key) = texture.shape_key(level) else { return Ok(None) };
@@ -106,13 +110,15 @@ pub(super) fn prepare(
         cache.kernel = Some(kernel.ok());
     }
     let Some(Some(kernel)) = cache.kernel.clone() else { return Ok(None) };
-    if let Some(table) = cache.tables.get(&key) {
+    // A shape cached without a table may have been refused for its few runs.
+    if let Some(table) = cache.tables.get(&key).filter(|table| table.is_some() || !gated) {
         return Ok(table.clone().map(|table| (kernel, table)));
     }
+    let enough = |runs: usize| gated || runs >= MIN_RUNS;
     let separable = texture.addresses(level).and_then(|table| {
         let terms = table.terms();
         let runs = terms.columns.len() * terms.rows.len();
-        (runs >= MIN_RUNS).then(|| separable(&terms, table.run())).flatten()
+        enough(runs).then(|| separable(&terms, table.run())).flatten()
     });
     let table = if let Some((words, base, shape)) = separable {
         let rows = u32::try_from(words.len()).map_err(|_| E_INVALIDARG)? - shape[1];
@@ -120,7 +126,7 @@ pub(super) fn prepare(
         Some(Table { count, separable: Some((base, shape)), ..cache.upload(device, &words)? })
     } else {
         let runs = collect()?;
-        let words = (runs.len() >= MIN_RUNS).then(|| table(&runs)).flatten();
+        let words = enough(runs.len()).then(|| table(&runs)).flatten();
         words.map(|words| cache.upload(device, &words)).transpose()?
     }
     .map(Arc::new);
@@ -197,6 +203,10 @@ impl Cache {
     }
 }
 
+/// A move's gate: a list's heap write bitmap and the bit that, set, lets it
+/// write (`detile.hlsl`).
+pub(super) type Gate<'a> = Option<(&'a ID3D12Resource, u32)>;
+
 /// Record one mip's move. `gather` reads the texture's `pages`, where its
 /// plane starts at `plane` and this mip at `mip`, into `footprint` at its
 /// offset, with rows `pitch` bytes apart; otherwise the reverse.
@@ -206,6 +216,7 @@ pub(super) fn record(
     (pages, plane, mip): (&ID3D12Resource, u64, u64),
     (footprint, offset, pitch): (&ID3D12Resource, u64, u32),
     gather: bool,
+    gate: Gate<'_>,
 ) -> Result<()> {
     let word = |offset: u64| u32::try_from(offset).map_err(|_| windows::core::Error::from(E_INVALIDARG));
     let (page_base, shape) = match table.separable {
@@ -230,6 +241,7 @@ pub(super) fn record(
         shape[2],
         shape[3],
         pitch,
+        gate.map_or(u32::MAX, |(_, bit)| bit),
     ];
     let (source, target) = if gather { (pages, footprint) } else { (footprint, pages) };
     // SAFETY: the list is an open compute-capable recording; the root signature matches the pipeline, the
@@ -237,10 +249,13 @@ pub(super) fn record(
     unsafe {
         list.SetComputeRootSignature(&kernel.root);
         list.SetPipelineState(&kernel.pipeline);
-        list.SetComputeRoot32BitConstants(0, 11, constants.as_ptr().cast(), 0);
+        list.SetComputeRoot32BitConstants(0, 12, constants.as_ptr().cast(), 0);
         list.SetComputeRootShaderResourceView(1, table.buffer.GetGPUVirtualAddress());
         list.SetComputeRootShaderResourceView(2, source.GetGPUVirtualAddress());
         list.SetComputeRootUnorderedAccessView(3, target.GetGPUVirtualAddress());
+        // An ungated move binds its run table, which the kernel does not read as a gate.
+        let gate = gate.map_or(&table.buffer, |(bitmap, _)| bitmap);
+        list.SetComputeRootShaderResourceView(4, gate.GetGPUVirtualAddress());
         let kind = if gather { "texture gather" } else { "texture scatter" };
         crate::diagnostics::gpu_trace::around(list, list.as_raw().addr(), kind, None, || list.Dispatch(x, y, 1));
     }
@@ -307,13 +322,14 @@ impl Kernel {
             D3D12_ROOT_PARAMETER {
                 ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
                 Anonymous: D3D12_ROOT_PARAMETER_0 {
-                    Constants: D3D12_ROOT_CONSTANTS { Num32BitValues: 11, ..Default::default() },
+                    Constants: D3D12_ROOT_CONSTANTS { Num32BitValues: 12, ..Default::default() },
                 },
                 ..Default::default()
             },
             view(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
             view(D3D12_ROOT_PARAMETER_TYPE_SRV, 1),
             view(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+            view(D3D12_ROOT_PARAMETER_TYPE_SRV, 2),
         ];
         let rs = D3D12_ROOT_SIGNATURE_DESC {
             NumParameters: u32::try_from(args.len()).expect("a few root parameters"),

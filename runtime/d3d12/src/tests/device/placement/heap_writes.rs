@@ -1,4 +1,4 @@
-use super::{copied, handles, named};
+use super::{bits_naming, copied, handles, named};
 
 const STRIDE: usize = 32;
 
@@ -74,4 +74,27 @@ fn only_the_buffers_this_batch_copied_are_read() {
     assert_eq!(copied(&data, 1, 2).collect::<Vec<_>>(), [&[1, 1]]);
     assert_eq!(copied(&data, 3, 2).count(), 3);
     assert_eq!(copied(&data[..4], 3, 2).count(), 2);
+}
+
+#[test]
+fn a_candidate_is_gated_on_its_guest_slots_bit_in_each_list_that_indexes_its_heap() {
+    let heap = 0x1000..0x1000 + 16 * STRIDE;
+    let other = 0x9000..0x9000 + 4 * STRIDE;
+    let first = [(heap.clone(), STRIDE)];
+    let second = [(other, STRIDE), (heap, STRIDE)];
+    let lists: [&[_]; 2] = [&first, &second];
+    let same = |_: usize, _: usize, position: u32| Some(position);
+    // Position 3 is guest slot 3, bit 4, in both lists' bitmaps.
+    assert_eq!(bits_naming(0x1000 + 3 * STRIDE, &lists, same), Some(vec![(0, 4), (1, 4)]));
+    // A handle in no list's heaps has no bit to say it was written.
+    assert_eq!(bits_naming(0x5000, &lists, same), Some(vec![]));
+    // Through an index map, position 3 holds guest slot 100.
+    let mapped = |_: usize, _: usize, position: u32| (position == 3).then_some(100);
+    assert_eq!(bits_naming(0x1000 + 3 * STRIDE, &lists[..1], mapped), Some(vec![(0, 101)]));
+    // A position no guest slot holds, or a handle between views, cannot be gated.
+    assert_eq!(bits_naming(0x1000 + 4 * STRIDE, &lists[..1], mapped), None);
+    assert_eq!(bits_naming(0x1000 + 3 * STRIDE + 4, &lists[..1], same), None);
+    // A slot past the ones the bitmap names one by one has only the unknown bit.
+    let far = |_: usize, _: usize, _: u32| Some(tuxbox_dxbc::heap_writes::SLOTS);
+    assert_eq!(bits_naming(0x1000, &lists[..1], far), Some(vec![(0, 0)]));
 }

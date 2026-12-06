@@ -211,7 +211,8 @@ mod gpu {
                 let mut found = Vec::new();
                 runs(0..length, 0..mip.bytes, |visit| texture.layout_runs(level, visit), |run| found.push(run))
                     .unwrap();
-                let Some(detiled) = detile::prepare(&device, &texture, level, || Ok(found.clone())).unwrap() else {
+                let Some(detiled) = detile::prepare(&device, &texture, level, false, || Ok(found.clone())).unwrap()
+                else {
                     continue;
                 };
                 dispatched += 1;
@@ -233,13 +234,27 @@ mod gpu {
                     &[
                         &|list| unsafe { list.CopyBufferRegion(&pages, 0, &source, 0, pages_bytes) },
                         &|list| {
-                            detile::record(list, &detiled, (&pages, subpage, start), (&scratch, offset, pitch), true)
-                                .unwrap()
+                            detile::record(
+                                list,
+                                &detiled,
+                                (&pages, subpage, start),
+                                (&scratch, offset, pitch),
+                                true,
+                                None,
+                            )
+                            .unwrap()
                         },
                         &|list| unsafe { list.CopyBufferRegion(&read, 0, &scratch, 0, offset + mip.bytes) },
                         &|list| {
-                            detile::record(list, &detiled, (&cleared, subpage, start), (&scratch, offset, pitch), false)
-                                .unwrap()
+                            detile::record(
+                                list,
+                                &detiled,
+                                (&cleared, subpage, start),
+                                (&scratch, offset, pitch),
+                                false,
+                                None,
+                            )
+                            .unwrap()
                         },
                         &|list| unsafe { list.CopyBufferRegion(&back, 0, &cleared, 0, pages_bytes) },
                     ],
@@ -266,5 +281,99 @@ mod gpu {
             unsafe { VirtualFree(memory, 0, MEM_RELEASE).unwrap() };
         }
         assert!(dispatched > 0, "no mip was large enough to dispatch");
+    }
+
+    /// A gated scatter writes the pages only when its bitmap bit or the
+    /// unknown bit is set, and a gated mip gets the kernel however few its runs.
+    #[test]
+    #[cfg_attr(miri, ignore = "calls CreateDXGIFactory1, which Miri cannot emulate")]
+    fn a_gated_scatter_writes_only_when_its_bit_or_the_unknown_bit_is_set() {
+        let Some(device) = hardware_device() else {
+            eprintln!("skipped: no hardware adapter");
+            return;
+        };
+        let images = Arc::new(Images::default());
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 256,
+            Height: 256,
+            DepthOrArraySize: 1,
+            MipLevels: 9,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT(0x105),
+            ..Default::default()
+        };
+        let plane = color_plane(&desc).expect("a supported layout");
+        let memory =
+            unsafe { VirtualAlloc(None, plane.size as usize + (1 << 16), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
+        assert!(!memory.is_null());
+        let address = (memory as u64).next_multiple_of(plane.alignment);
+        let texture = Texture::new(&device, &images, address, &desc, None).expect("placed texture");
+        let found = |level: usize| {
+            let mip = &texture.mips[level];
+            let mut found = Vec::new();
+            runs(
+                0..mip.source.end - mip.source.start,
+                0..mip.bytes,
+                |visit| texture.layout_runs(level, visit),
+                |run| found.push(run),
+            )
+            .unwrap();
+            found
+        };
+        // The last mip has too few runs for the kernel unless gated.
+        let small = texture.mips.len() - 1;
+        assert!(detile::prepare(&device, &texture, small, false, || Ok(found(small))).unwrap().is_none());
+        for level in [0, small] {
+            let mip = &texture.mips[level];
+            let detiled = detile::prepare(&device, &texture, level, true, || Ok(found(level))).unwrap();
+            let detiled = detiled.unwrap_or_else(|| panic!("no kernel for gated mip {level}"));
+            let length = mip.source.end - mip.source.start;
+            let source = buffer(&device, D3D12_HEAP_TYPE_UPLOAD, mip.bytes);
+            mapped(&source, mip.bytes as usize).fill(0xa5);
+            let scratch = buffer(&device, D3D12_HEAP_TYPE_DEFAULT, mip.bytes);
+            let bitmap_bytes = 64_u64;
+            let pitch = mip.footprint.Footprint.RowPitch;
+            // (unknown bit, bit 37, gate on bit 37) and whether the pages are written.
+            for (unknown, named, written) in [(false, false, false), (false, true, true), (true, false, true)] {
+                let words: [u32; 16] = core::array::from_fn(|i| match i {
+                    0 => u32::from(unknown),
+                    1 => u32::from(named) << 5,
+                    _ => 0,
+                });
+                let upload = buffer(&device, D3D12_HEAP_TYPE_UPLOAD, bitmap_bytes);
+                mapped(&upload, bitmap_bytes as usize).copy_from_slice(bytemuck_words(&words));
+                let bitmap = buffer(&device, D3D12_HEAP_TYPE_DEFAULT, bitmap_bytes);
+                // The whole plane: a separable table places the mip by its offset in it.
+                let pages = buffer(&device, D3D12_HEAP_TYPE_DEFAULT, plane.size);
+                let back = buffer(&device, D3D12_HEAP_TYPE_READBACK, plane.size);
+                run(
+                    &device,
+                    &[
+                        &|list| unsafe {
+                            list.CopyBufferRegion(&scratch, 0, &source, 0, mip.bytes);
+                            list.CopyBufferRegion(&bitmap, 0, &upload, 0, bitmap_bytes);
+                        },
+                        &|list| {
+                            let to = (&pages, 0, mip.source.start);
+                            detile::record(list, &detiled, to, (&scratch, 0, pitch), false, Some((&bitmap, 37)))
+                                .unwrap()
+                        },
+                        &|list| unsafe { list.CopyBufferRegion(&back, 0, &pages, 0, plane.size) },
+                    ],
+                );
+                let mip_bytes = &mapped(&back, plane.size as usize)[mip.source.start as usize..][..length as usize];
+                let any = mip_bytes.iter().any(|&b| b != 0);
+                assert_eq!(any, written, "mip {level}, unknown {unknown}, bit {named}");
+            }
+        }
+        drop(texture);
+        unsafe { VirtualFree(memory, 0, MEM_RELEASE).unwrap() };
+    }
+
+    fn bytemuck_words(words: &[u32; 16]) -> &[u8] {
+        // SAFETY: a u32 array is plain bytes, read for its own length.
+        unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), 64) }
     }
 }

@@ -10,19 +10,34 @@
 // (column & ~low) + (row & ~low) + ((column ^ row) & low).
 // Otherwise each record is a run of at most `CHUNK` bytes: page offset,
 // footprint offset, bytes.
+//
+// A scatter of a texture the batch only may write is gated: `gate` is a list's
+// heap write bitmap (`tuxbox_dxbc::heap_writes`), and the texture's pages are
+// written only when bit `gateBit` or the unknown bit 0 is set. Otherwise the
+// image holds the bytes gathered when the batch began, and writing them back
+// could cover what another image wrote over the same pages since.
 ByteAddressBuffer table : register(t0);
 ByteAddressBuffer source : register(t1);
 RWByteAddressBuffer target : register(u0);
+ByteAddressBuffer gate : register(t2);
 cbuffer Copy : register(b0) {
     uint count; uint groupsX; uint pageBase; uint footBase; uint gather;
     uint separable; uint low; uint columns; uint runBytes; uint rowBytes; uint pitch;
+    uint gateBit;
 }
+
+// `gateBit` for a move nothing gates.
+static const uint UNGATED = 0xffffffffu;
 
 // Words in a run-table record; `detile::CHUNK` bytes.
 static const uint CHUNK_WORDS = 16;
 
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
+    if (gateBit != UNGATED) {
+        uint named = gate.Load((gateBit >> 5) * 4) >> (gateBit & 31u);
+        if (((gate.Load(0) | named) & 1u) == 0) return;
+    }
     uint i = id.x + id.y * groupsX * 64;
     uint words = separable != 0 ? runBytes / 4 : CHUNK_WORDS;
     uint index = i / words;
