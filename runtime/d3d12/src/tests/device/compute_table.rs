@@ -87,25 +87,28 @@ fn tabled_compute_roots_that_index_the_heap_take_the_index_map() {
     assert!(!heap_indexed_tabled_root(&full(&[TABLE, TABLE, TABLE]), Extras::default()));
     // Appending both the index map (2 DWORDs) and the stride table (2 DWORDs)
     // requires 4 free DWORDs (budget <= 60).
-    let strides = Extras { strides: true, heap_writes: false, reads: false };
+    let strides = Extras { strides: true, heap_writes: false, reads: false, report: false };
     assert!(heap_indexed_tabled_root(&full(&[]), strides));
     assert!(!heap_indexed_tabled_root(&full(&[TABLE]), strides));
     // The heap write bitmap is appended only where it fits: asking for it
     // never keeps a root from the index map.
-    let bitmap = Extras { strides: false, heap_writes: true, reads: false };
+    let bitmap = Extras { strides: false, heap_writes: true, reads: false, report: false };
     assert!(heap_indexed_tabled_root(&full(&[TABLE, TABLE]), bitmap));
-    assert!(heap_indexed_tabled_root(&full(&[]), Extras { strides: true, heap_writes: true, reads: false }));
+    assert!(heap_indexed_tabled_root(
+        &full(&[]),
+        Extras { strides: true, heap_writes: true, reads: false, report: false }
+    ));
 }
 
 #[test]
 fn read_residency_takes_the_bitmap_only_where_the_root_indexes_the_heap() {
-    let reads = Extras { strides: false, heap_writes: false, reads: true };
+    let reads = Extras { strides: false, heap_writes: false, reads: true, report: false };
     // CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED (0x400): the program can read any view.
     assert!(reads.bitmap(0x400) && reads.any(0x400));
     // A root that only binds tables names its views already.
     assert!(!reads.bitmap(0) && !reads.any(0));
     // Stores take it whatever the root.
-    assert!(Extras { strides: false, heap_writes: true, reads: false }.bitmap(0));
+    assert!(Extras { strides: false, heap_writes: true, reads: false, report: false }.bitmap(0));
     assert!(!Extras::default().bitmap(0x400));
 }
 

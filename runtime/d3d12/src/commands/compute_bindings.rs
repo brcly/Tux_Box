@@ -510,6 +510,7 @@ impl Bindings {
             }
             None => None,
         };
+        let report = super::heap_writes::HeapWrites::report(heap_writes, list, resources, table.loop_report)?;
         // The program's own table views, where its tables are in this heap.
         let tables = table.accessed_views.iter().map(|(slot, range)| heap.table((*bases.get(*slot)?)?.ptr, range));
         ViewSets { reads, heap_reads, fed }.include(
@@ -552,7 +553,7 @@ impl Bindings {
                         }
                     }
                 }
-                if let Some((slot, address)) = bitmap {
+                for (slot, address) in bitmap.into_iter().chain(report) {
                     list.SetComputeRootUnorderedAccessView(slot, address);
                 }
                 if let Some((slot, address)) = strides {

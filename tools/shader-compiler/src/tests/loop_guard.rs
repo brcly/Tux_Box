@@ -13,7 +13,7 @@ const SCALAR_LOOP: [u32; 3] = [0x8103_8103, 0xbf0a_0203, 0xbf85_fffd];
 const VECTOR_LOOP: [u32; 3] = [0x4a02_0281, 0x7d88_0202, 0xbf87_fffd];
 const ENDPGM: u32 = 0xbf81_0000;
 
-fn extract(stage: Stage, words: &[u32], threads: [u32; 3]) -> ShaderExtract {
+pub(super) fn extract(stage: Stage, words: &[u32], threads: [u32; 3]) -> ShaderExtract {
     let isa: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     ShaderExtract {
         flat_inputs: Vec::new(),

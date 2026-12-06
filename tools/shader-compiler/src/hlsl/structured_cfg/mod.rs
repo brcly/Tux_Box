@@ -482,6 +482,7 @@ pub(in crate::hlsl) fn try_emit(em: &mut Emitter<'_>, is_ps: bool, entry: usize)
         })
         .collect();
     emitter.loop_cap = crate::loop_guard::cap(em.ex.stage);
+    emitter.loop_report = em.loop_report;
     emitter.nested_cap = crate::loop_guard::enabled().then(|| crate::loop_guard::dispatch_cap(em.ex.stage));
     if emitter.emit_top(&top).is_err() {
         return Ok(false);

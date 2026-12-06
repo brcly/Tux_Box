@@ -25,6 +25,9 @@ pub(crate) struct HeapWrites {
     read_heaps: Vec<Heap>,
     /// The clear is recorded in the current recording.
     cleared: bool,
+    /// A dispatch counts its loops in the region after the bitmap
+    /// (`device::loop_report`).
+    reported: bool,
 }
 
 /// What a submitted list's draws recorded: the bitmap to read back after the
@@ -68,6 +71,7 @@ impl HeapWrites {
             writes.heaps.clear();
             writes.read_heaps.clear();
             writes.cleared = false;
+            writes.reported = false;
         }
     }
 
@@ -83,6 +87,39 @@ impl HeapWrites {
         resources: &crate::device::MediaResources,
         stores: bool,
     ) -> Result<u64> {
+        let writes = Self::cleared(slot, list, resources)?;
+        let used = Heap { range: heap.cpu.clone(), stride: heap.table_stride(), arena: arena.cloned() };
+        let heaps = if stores { &mut writes.heaps } else { &mut writes.read_heaps };
+        if !heaps.iter().any(|known| known.same(&used)) {
+            heaps.try_reserve(1).map_err(|_| windows::Win32::Foundation::E_OUTOFMEMORY)?;
+            heaps.push(used);
+        }
+        // SAFETY: `writes.bitmap` is a live buffer; the call only reads its address.
+        Ok(unsafe { writes.bitmap.GetGPUVirtualAddress() })
+    }
+
+    /// The report UAV's slot and address for a dispatch whose table has one
+    /// (`ComputeTable::loop_report`): the region after the bitmap.
+    pub(super) fn report(
+        slot: &mut Option<Self>,
+        list: &ID3D12GraphicsCommandList,
+        resources: &crate::device::MediaResources,
+        root: Option<u32>,
+    ) -> Result<Option<(u32, u64)>> {
+        let Some(root) = root else { return Ok(None) };
+        let writes = Self::cleared(slot, list, resources)?;
+        writes.reported = true;
+        // SAFETY: `writes.bitmap` is a live buffer; the call only reads its address.
+        let address = unsafe { writes.bitmap.GetGPUVirtualAddress() };
+        Ok(Some((root, address + tuxbox_dxbc::loop_report::OFFSET)))
+    }
+
+    /// This list's buffer, cleared in the current recording.
+    fn cleared<'a>(
+        slot: &'a mut Option<Self>,
+        list: &ID3D12GraphicsCommandList,
+        resources: &crate::device::MediaResources,
+    ) -> Result<&'a mut Self> {
         let mut device = None::<ID3D12Device>;
         // SAFETY: `list` is a live native list, and `device` a local `Option` the call fills.
         unsafe { list.GetDevice(&mut device)? };
@@ -94,13 +131,14 @@ impl HeapWrites {
                 heaps: Vec::new(),
                 read_heaps: Vec::new(),
                 cleared: false,
+                reported: false,
             }),
         };
         if !writes.cleared {
             // The bitmap decays to COMMON after every ExecuteCommandLists; the
             // copy promotes it, and the barrier hands it to the programs.
             let zero = zeros(&device)?;
-            let bytes = tuxbox_dxbc::heap_writes::TOTAL;
+            let bytes = width();
             // SAFETY: `list` is open, and the bitmap and the zero buffer are live buffers of at least
             // `bytes`.
             unsafe {
@@ -116,25 +154,20 @@ impl HeapWrites {
             }
             writes.cleared = true;
         }
-        let used = Heap { range: heap.cpu.clone(), stride: heap.table_stride(), arena: arena.cloned() };
-        let heaps = if stores { &mut writes.heaps } else { &mut writes.read_heaps };
-        if !heaps.iter().any(|known| known.same(&used)) {
-            heaps.try_reserve(1).map_err(|_| windows::Win32::Foundation::E_OUTOFMEMORY)?;
-            heaps.push(used);
-        }
-        // SAFETY: `writes.bitmap` is a live buffer; the call only reads its address.
-        Ok(unsafe { writes.bitmap.GetGPUVirtualAddress() })
+        Ok(writes)
     }
 
     /// What a submission must read back for this list, if a draw recorded writes.
     pub(crate) fn submitted(slot: &Option<Self>) -> Option<Use> {
-        slot.as_ref().filter(|writes| writes.cleared && !(writes.heaps.is_empty() && writes.read_heaps.is_empty())).map(
-            |writes| Use {
+        slot.as_ref()
+            .filter(|writes| {
+                writes.cleared && (writes.reported || !(writes.heaps.is_empty() && writes.read_heaps.is_empty()))
+            })
+            .map(|writes| Use {
                 bitmap: writes.bitmap.clone(),
                 heaps: writes.heaps.clone(),
                 read_heaps: writes.read_heaps.clone(),
-            },
-        )
+            })
     }
 }
 
@@ -157,7 +190,7 @@ fn transition(bitmap: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
 fn buffer_desc(flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
     D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: tuxbox_dxbc::heap_writes::TOTAL,
+        Width: width(),
         Height: 1,
         DepthOrArraySize: 1,
         MipLevels: 1,
@@ -166,6 +199,12 @@ fn buffer_desc(flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
         Flags: flags,
         ..Default::default()
     }
+}
+
+/// Bytes of a list's buffer: the bitmap's two halves, then the loop report
+/// while it is on.
+pub(crate) fn width() -> u64 {
+    tuxbox_dxbc::heap_writes::TOTAL + crate::device::loop_report::region()
 }
 
 fn bitmap(device: &ID3D12Device) -> Result<ID3D12Resource> {

@@ -21,7 +21,8 @@ pub fn uses_host_doubles(shader: &[u8]) -> bool {
     })
 }
 
-fn any_program(shader: &[u8], predicate: impl Fn(&[u8]) -> bool) -> bool {
+/// Whether `predicate` holds for any program in console `shader`.
+pub(crate) fn any_program(shader: &[u8], predicate: impl Fn(&[u8]) -> bool) -> bool {
     let Ok(container) = Dxbc::parse(shader) else { return false };
     let part = |tag| container.chunk(tag).map(|c| &shader[c.offset..c.offset + c.size]);
     if let Some(dxil) = part(b"DXIL") {

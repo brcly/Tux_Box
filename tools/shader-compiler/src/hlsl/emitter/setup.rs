@@ -138,6 +138,20 @@ impl<'a> Emitter<'a> {
                     )
                 })
             }),
+            loop_report: (ex.stage == Stage::Compute
+                && ex.root_sig.as_ref().is_some_and(|root| {
+                    root.params.iter().any(|p| {
+                        matches!(
+                            p.kind,
+                            crate::meta::RootParamKind::Descriptor {
+                                kind: 4,
+                                register: tuxbox_dxbc::loop_report::REGISTER,
+                                space: tuxbox_dxbc::loop_report::SPACE
+                            }
+                        )
+                    })
+                }))
+            .then(crate::loop_report::base),
             heap_slot_regs: BTreeSet::new(),
             heap_writes_used: false,
             heap_reads_used: false,

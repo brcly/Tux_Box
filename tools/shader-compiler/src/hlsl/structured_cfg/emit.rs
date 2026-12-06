@@ -305,6 +305,8 @@ pub(super) struct RegionEmitter<'a> {
     used_nested_guard: bool,
     /// Header blocks of loops whose guest trip bound is verified: no watchdog.
     pub(super) uncapped: HashSet<usize>,
+    /// The loop report's key for site 0 (`crate::loop_report`), when the root has one.
+    pub(super) loop_report: Option<u32>,
 }
 
 impl<'a> RegionEmitter<'a> {
@@ -329,6 +331,7 @@ impl<'a> RegionEmitter<'a> {
                 nested_cap: None,
                 used_nested_guard: false,
                 uncapped: HashSet::new(),
+                loop_report: None,
             },
             top,
         ))
@@ -468,6 +471,11 @@ impl<'a> RegionEmitter<'a> {
                 // with 178 loops, 5% over 64 programs, for one `umin` per
                 // round in the DXIL. `continue` still passes the count.
                 let nested = self.forest.loops[lid].parent.is_some();
+                // Each round's count, where it reaches a power of two.
+                let note = self
+                    .loop_report
+                    .map(|base| format!(" tb_loop_note({}u, tb_g{id});", crate::loop_report::key(base, id)))
+                    .unwrap_or_default();
                 if self.uncapped.contains(&self.forest.loops[lid].header) {
                     // Neither its own count nor the shared nested budget: the
                     // skip-flag form leaves this back edge unguarded too.
@@ -478,7 +486,7 @@ impl<'a> RegionEmitter<'a> {
                     self.add(
                         depth,
                         &format!(
-                            "[loop] while (true) {{ if (tb_g{id} == {cap}u || tb_nested_guard == {nested_cap}u) break; tb_g{id} = min(tb_g{id} + 1u, {cap}u); tb_nested_guard = min(tb_nested_guard + 1u, {nested_cap}u);",
+                            "[loop] while (true) {{ if (tb_g{id} == {cap}u || tb_nested_guard == {nested_cap}u) break; tb_g{id} = min(tb_g{id} + 1u, {cap}u); tb_nested_guard = min(tb_nested_guard + 1u, {nested_cap}u);{note}",
                             cap = self.loop_cap
                         ),
                     );
@@ -487,7 +495,7 @@ impl<'a> RegionEmitter<'a> {
                     self.add(
                         depth,
                         &format!(
-                            "[loop] while (true) {{ if (tb_g{id} == {cap}u) break; tb_g{id} = min(tb_g{id} + 1u, {cap}u);",
+                            "[loop] while (true) {{ if (tb_g{id} == {cap}u) break; tb_g{id} = min(tb_g{id} + 1u, {cap}u);{note}",
                             cap = self.loop_cap
                         ),
                     );

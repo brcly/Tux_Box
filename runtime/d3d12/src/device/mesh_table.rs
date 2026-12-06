@@ -487,6 +487,7 @@ pub(super) fn reflected(
             heap_strides,
             heap_writes,
             heap_stores: untraced && heap_writes.is_some(),
+            loop_report: None,
             pixel_root,
         })))
     }

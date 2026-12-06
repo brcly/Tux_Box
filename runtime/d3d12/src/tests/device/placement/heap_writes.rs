@@ -1,4 +1,4 @@
-use super::{handles, named};
+use super::{copied, handles, named};
 
 const STRIDE: usize = 32;
 
@@ -64,4 +64,14 @@ fn a_read_at_the_last_slot_of_the_largest_host_heap_names_its_view() {
     // Read residency keeps a texture only when a read names its view.
     assert!(!unknown, "a read at host index {} is recorded only as unknown", slots - 1);
     assert_eq!(handles(&read, &[(heap, STRIDE)], same), [last]);
+}
+
+#[test]
+fn only_the_buffers_this_batch_copied_are_read() {
+    // A readback buffer reused from a batch of three, now holding one: the
+    // two after it are the earlier batch's.
+    let data = [1, 1, 2, 2, 3, 3];
+    assert_eq!(copied(&data, 1, 2).collect::<Vec<_>>(), [&[1, 1]]);
+    assert_eq!(copied(&data, 3, 2).count(), 3);
+    assert_eq!(copied(&data[..4], 3, 2).count(), 2);
 }

@@ -137,6 +137,9 @@ impl<'a> Emitter<'a> {
             }
             for &(_, b) in &loops {
                 self.line(&format!("bool tb_c{b} = false;"));
+                if self.loop_report.is_some() {
+                    self.line(&format!("uint tb_lr{b} = 0u;"));
+                }
             }
             for &b in &grouped {
                 group_loops::declare(self, b);
@@ -196,6 +199,9 @@ impl<'a> Emitter<'a> {
                 }
                 if loop_guard::enabled() && self.packed.as_ref().is_some_and(|p| p.copy_backedges.contains(&b)) {
                     self.line(&format!("uint tb_copy_guard{b} = 0u;"));
+                }
+                if self.loop_report.is_some() {
+                    self.line(&format!("tb_lr{b} = 0u;"));
                 }
                 self.line("do {");
                 body_starts.insert(b, self.body.len());
@@ -394,6 +400,11 @@ impl<'a> Emitter<'a> {
                     loop_guard::condition(self.ex.stage, kind, i, legacy_skip)
                 };
                 let cap = loop_guard::cap(self.ex.stage);
+                if let Some(base) = self.loop_report {
+                    // A round that takes the back edge (`crate::loop_report`).
+                    let key = crate::loop_report::key(base, i);
+                    self.line(&format!("if (tb_c{i}) tb_loop_tick({key}u, tb_lr{i});"));
+                }
                 if view_cull.is_some_and(|p| p.back == ins.offset) {
                     // The guest iterates cb0[12] views. Retired lanes must
                     // participate in the barriers for each remaining view.
@@ -690,7 +701,18 @@ impl<'a> Emitter<'a> {
             self.line(&format!("[loop] while (tb_pc != {n}u && tb_dispatch_guard++ < {PAIRED_ITERATION_LIMIT}u) {{"));
         } else if entry == 0 {
             self.line("uint tb_pc = 0u; uint tb_guard = 0u;");
+            if self.loop_report.is_some() {
+                self.line("uint tb_lr_at = 0xffffffffu, tb_lr = 0u;");
+            }
             self.line(&format!("[loop] while (tb_pc != {n}u && tb_guard++ < {passes}u) {{"));
+            if let Some(base) = self.loop_report {
+                // A pass after the first restarts at a back edge's target: the
+                // passes in a row that restart at one block are its loop's
+                // rounds (`crate::loop_report`).
+                self.line(&format!(
+                    "if (tb_guard > 1u) {{ if (tb_pc != tb_lr_at) {{ tb_lr_at = tb_pc; tb_lr = 0u; }} tb_loop_tick({base}u | (tb_pc & 0xfffu), tb_lr); }}"
+                ));
+            }
         } else if loop_guard::enabled() {
             self.line(&format!("uint tb_pc = {entry}u, tb_pass{entry} = 0u; [loop] while (tb_pc != {n}u && tb_pass{entry}++ < {passes}u) {{"));
         } else {

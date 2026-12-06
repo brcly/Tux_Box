@@ -59,6 +59,7 @@ pub(crate) use heap::{
 pub(crate) mod host_profile;
 pub(crate) mod indirect;
 pub(crate) mod late_pipeline;
+pub(crate) mod loop_report;
 pub(crate) mod media;
 mod mesh_table;
 pub(crate) mod placement;

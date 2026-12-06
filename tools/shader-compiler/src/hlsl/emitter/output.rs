@@ -383,6 +383,9 @@ uint tb_fmac_half(uint a, uint b, uint c) {
                 if ((tb_heap_writes.Load(at) & mask) == 0u) tb_heap_writes.InterlockedOr(at, mask); }}"
             );
         }
+        if self.loop_report.is_some() {
+            h.push_str(&crate::loop_report::header());
+        }
         if self.heap_strides_used {
             // One buffer stride per guest heap slot, kept by the runtime.
             h.push_str("ByteAddressBuffer tb_heap_strides : register(t1, space32766);\n");

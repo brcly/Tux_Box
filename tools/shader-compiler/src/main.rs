@@ -343,6 +343,8 @@ fn run() -> Result<(), Error> {
     }
     let source_isa = source_isa.unwrap_or_default();
     let source_bytes = read(source.as_ref())?;
+    // Loop reports name the program as its request file does (`loop_report`).
+    let report_program = tuxbox_dxbc::loop_report::program_id(&sha256_hex(&source_bytes)).unwrap_or(0);
     let (source_bytes, stride_digest) = if stride_table {
         if consumer.is_some() || stencil_target.is_some() {
             return Err("--stride-table applies to an unlinked standalone shader".into());
@@ -424,14 +426,16 @@ fn run() -> Result<(), Error> {
     // A root ending with the runtime's group base is a split dispatch's variant.
     let group_base = tuxbox_xshader::group_base::take(&mut shader);
     let translate_shader = || {
-        tuxbox_xshader::rdna2::with_source_isa(source_isa, || {
-            let run = || {
-                tuxbox_xshader::hlsl::with_store_view(store_view, || {
-                    translate(&shader, consumer.as_deref(), pixel_order.as_deref(), stencil_target, wave32_host)
-                })
-            };
-            // The host runs IEEE-754 doubles (D3D12 DoublePrecisionFloatShaderOps).
-            if f64_host { tuxbox_xshader::hlsl::with_host_f64(run) } else { run() }
+        tuxbox_xshader::loop_report::with_program(report_program, || {
+            tuxbox_xshader::rdna2::with_source_isa(source_isa, || {
+                let run = || {
+                    tuxbox_xshader::hlsl::with_store_view(store_view, || {
+                        translate(&shader, consumer.as_deref(), pixel_order.as_deref(), stencil_target, wave32_host)
+                    })
+                };
+                // The host runs IEEE-754 doubles (D3D12 DoublePrecisionFloatShaderOps).
+                if f64_host { tuxbox_xshader::hlsl::with_host_f64(run) } else { run() }
+            })
         })
     };
     let (mut hlsl, mut model) =

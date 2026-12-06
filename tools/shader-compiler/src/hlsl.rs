@@ -526,6 +526,9 @@ struct Emitter<'a> {
     /// whether a store noted one in the bitmap.
     heap_slot_regs: BTreeSet<u16>,
     heap_writes_used: bool,
+    /// The root carries the loop report (root UAV u1, space32766; see
+    /// `crate::loop_report`): the key of site 0 of this program.
+    loop_report: Option<u32>,
     /// An image view taken from the heap noted its slot in the bitmap's read half.
     heap_reads_used: bool,
     /// Compute sampler heap base SGPR (FSSM user-data class 6).
@@ -1057,3 +1060,7 @@ mod loop_guard_tests;
 #[cfg(test)]
 #[path = "tests/hlsl/uav_barriers.rs"]
 mod uav_barrier_tests;
+
+#[cfg(test)]
+#[path = "tests/loop_report.rs"]
+mod loop_report_tests;

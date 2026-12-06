@@ -30,6 +30,9 @@ pub(crate) struct ComputeTable {
     /// The program stores images through the heap: the bitmap names written
     /// slots as well as read ones.
     pub(crate) heap_stores: bool,
+    /// The appended root UAV that receives the loop report
+    /// (u1, space32766; see `loop_report`).
+    pub(crate) loop_report: Option<u32>,
 }
 
 impl ComputeTable {
@@ -51,6 +54,8 @@ pub(super) struct Extras {
     /// The bitmap for a program that reads the heap, so its reads are noted
     /// (`placement::read_residency`).
     reads: bool,
+    /// The loop report (`loop_report`), for a looping program while it is on.
+    report: bool,
 }
 
 impl Extras {
@@ -61,7 +66,7 @@ impl Extras {
     }
 
     fn any(self, flags: u32) -> bool {
-        self.strides || self.bitmap(flags)
+        self.strides || self.bitmap(flags) || self.report
     }
 }
 
@@ -138,6 +143,7 @@ impl OriginalTable {
             heap_strides: None,
             heap_writes: None,
             heap_stores: false,
+            loop_report: None,
         })
     }
 }
@@ -279,7 +285,8 @@ pub(super) fn reflected(
 ) -> Result<TableLayout> {
     let heap_writes = untraced_image_stores(&program);
     let reads = super::placement::read_residency_enabled();
-    reflected_root(device, original, program, node, Extras { strides: false, heap_writes, reads })
+    let report = super::loop_report::wanted(&program);
+    reflected_root(device, original, program, node, Extras { strides: false, heap_writes, reads, report })
 }
 
 /// The reflected root with the resource heap's buffer stride table appended,
@@ -292,7 +299,8 @@ pub(super) fn reflected_with_strides(
 ) -> Result<TableLayout> {
     let heap_writes = untraced_image_stores(&program);
     let reads = super::placement::read_residency_enabled();
-    reflected_root(device, original, program, node, Extras { strides: true, heap_writes, reads })
+    let report = super::loop_report::wanted(&program);
+    reflected_root(device, original, program, node, Extras { strides: true, heap_writes, reads, report })
 }
 
 fn reflected_root(
@@ -704,6 +712,8 @@ fn reflected_root(
             });
             desc.Anonymous.Desc_1_1.NumParameters = u32::try_from(parameters.len()).expect("a few root parameters");
         }
+        let loop_report = super::loop_report::append(&mut parameters, extras.report);
+        desc.Anonymous.Desc_1_1.NumParameters = u32::try_from(parameters.len()).expect("a few root parameters");
         let samplers: Vec<_> = recovered_samplers.into_iter().map(static_sampler).collect();
         // Recovered samplers join the root's own: `omitted` and `unmatched` give them
         // registers the root does not use, `missing_literal_samplers` the private
@@ -743,6 +753,7 @@ fn reflected_root(
             heap_strides,
             heap_writes,
             heap_stores: extras.heap_writes && heap_writes.is_some(),
+            loop_report,
         })))
     }
 }
@@ -880,11 +891,11 @@ fn append_corroborated_ranges(
     let used = root_dword_cost(signature).saturating_add(if append_map { 2 } else { 0 });
     let strides = extras.strides && used <= 62;
     let fits = used.saturating_add(2 * u32::from(strides)) <= 62;
-    let (heap_writes, reads) = (extras.heap_writes && fits, extras.reads && fits);
+    let (heap_writes, reads, report) = (extras.heap_writes && fits, extras.reads && fits, extras.report && fits);
     if extra.is_empty() && !append_map {
         return Ok(TableLayout::Unsupported);
     }
-    let extras = Extras { strides, heap_writes, reads };
+    let extras = Extras { strides, heap_writes, reads, report };
     append_ranges_and_map(device, original, &extra, signature, node, append_map, extras)
 }
 
@@ -1020,6 +1031,8 @@ fn append_ranges_and_map(
             });
             desc.Anonymous.Desc_1_1.NumParameters = u32::try_from(parameters.len()).expect("a few root parameters");
         }
+        let loop_report = super::loop_report::append(&mut parameters, extras.report);
+        desc.Anonymous.Desc_1_1.NumParameters = u32::try_from(parameters.len()).expect("a few root parameters");
         // Only with room left: without it the program keeps publishing every
         // writable texture in the heap, as it does without the bitmap.
         let room = native_dword_cost(&parameters).saturating_add(2) <= 64;
@@ -1061,6 +1074,7 @@ fn append_ranges_and_map(
             heap_strides,
             heap_writes,
             heap_stores: extras.heap_writes && heap_writes.is_some(),
+            loop_report,
         })))
     }
 }

@@ -892,8 +892,8 @@ pub(crate) unsafe fn submit(
     let read_count = textures.len();
     textures.try_reserve(writes.len()).map_err(|_| E_OUTOFMEMORY)?;
     textures.extend(writes.iter().cloned());
-    // Read feedback alone needs the bitmaps read back, but no publication gate.
-    let reads = read_residency::enabled() && bitmaps.iter().any(|used| !used.read_heaps.is_empty());
+    // Read feedback or the loop report alone needs the bitmaps read back, but no publication gate.
+    let reads = heap_writes::read_back(bitmaps);
     // A batch with label waits is tracked even without textures, since this
     // queue's later work sits behind it. One whose reads are noted is too:
     // a narrowed batch that gathered nothing still names what it read.

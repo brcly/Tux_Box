@@ -18,7 +18,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{Interface, Result};
 
 const BYTES: u64 = tuxbox_dxbc::heap_writes::BYTES;
-/// Each list's bitmap in the readback buffer: the write half, then the read half.
+/// Each list's bitmap: the write half, then the read half.
 const TOTAL: u64 = tuxbox_dxbc::heap_writes::TOTAL;
 
 /// A recording that copies bitmaps and the buffer it copies them into.
@@ -37,8 +37,9 @@ pub(super) struct Deferred {
     pub(super) list: ID3D12CommandList,
     parts: Parts,
     pool: Pool,
-    /// The bitmaps, kept alive until their copies complete.
-    _bitmaps: Vec<ID3D12Resource>,
+    /// The bitmaps, kept alive until their copies complete. A reused
+    /// readback buffer can hold more, from an earlier batch, after these.
+    bitmaps: Vec<ID3D12Resource>,
     /// The heaps the bitmaps' slots are in.
     heaps: Vec<Heap>,
     /// The writable views of those heaps at submission, by handle.
@@ -60,6 +61,9 @@ impl Deferred {
         pool: &Pool,
     ) -> Result<Self> {
         let count = uses.len() as u64;
+        // Each list's buffer in the readback buffer: the bitmap, then the
+        // loop report while it is on.
+        let width = crate::commands::heap_writes::width();
         let reused = {
             let mut spares = super::lock(pool);
             let at = spares.iter().position(|parts| parts.bitmaps >= count);
@@ -72,7 +76,7 @@ impl Deferred {
             Some(parts) => parts,
             None => {
                 let (allocator, list) = recording(device, kind)?;
-                Parts { allocator, list, buffer: readback_buffer(device, count * TOTAL)?, bitmaps: count }
+                Parts { allocator, list, buffer: readback_buffer(device, count * width)?, bitmaps: count }
             }
         };
         let mut heaps: Vec<Heap> = Vec::new();
@@ -80,7 +84,7 @@ impl Deferred {
         for (index, used) in uses.iter().enumerate() {
             // SAFETY: both buffers are live; the bitmap decayed to COMMON at the
             // end of the batch and promotes to a copy source.
-            unsafe { parts.list.CopyBufferRegion(&parts.buffer, index as u64 * TOTAL, &used.bitmap, 0, TOTAL) };
+            unsafe { parts.list.CopyBufferRegion(&parts.buffer, index as u64 * width, &used.bitmap, 0, width) };
             heaps.extend(used.heaps.iter().cloned());
             // A program that stores through the bitmap notes its reads too.
             read_heaps.extend(used.heaps.iter().chain(&used.read_heaps).cloned());
@@ -91,7 +95,7 @@ impl Deferred {
             list: parts.list.cast()?,
             parts,
             pool: pool.clone(),
-            _bitmaps: uses.iter().map(|used| used.bitmap.clone()).collect(),
+            bitmaps: uses.iter().map(|used| used.bitmap.clone()).collect(),
             heaps,
             candidates,
             read_heaps,
@@ -107,8 +111,9 @@ impl Deferred {
         copier: &mut Option<Copier>,
         spares: &Arc<Spares>,
     ) -> Result<()> {
-        let Self { parts, pool, heaps, candidates, read_heaps, views, .. } = self;
-        let words = (parts.bitmaps * TOTAL / 4) as usize;
+        let Self { parts, pool, heaps, candidates, read_heaps, views, bitmaps, .. } = self;
+        let width = (crate::commands::heap_writes::width() / 4) as usize;
+        let words = bitmaps.len() * width;
         let mut mapped = core::ptr::null_mut();
         let range = D3D12_RANGE { Begin: 0, End: words * 4 };
         // SAFETY: the readback buffer is live, and `range` and `mapped` are locals.
@@ -117,7 +122,11 @@ impl Deferred {
         let data = unsafe { core::slice::from_raw_parts(mapped.cast::<u32>(), words) };
         let (mut unknown, mut slots) = (false, Vec::new());
         let (mut read_past, mut read_slots) = (false, Vec::new());
-        for bitmap in data.chunks_exact((TOTAL / 4) as usize) {
+        for buffer in copied(data, bitmaps.len(), width) {
+            let (bitmap, report) = buffer.split_at((TOTAL / 4) as usize);
+            if !report.is_empty() {
+                crate::device::loop_report::note(report);
+            }
             let (stores, reads) = bitmap.split_at((BYTES / 4) as usize);
             let (any, named) = tuxbox_dxbc::heap_writes::decode(stores);
             unknown |= any;
@@ -163,6 +172,20 @@ impl Deferred {
         readback.recycle();
         result
     }
+}
+
+/// The buffers this batch copied into `data`, `width` words each: the first
+/// `count`. What follows them in a reused readback buffer is an earlier
+/// batch's, and decoding it again would publish and count its slots twice.
+pub(super) fn copied(data: &[u32], count: usize, width: usize) -> impl Iterator<Item = &[u32]> {
+    data.chunks_exact(width).take(count)
+}
+
+/// Whether `bitmaps` must be read back for more than the textures they name:
+/// to note reads (`read_residency`) or loop rounds (`device::loop_report`).
+pub(super) fn read_back(bitmaps: &[Use]) -> bool {
+    (super::read_residency::enabled() && bitmaps.iter().any(|used| !used.read_heaps.is_empty()))
+        || (crate::device::loop_report::enabled() && !bitmaps.is_empty())
 }
 
 /// Stamp the textures at the host indices read halves name as read now.

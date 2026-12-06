@@ -26,6 +26,7 @@ pub mod heap_writes;
 pub mod image_writes;
 #[cfg(feature = "native-bindings")]
 pub mod inline_sampler;
+pub mod loop_report;
 #[cfg(feature = "native-bindings")]
 pub mod mesh_table;
 pub mod ordered_dxil;
