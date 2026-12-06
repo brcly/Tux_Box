@@ -268,7 +268,8 @@ pub(super) unsafe extern "system" fn create_heap(
             Err(error) => return error.code(),
         }
     };
-    let resident_desc = D3D12_DESCRIPTOR_HEAP_DESC { NumDescriptors: limit, ..*desc };
+    let resident = arena.as_ref().map_or(limit, |arena| arena.visible_slots());
+    let resident_desc = D3D12_DESCRIPTOR_HEAP_DESC { NumDescriptors: resident, ..*desc };
     let placed_views =
         this.state.placements.views.heap(&this.native, &native, &resident_desc, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     let state = DescriptorHeapState {

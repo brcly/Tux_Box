@@ -807,3 +807,41 @@ fn a_write_to_a_resident_index_is_published_while_another_thread_reads_the_table
     arena.publish(addr_of(&arena, 9) as usize, 1);
     assert!(arena.tables.read().unwrap().direct.contiguous(9, 1).is_some());
 }
+
+/// Slot 0 of a shader-visible heap is what a translated program reads for a
+/// heap index past the index map's count. Kept, no table, index-map slot or
+/// published index is given it, also once tables were evicted again.
+#[test]
+fn a_kept_slot_zero_is_never_given_out() {
+    let plain = test_arena(32, 8);
+    let mut leases = DescriptorLeases::default();
+    let first = plain.gpu_table(addr_of(&plain, 0), 2, &[], &mut leases).unwrap();
+    assert_eq!(slot_of(&plain, first), 0, "without the kept slot the first table takes slot 0");
+    leases.clear();
+
+    let tables = test_arena(32, 8);
+    *tables.tables.write().unwrap() = Tables::starting(true);
+    let mut given = Vec::new();
+    // More tables than the heap holds: eviction frees their spans again.
+    for round in 0..4 {
+        for first in 0..6 {
+            let handle = tables.gpu_table(addr_of(&tables, first + round), 2, &[], &mut leases).unwrap();
+            given.push(slot_of(&tables, handle));
+            leases.clear();
+        }
+    }
+
+    let indices = test_arena(32, 8);
+    *indices.tables.write().unwrap() = Tables::starting(true);
+    indices.publish(addr_of(&indices, 20) as usize, 2);
+    {
+        let mut tables = indices.tables.write().unwrap();
+        index_map::activate_for_test(&indices, &mut tables, &mut RetiredViews::default()).unwrap();
+    }
+    indices.publish(addr_of(&indices, 24) as usize, 1);
+    let handle = indices.gpu_table(addr_of(&indices, 4), 2, &[], &mut leases).unwrap();
+    given.push(slot_of(&indices, handle));
+    let map = indices.tables.read().unwrap();
+    given.extend([20, 21, 24].map(|index| map.map_word(index)));
+    assert!(given.iter().all(|&slot| slot != 0), "slot 0 was given out: {given:?}");
+}

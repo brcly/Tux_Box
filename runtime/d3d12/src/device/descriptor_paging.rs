@@ -166,6 +166,13 @@ struct EvictionCost {
 }
 
 impl Tables {
+    /// The tables of a new heap. With `keep_first` slot 0 is never given out
+    /// (the free spans only ever hold slots that were allocated), so it keeps
+    /// the null view `Arena::create` writes there.
+    fn starting(keep_first: bool) -> Self {
+        Self { used: u32::from(keep_first), ..Self::default() }
+    }
+
     fn next_tick(&self) -> u64 {
         self.tick.fetch_add(1, Ordering::Relaxed) + 1
     }
@@ -429,8 +436,9 @@ pub(crate) struct Arena {
     registry: Arc<Registry>,
     stride: usize,
     count: u32,
-    // Visible slots for tables and indices. A shader-visible heap has one more,
-    // which holds a null view for indices without a slot.
+    // Visible slots for tables and indices. A shader-visible heap keeps its
+    // first slot a null view, and has one more, which holds a null view for
+    // indices without a slot.
     limit: u32,
     inline: bool,
     authored: Mutex<BTreeMap<usize, u64>>,
@@ -477,8 +485,10 @@ impl Arena {
         let device = &owner.native;
         let cpu = D3D12_DESCRIPTOR_HEAP_DESC { Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE, ..*desc };
         let shader_visible = desc.Flags == D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-        // A heap of the host's largest size gives up a slot for the null view.
-        let limit = if shader_visible { limit.min(most_visible_views(device) - 1) } else { limit };
+        // A shader-visible arena keeps slot 0 (`Tables::starting`) on top of the
+        // slots asked for; a heap of the host's largest size gives up a slot for
+        // it and one for the null view.
+        let limit = if shader_visible { limit.saturating_add(1).min(most_visible_views(device) - 1) } else { limit };
         let gpu = D3D12_DESCRIPTOR_HEAP_DESC { NumDescriptors: limit + 1, ..*desc };
         let most = super::host_profile::cpu_view_heap();
         // Only a shader-visible arena keeps a separate visible heap; otherwise
@@ -567,7 +577,11 @@ impl Arena {
             limit,
             inline,
             authored: Mutex::default(),
-            tables: RwLock::new(Tables::default()),
+            // A translated program reads slot 0 for a heap index at or past the
+            // index map's count (`tb_heap_index`), and a root table whose base
+            // was never set starts there too. Keep it a null view, so such a
+            // read finds nothing rather than whatever table or index took it.
+            tables: RwLock::new(Tables::starting(shader_visible)),
             strides: Mutex::default(),
             in_flight: Mutex::default(),
             pins: Mutex::default(),
@@ -575,6 +589,8 @@ impl Arena {
         if shader_visible {
             let null = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: visible_cpu_start + limit as usize * stride };
             arena.null_view(null, &mut RetiredViews::default());
+            let first = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: visible_cpu_start };
+            arena.null_view(first, &mut RetiredViews::default());
         }
         let mut entries = registry.arenas.lock().unwrap_or_else(|e| e.into_inner());
         entries.insert(arena.base(), Arc::downgrade(&arena));
@@ -584,6 +600,11 @@ impl Arena {
 
     pub(crate) fn slot_count(&self) -> u32 {
         self.count
+    }
+
+    /// The slots of the visible heap that can hold a view, the kept slot 0 included.
+    pub(crate) fn visible_slots(&self) -> u32 {
+        self.limit
     }
 
     pub(crate) fn guest_stride(&self) -> usize {
