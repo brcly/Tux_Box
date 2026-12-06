@@ -164,10 +164,28 @@ pub struct Report {
 /// The errors of [`Format::symbols`], and for BC6H those of [`bc6h::assemble`](crate::bc6h::assemble).
 pub fn decode(format: Format, data: &[u8], out: &mut [u8]) -> Result<Report, Error> {
     let symbols = format.symbols(data, out.len())?;
+    assemble(format, &symbols, out)
+}
+
+/// Decodes the first `out.len()` unpacked bytes for a bounded storage request.
+/// Additional blocks in the same packed stream need not fit the destination.
+///
+/// # Errors
+///
+/// Returns an error for a partial block or when the input cannot supply the requested blocks.
+pub fn decode_prefix(format: Format, data: &[u8], out: &mut [u8]) -> Result<Report, Error> {
+    if out.is_empty() || !out.len().is_multiple_of(format.block_bytes()) {
+        return Err(Error::BadAlphabet);
+    }
+    let symbols = crate::lanes_fast::decode_prefix(data, format.widths(), out.len() / 8, &MODELS)?;
+    assemble(format, &symbols, out)
+}
+
+fn assemble(format: Format, symbols: &Symbols, out: &mut [u8]) -> Result<Report, Error> {
     Ok(match format {
-        Format::Bc1 => crate::bc1::assemble(&symbols, out),
-        Format::Bc3 | Format::Bc4 | Format::Bc5 => crate::bcn::assemble(format, &symbols, out),
-        Format::Bc6h => crate::bc6h::assemble(&symbols, out)?,
-        Format::Bc7 => crate::bc7::assemble(&symbols, out),
+        Format::Bc1 => crate::bc1::assemble(symbols, out),
+        Format::Bc3 | Format::Bc4 | Format::Bc5 => crate::bcn::assemble(format, symbols, out),
+        Format::Bc6h => crate::bc6h::assemble(symbols, out)?,
+        Format::Bc7 => crate::bc7::assemble(symbols, out),
     })
 }

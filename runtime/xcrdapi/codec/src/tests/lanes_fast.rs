@@ -122,3 +122,23 @@ fn arguments_are_refused_as_before() {
     }
     assert_eq!(fast(&[], &[8, 8], 4), reference(&[], &[8, 8], 4));
 }
+
+#[test]
+fn bounded_destinations_receive_each_lanes_prefix() {
+    let mut random = Random(0x8057);
+    for format in FORMATS {
+        let widths = format.widths();
+        let expected = random_lanes(widths, 87, 1, &mut random);
+        let data = stream(widths, &expected, 21, &mut random);
+        let full = decode(&data, widths, 87, &MODELS).unwrap();
+        for count in [1, 2, 31, 86, 87] {
+            let decoded = decode_prefix(&data, widths, count, &MODELS)
+                .unwrap_or_else(|e| panic!("{format:?} count {count} {e:?}"));
+            for (i, lane) in expected.iter().enumerate() {
+                assert_eq!(full.lane(i), lane, "control {format:?} lane {i}");
+                assert_eq!(decoded.lane(i), &lane[..count], "{format:?} lane {i} count {count}");
+            }
+        }
+        assert!(decode_prefix(&data[..widths.len()], widths, 87, &MODELS).is_err());
+    }
+}

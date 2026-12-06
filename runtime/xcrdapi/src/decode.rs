@@ -271,7 +271,7 @@ pub(crate) fn run<'a>(
     let mut blocks = Vec::new();
     blocks.try_reserve_exact(capacity).map_err(|_| "out of memory".to_owned())?;
     blocks.resize(capacity, 0);
-    record::decode(format, &packed, &mut blocks)
+    record::decode_prefix(format, &packed, &mut blocks)
         .map_err(|e| format!("{format:?} {e:?} from {} bytes", packed.len()))?;
     Ok(Cow::Owned(blocks))
 }

@@ -146,3 +146,13 @@ const GUEST_STREAM: &[u8] = &[
     0x18, 0x00, 0x00, 0x05, 0x03, 0x03, 0x10, 0x01, 0x28, 0x28, 0x04, 0x00, 0x81, 0x81, 0x01, 0xff, 0x59, 0x52, 0x00,
     0x24, 0x04, 0xb2, 0x22, 0x00, 0x00, 0x00, 0x00,
 ];
+
+#[test]
+fn storage_request_can_end_partway_through_a_packed_stream() {
+    let mut random = Random(0x51ce);
+    let blocks: Vec<_> = (0..1536).map(|_| random.next().to_le_bytes()).collect();
+    let data = stream(WIDTHS, &symbols(&blocks, &vec![(0, 0); blocks.len()]), 191, &mut random);
+    let mut page = vec![0; 4096];
+    crate::record::decode_prefix(Format::Bc1, &data, &mut page).unwrap();
+    assert_eq!(page, blocks[..512].concat());
+}

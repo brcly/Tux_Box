@@ -458,6 +458,17 @@ static void run(int argc, wchar_t **argv) {
                        blocks.begin() + 1) &&
                 blocks.front() == 0xa5 && blocks.back() == 0xa5,
             "BC1 blocks and guards");
+    b.capacity = sizeof(bc1_blocks) / 2;
+    std::fill(blocks.begin(), blocks.end(), static_cast<unsigned char>(0xa5));
+    memory->EnqueueRequest(&b);
+    memory->EnqueueStatus(status.Get(), 2);
+    memory->Submit();
+    check(wait_status(status.Get(), 2), "BC1 prefix");
+    require(std::equal(bc1_blocks, bc1_blocks + b.capacity, blocks.begin() + 1) &&
+                blocks.front() == 0xa5 &&
+                std::all_of(blocks.begin() + 1 + b.capacity, blocks.end(),
+                            [](unsigned char byte) { return byte == 0xa5; }),
+            "BC1 prefix and guards");
   }
   {
     std::vector<unsigned char> b7(sizeof(bc7_blocks) + 2, 0xa5);

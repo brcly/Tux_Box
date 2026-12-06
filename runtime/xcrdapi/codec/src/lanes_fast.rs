@@ -97,6 +97,24 @@ fn lanes_in(mut mask: u32) -> impl Iterator<Item = usize> {
 ///
 /// Those of [`crate::lanes::decode`], for the same inputs.
 pub(crate) fn decode(data: &[u8], widths: &[u8], per_lane: usize, models: &Models) -> Result<Symbols, Error> {
+    decode_to::<false>(data, widths, per_lane, models)
+}
+
+/// Stops once every lane has produced its requested symbols. Storage requests
+/// can end within a fragment, before the entropy states reach their terminators.
+pub(crate) fn decode_prefix(data: &[u8], widths: &[u8], per_lane: usize, models: &Models) -> Result<Symbols, Error> {
+    // In a complete stream the last fragment of each lane stops asking the
+    // shared feeder for input. Keep that terminal schedule for exact fits.
+    crate::lanes::decode_slice(data, widths, per_lane, models)
+        .or_else(|_| decode_to::<true>(data, widths, per_lane, models))
+}
+
+fn decode_to<const PREFIX: bool>(
+    data: &[u8],
+    widths: &[u8],
+    per_lane: usize,
+    models: &Models,
+) -> Result<Symbols, Error> {
     let count = widths.len();
     if count == 0
         || count > MAX_LANES
@@ -269,25 +287,25 @@ pub(crate) fn decode(data: &[u8], widths: &[u8], per_lane: usize, models: &Model
                 PAYLOAD => {
                     // A PAYLOAD lane that is not stalled holds a byte.
                     let take = lane.p1 < LOWER;
-                    let x = step(lane, take, &mut symbols)?;
+                    let x = step::<PREFIX>(lane, take, &mut symbols)?;
                     full |= u32::from(lane.symbol_full) << i;
                     if lane.input_left != 0 {
                         needs |= u32::from(take) << i;
                         continue;
                     }
-                    transition(lane, x);
+                    transition::<PREFIX>(lane, x);
                     payload_mask &= !(1 << i);
                     if lane.state == DRAIN {
                         drain_mask |= 1 << i;
                     }
                 }
                 DRAIN => {
-                    let x = step(lane, false, &mut symbols)?;
+                    let x = step::<PREFIX>(lane, false, &mut symbols)?;
                     full |= u32::from(lane.symbol_full) << i;
                     if x > LOWER {
                         continue;
                     }
-                    transition(lane, x);
+                    transition::<PREFIX>(lane, x);
                     drain_mask &= !(1 << i);
                 }
                 _ => {
@@ -308,6 +326,9 @@ pub(crate) fn decode(data: &[u8], widths: &[u8], per_lane: usize, models: &Model
             slots = 0;
         }
         cycle += 1;
+        if PREFIX && lanes[0].out == per_lane && lanes.iter().all(|lane| lane.started && lane.output_left == 0) {
+            return Ok(Symbols { per_lane, symbols, consumed: pos });
+        }
         if pending == 0 {
             if lanes.iter().any(|l| !matches!(l.end_state, LOWER | 0x1_0000 | 0x100)) {
                 return Err(Error::EndState);
@@ -372,18 +393,22 @@ fn header<'m>(lane: &mut Lane<'m>, models: &'m Models, target: u32) -> Result<()
 /// decodes a symbol while the state is above 2^24 and symbols are left, and
 /// returns the state before the decode.
 #[inline(always)]
-fn step(lane: &mut Lane, take: bool, symbols: &mut [u16]) -> Result<u32, Error> {
+fn step<const PREFIX: bool>(lane: &mut Lane, take: bool, symbols: &mut [u16]) -> Result<u32, Error> {
     let lookup = lane.lookup.ok_or(Error::MissingModel)?;
     let x = if take { lane.p1 << 8 | u32::from(lane.input) } else { lane.p1 };
     lane.input_full &= !take;
     lane.input_left -= u32::from(take);
-    lane.symbol_full = x > LOWER && lane.output_left != 0;
+    lane.symbol_full = x > LOWER && (PREFIX || lane.output_left != 0);
     lane.p1 = x;
     if lane.symbol_full {
         let (symbol, freq, start) = lookup.entry(x);
-        symbols[lane.out] = symbol;
-        lane.out += 1;
-        lane.output_left -= 1;
+        // A lane can be ahead of its peers. Keep consuming its interleaved
+        // input until all lanes reach the requested prefix.
+        if !PREFIX || lane.output_left != 0 {
+            symbols[lane.out] = symbol;
+            lane.out += 1;
+            lane.output_left -= 1;
+        }
         // `lanes::decode` advances the state when it hands the symbol over;
         // a stall freezes the lane until then, so advancing now is the same.
         lane.p1 = freq.wrapping_mul(x >> 16).wrapping_add(x & 0xffff).wrapping_sub(start);
@@ -393,8 +418,8 @@ fn step(lane: &mut Lane, take: bool, symbols: &mut [u16]) -> Result<u32, Error> 
 
 /// The end of a fragment's input (PAYLOAD) or of its draining (DRAIN).
 #[cold]
-fn transition(lane: &mut Lane, x: u32) {
-    if lane.output_left == 0 {
+fn transition<const PREFIX: bool>(lane: &mut Lane, x: u32) {
+    if !PREFIX && lane.output_left == 0 {
         lane.done = true;
         lane.state = IDLE;
         lane.end_state = lane.p1;
