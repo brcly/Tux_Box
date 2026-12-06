@@ -133,13 +133,16 @@ fn plan(
     if inputs.Flags.contains(D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE) {
         return Err(("update", E_NOTIMPL));
     }
+    // An update of the rehydrated structure is built in full: the console
+    // form does not say what vertex counts it was built with.
+    super::update_inputs::forget(entry.DestAccelerationStructureData);
     let mut late = Vec::new();
     let geometry = match guest_addresses::geometry(state, owner, inputs) {
         Ok(geometry) => geometry,
         // Indices or positions that cannot be decoded yet: the title may
         // still be writing them. Decode at submission instead.
         Err(error) if error.code() == E_NOTIMPL => {
-            let geometry = guest_addresses::geometry_with(state, owner, inputs, Some(&mut late))
+            let geometry = guest_addresses::geometry_with(state, owner, inputs, Some(&mut late), None)
                 .map_err(|error| ("geometry", error.code()))?;
             if late.is_empty() {
                 return Err(("geometry", E_NOTIMPL));

@@ -144,7 +144,19 @@ pub(super) fn geometry(
     owner: &IUnknown,
     inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
 ) -> Result<Vec<D3D12_RAYTRACING_GEOMETRY_DESC>> {
-    geometry_with(state, owner, inputs, None)
+    geometry_with(state, owner, inputs, None, None)
+}
+
+/// As `geometry`, with each triangle geometry given at least the vertex
+/// count at its index in `at_least`: the counts the structure an update
+/// reads was built with.
+pub(super) fn geometry_at_least(
+    state: &Recording,
+    owner: &IUnknown,
+    inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
+    at_least: &[u32],
+) -> Result<Vec<D3D12_RAYTRACING_GEOMETRY_DESC>> {
+    geometry_with(state, owner, inputs, None, Some(at_least))
 }
 
 /// A geometry whose coded indices or packed positions are decoded when the
@@ -214,6 +226,7 @@ pub(super) fn geometry_with(
     owner: &IUnknown,
     inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
     mut late: Option<&mut Vec<Late>>,
+    at_least: Option<&[u32]>,
 ) -> Result<Vec<D3D12_RAYTRACING_GEOMETRY_DESC>> {
     let count = inputs.NumDescs as usize;
     let mut descs = Vec::new();
@@ -283,6 +296,9 @@ pub(super) fn geometry_with(
                         pending.vertices = triangles.VertexCount;
                         triangles.IndexBuffer = native;
                     }
+                }
+                if let Some(&count) = at_least.and_then(|counts| counts.get(index)) {
+                    triangles.VertexCount = triangles.VertexCount.max(count);
                 }
                 let vertices = &mut triangles.VertexBuffer;
                 let bytes =

@@ -262,6 +262,8 @@ unsafe fn record(
     match mode {
         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
         | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT => {
+            // An update of the copy keeps what its source was built with.
+            super::build_raytracing::update_inputs::copied(source, destination);
             // SAFETY: owner is the controlling device retained by the list.
             let resolve = |address, role| {
                 // SAFETY: `owner` is the recording device (`# Safety`), as the `blas` function requires.
@@ -375,6 +377,8 @@ unsafe fn record(
             });
         }
         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_DESERIALIZE => {
+            // The serialized form does not say what its build was given.
+            super::build_raytracing::update_inputs::forget(destination);
             state.scene_commands.try_reserve(1).map_err(|_| E_OUTOFMEMORY)?;
             // SAFETY: `owner` is the recording device (`# Safety`), as the `blas` function requires.
             let mut result = unsafe { blas::deserialize(owner, source, destination) }?;

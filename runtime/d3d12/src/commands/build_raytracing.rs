@@ -19,6 +19,7 @@ mod packed_positions;
 mod packed_structure;
 pub(super) mod rehydrate;
 mod title_geometry;
+pub(super) mod update_inputs;
 
 use super::page_mapping::Buffers;
 
@@ -189,6 +190,18 @@ fn update_source(guest: u64, storage: Option<u64>, title_memory: bool) -> u64 {
     }
 }
 
+/// An update that cannot keep the vertex counts its structure was built
+/// with, recorded as a full build (`update_inputs`).
+fn note_rebuilt_update(guest: u64, built: Option<&[u32]>, now: &[u32]) {
+    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let count = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if count <= 16 || count.is_power_of_two() {
+        crate::diagnostics::log(&format!(
+            "update of the structure at {guest:#x} built in full (#{count}): it needs vertex counts {now:?}, it was built with {built:?}"
+        ));
+    }
+}
+
 fn note_unbuilt_update(native: u64) {
     static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let count = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -209,8 +222,26 @@ unsafe fn translate(
     host: &ID3D12GraphicsCommandList4,
     mut desc: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC,
 ) -> Result<Translated> {
+    let update = desc.Inputs.Flags.contains(D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE);
+    let mut rebuild = false;
     let geometry = if desc.Inputs.Type != D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL {
-        let geometry = guest_addresses::geometry(state, owner, &desc.Inputs)?;
+        // An update is given the vertex counts its structure was built with,
+        // if its indices fit them; otherwise it is built in full
+        // (`update_inputs`).
+        let built = update.then(|| update_inputs::built(desc.SourceAccelerationStructureData)).flatten();
+        let geometry = match built.as_deref() {
+            Some(at_least) if at_least.len() == desc.Inputs.NumDescs as usize => {
+                guest_addresses::geometry_at_least(state, owner, &desc.Inputs, at_least)
+                    .or_else(|_| guest_addresses::geometry(state, owner, &desc.Inputs))?
+            }
+            _ => guest_addresses::geometry(state, owner, &desc.Inputs)?,
+        };
+        let counts = update_inputs::counts(&geometry);
+        if update && !update_inputs::keeps(built.as_deref(), &counts) {
+            rebuild = true;
+            note_rebuilt_update(desc.DestAccelerationStructureData, built.as_deref(), &counts);
+        }
+        update_inputs::record(desc.DestAccelerationStructureData, counts);
         if !geometry.is_empty() {
             desc.Inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
             desc.Inputs.Anonymous.pGeometryDescs = geometry.as_ptr();
@@ -244,7 +275,6 @@ unsafe fn translate(
         // SAFETY: `owner` is the recording device (`# Safety`), as the `blas` function requires.
         address => unsafe { blas::resolve(owner, address) }?,
     };
-    let update = desc.Inputs.Flags.contains(D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE);
     let scratch = if update { info.UpdateScratchDataSizeInBytes } else { info.ScratchDataSizeInBytes };
     if info.ResultDataMaxSizeInBytes == 0 || (desc.ScratchAccelerationStructureData == 0 && scratch != 0) {
         return Err(E_INVALIDARG.into());
@@ -285,6 +315,10 @@ unsafe fn translate(
         && unsafe { blas::published_when_recorded(owner, desc.SourceAccelerationStructureData) };
     desc.SourceAccelerationStructureData =
         update_source(desc.SourceAccelerationStructureData, source_native, title_memory);
+    if rebuild {
+        // Built in full below, as an update with nothing to update is.
+        desc.SourceAccelerationStructureData = 0;
+    }
     let source_storage = source.filter(|_| desc.SourceAccelerationStructureData != 0);
     if update && desc.SourceAccelerationStructureData == 0 {
         // Nothing to update. The inputs describe the whole structure, so a
@@ -295,7 +329,9 @@ unsafe fn translate(
         retain(state, &[&private])?;
         // SAFETY: the resource is live; the call only reads its GPU address.
         desc.ScratchAccelerationStructureData = unsafe { private.GetGPUVirtualAddress() };
-        note_unbuilt_update(desc.DestAccelerationStructureData);
+        if !rebuild {
+            note_unbuilt_update(desc.DestAccelerationStructureData);
+        }
     } else {
         desc.ScratchAccelerationStructureData =
             guest_addresses::scratch(state, owner, desc.ScratchAccelerationStructureData, scratch)?;
