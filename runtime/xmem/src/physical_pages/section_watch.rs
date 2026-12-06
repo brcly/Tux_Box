@@ -195,6 +195,15 @@ pub(crate) fn release(start: usize, end: usize) {
     }
 }
 
+/// Marks `token` written if it is armed, for a write that reaches it through
+/// a view XMem does not protect (a GPU tile's).
+pub(super) fn mark(token: u64) {
+    let mut armed = ARMED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = armed.as_mut().and_then(|registry| registry.pages.get_mut(&token)) {
+        entry.written = true;
+    }
+}
+
 /// # Safety
 ///
 /// Only the OS calls this, as a vectored exception handler, with the pointers

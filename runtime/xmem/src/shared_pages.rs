@@ -92,6 +92,12 @@ impl Drop for TileView {
     }
 }
 
+/// Where the page at `offset` in its section sits in the chunk view that
+/// `Section::chunk_view` maps for it.
+pub(super) fn chunk_within(offset: u64) -> usize {
+    usize::try_from(offset & (GPU_VIEW_BYTES - 1)).expect("within one chunk")
+}
+
 impl Section {
     pub(super) fn new(count: usize) -> Self {
         Self { bytes: count as u64 * PAGE as u64, handle: OnceLock::new(), gpu_views: Default::default() }

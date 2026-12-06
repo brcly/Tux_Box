@@ -771,7 +771,8 @@ unsafe fn acquire_contiguous(address: u64, bytes: u64, backing: *mut u64, hold: 
                 }
             }
         }
-        let page = pool.pages.get_mut(&record.tokens[0]).expect("resolve_backings found this PFN under the pool lock");
+        let token = record.tokens[0];
+        let page = pool.pages.get_mut(&token).expect("resolve_backings found this PFN under the pool lock");
         if matches!(page.backing, PageBacking::SharedSection) {
             let (view, address) = match page.writable_section_view() {
                 Ok(view) => view,
@@ -783,6 +784,10 @@ unsafe fn acquire_contiguous(address: u64, bytes: u64, backing: *mut u64, hold: 
             if record.section_views.is_empty() {
                 record.section_views.push(view);
             }
+        }
+        // A watch at the tile's address names this page (`tracking`).
+        if let Ok(at) = usize::try_from(host) {
+            pool.note_tile_host(at, token);
         }
     }
     let cookie = match pool.commit_hold(record) {

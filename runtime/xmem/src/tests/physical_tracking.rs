@@ -1,5 +1,5 @@
 use super::super::backing::{
-    BackingRun, acquire_physical_access, acquire_physical_backing_runs, release_physical_backing,
+    BackingRun, acquire_gpu_tile, acquire_physical_access, acquire_physical_backing_runs, release_physical_backing,
 };
 use super::super::copy_mappings::{Batch, PageRange, copy_page_mappings};
 use super::super::{FLAGS, allocate, free, map, write_pages};
@@ -1082,4 +1082,67 @@ fn section_views_are_watched_by_protection() {
     assert!(!is_protected(pages.cpu as usize));
     pages.write(1);
     pages.free(true);
+}
+
+#[path = "section_tile_watch.rs"]
+mod section_tile_watch;
+
+/// A GPU tile's bytes, as `TuxBoxAcquireGpuTileBacking` returns them, and its hold.
+fn gpu_tile(address: u64) -> (u64, u64) {
+    let (mut host, mut hold) = (0u64, 0u64);
+    assert_eq!(unsafe { acquire_gpu_tile(address, PAGE as u64, &mut host, &mut hold) }, 1);
+    (host, hold)
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "calls GlobalMemoryStatusEx, which Miri cannot emulate")]
+fn a_watch_at_a_gpu_tile_names_the_page_behind_it() {
+    // The provider watches the address a GPU tile reads, which XMem chose: a
+    // view of a section page's chunk, or the page's arena. Neither is a title
+    // mapping, and resolving one as "unmapped" left every texture over such
+    // pages unskippable.
+    {
+        let _serial = crate::physical_pages::backing_mode(true);
+        let pages = Pages::new(1);
+        let (host, hold) = gpu_tile(pages.address());
+        assert_ne!(host, pages.address(), "a section tile has its own view");
+        let at_tile = Watch::new(host, PAGE as u64);
+        let at_title = Watch::new(pages.address(), PAGE as u64);
+        assert_eq!(at_tile.rearm(), at_title.rearm(), "the same page");
+        assert_eq!(at_tile.cell(), at_title.cell());
+        assert_eq!(at_tile.cell() & UNMONITORED, 0, "XMem monitors the page");
+        release_physical_backing(hold);
+        drop((at_tile, at_title));
+        pages.free(true);
+    }
+    {
+        let _serial = crate::physical_pages::backing_mode(false);
+        let pages = Pages::new(1);
+        // A GPU alias and no CPU view: the provider's read gives the page an arena.
+        let gpu = aperture(1);
+        let range = PageRange { mode: 0, source: 0, count: 1 };
+        let batch = Batch { destination: gpu as usize, count: 1, ranges: &range };
+        assert_eq!(unsafe { copy_page_mappings(1, &batch, pages.cpu as usize, 1) }, 0);
+        pages.unmap();
+        release_physical_backing(acquire(true, gpu as u64, PAGE as u64));
+        let (host, hold) = gpu_tile(gpu as u64);
+        assert_ne!(host, gpu as u64, "the tile reads the arena");
+        let at_tile = Watch::new(host, PAGE as u64);
+        let at_title = Watch::new(gpu as u64, PAGE as u64);
+        assert_eq!(at_tile.rearm(), at_title.rearm(), "the same page, under the same hold");
+        assert_eq!(at_tile.cell(), at_title.cell());
+        release_physical_backing(hold);
+        assert_eq!(at_tile.rearm(), 0, "an arena is watched");
+        assert!(!at_tile.check());
+        // A CPU store into the arena reaches the watch at the tile.
+        unsafe { (host as *mut u8).add(12).write_volatile(5) };
+        assert!(at_tile.check(), "the OS reports a store into the arena");
+        assert!(!at_tile.check());
+        drop((at_tile, at_title));
+        let unmap = PageRange { mode: 2, source: 0, count: 1 };
+        let batch = Batch { destination: gpu as usize, count: 1, ranges: &unmap };
+        assert_eq!(unsafe { copy_page_mappings(1, &batch, pages.cpu as usize, 1) }, 0);
+        assert_ne!(unsafe { VirtualFree(gpu.cast(), 0, MEM_RELEASE) }, 0);
+        pages.free(false);
+    }
 }

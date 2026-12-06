@@ -200,6 +200,12 @@ pub(super) struct Tracking {
     held_watch: Option<bool>,
     /// Plain memory XMem allocated with a write watch of its own: base to end.
     own: BTreeMap<usize, usize>,
+    /// The addresses `TuxBoxAcquireGpuTileBacking` gave out, each to the token
+    /// whose bytes a GPU tile reads there. Trusted only while the page still
+    /// shows its bytes there (`tile_token`).
+    tile_hosts: HashMap<usize, u64>,
+    /// The length at which stale `tile_hosts` are dropped next.
+    tile_hosts_prune: usize,
     pub(super) scan_trace: ScanTrace,
     #[cfg(test)]
     pub(super) scan_buffer: usize,
@@ -364,6 +370,40 @@ impl Pool {
         watched.then(|| (region_start.max(base), region_end))
     }
 
+    /// Where a GPU tile of `token` reads its bytes now: the view of its
+    /// section chunk, its arena, or its private view.
+    fn tile_host(&self, token: u64) -> Option<usize> {
+        let page = self.pages.get(&token)?;
+        match &page.backing {
+            PageBacking::SharedSection => {
+                page.tile_view.upgrade().map(|view| view.address + crate::shared_pages::chunk_within(page.offset))
+            }
+            PageBacking::PrivateArena { arena, offset } => Some(arena.base() + *offset),
+            PageBacking::PrivateView(view) => Some(*view),
+            PageBacking::Unbacked => None,
+        }
+    }
+
+    /// The token whose bytes a GPU tile reads at `at`, while it still does.
+    /// A tile's address is XMem's own view or arena, never a title mapping.
+    fn tile_token(&self, at: usize) -> Option<u64> {
+        let &token = self.tracking.tile_hosts.get(&at)?;
+        (self.tile_host(token) == Some(at)).then_some(token)
+    }
+
+    /// Remembers that a GPU tile of `token` reads its bytes at `host`.
+    pub(super) fn note_tile_host(&mut self, host: usize, token: u64) {
+        if self.tracking.tile_hosts.len() >= self.tracking.tile_hosts_prune {
+            let stale: Vec<usize> =
+                self.tracking.tile_hosts.keys().copied().filter(|&at| self.tile_token(at).is_none()).collect();
+            for at in stale {
+                self.tracking.tile_hosts.remove(&at);
+            }
+            self.tracking.tile_hosts_prune = (2 * self.tracking.tile_hosts.len()).max(1024);
+        }
+        self.tracking.tile_hosts.insert(host, token);
+    }
+
     /// Where a token's bytes live when the OS watches them, and whether a host
     /// import lets the GPU write them too.
     fn watch_target(&self, token: u64, at: usize) -> Result<(usize, bool), u32> {
@@ -395,10 +435,16 @@ impl Pool {
                     Ok((arena.base() + *offset, held))
                 }
             }
-            // Only CPU views, none a GPU alias or under an import: only CPU
-            // stores can change it, and `section_watch` sees those.
+            // Only CPU views, none a GPU alias or under an import: CPU stores
+            // through them fault, and `section_watch` sees those. A GPU tile
+            // reads the page through XMem's own view of its chunk, which
+            // stays writable: the GPU's writes there are the provider's to
+            // record, so the page is held, and the provider's own CPU writes
+            // there are prepared or noted at the tile (`tile_token`).
             PageBacking::SharedSection if super::section_watch::enabled() && self.section_watchable(token, at) => {
-                Ok((at, false))
+                // One key per page, whichever address the watch names.
+                let key = self.views_of(token).iter().copied().min().ok_or(REASON_SECTION)?;
+                Ok((key, page.tile_view.strong_count() != 0))
             }
             PageBacking::SharedSection => Err(REASON_SECTION),
             PageBacking::Unbacked => Err(REASON_UNBACKED),
@@ -407,15 +453,15 @@ impl Pool {
 
     /// Whether a section page can be watched by protecting its views: every
     /// view is a CPU view XMem mapped outside a private span, `at` among
-    /// them, with no GPU alias and no import hold on any of them.
+    /// them or the page's GPU tile, with no GPU alias and no import hold on
+    /// any of them.
     fn section_watchable(&self, token: u64, at: usize) -> bool {
         let Some(page) = self.pages.get(&token) else { return false };
         let views = self.views_of(token);
-        page.tile_view.strong_count() == 0
-            && !views.is_empty()
+        !views.is_empty()
             && views.len() == page.aliases
             && page.aliases == page.cpu_views
-            && views.contains(&at)
+            && (views.contains(&at) || self.tile_token(at) == Some(token))
             && views.iter().all(|view| {
                 !self.gpu_aliases.contains(view)
                     && !self.view_holds.contains_key(view)
@@ -469,6 +515,9 @@ impl Pool {
         tokens.extend((0..pages).map(|i| {
             let at = start + i * PAGE;
             if let Some(&token) = self.mappings.get(&at) {
+                return token;
+            }
+            if let Some(token) = self.tile_token(at) {
                 return token;
             }
             if !self.tracking.own.is_empty() {
@@ -777,7 +826,8 @@ impl Pool {
             return;
         }
         for va in (start..end).step_by(PAGE) {
-            if let Some(&token) = self.mappings.get(&va) {
+            // The provider notes a GPU write at the tile that made it.
+            if let Some(token) = self.mappings.get(&va).copied().or_else(|| self.tile_token(va)) {
                 self.tracking.mark(token, WRITTEN);
             }
         }
@@ -949,6 +999,16 @@ pub extern "system" fn note_physical_write(address: u64, bytes: u64) {
 pub extern "system" fn prepare_kernel_write(address: u64, bytes: u64) {
     if let Some((start, end)) = page_range(address, bytes) {
         super::section_watch::release(start, end);
+        // A write at a GPU tile's view of a watched section page goes
+        // through, since that view is never protected, but no fault reports it.
+        if super::section_watch::enabled() {
+            let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+            for va in (start..end).step_by(PAGE) {
+                if let Some(token) = pool.tile_token(va) {
+                    super::section_watch::mark(token);
+                }
+            }
+        }
     }
 }
 
