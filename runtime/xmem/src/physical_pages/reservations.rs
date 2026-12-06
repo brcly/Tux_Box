@@ -65,11 +65,6 @@ pub(crate) fn record_allocation(
 pub extern "system" fn query(address: u64, bytes: u64) -> u64 {
     let (Ok(at), Ok(bytes)) = (usize::try_from(address), usize::try_from(bytes)) else { return 0 };
     let Some(end) = at.checked_add(bytes).filter(|_| bytes != 0) else { return 0 };
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    let Some((&base, &record)) = pool.aperture_kinds.range(..=at).next_back() else { return 0 };
-    if record.gpu_id == 0 || end > record.end {
-        return 0;
-    }
     // XMem retains the original extent while its placeholder is split into
     // live mappings. The title must unmap these before calling VirtualFree.
     // Ask about the last page. A query reports the region from the page it
@@ -79,21 +74,56 @@ pub extern "system" fn query(address: u64, bytes: u64) -> u64 {
     // seconds. One reservation from `base` to `end` is still all there when
     // its last page is reserved, belongs to an allocation at `base`, and the
     // region it is in ends at `end`.
-    let last = record.end - PAGE;
-    if pool.apertures.contains_key(&base)
-        || shared_pages::region(last).is_ok_and(|info| {
+    verified(&POOL, at, end, |last, base, end| {
+        shared_pages::region(last).is_ok_and(|info| {
             info.State == MEM_RESERVE
                 && info.AllocationProtect == PAGE_NOACCESS
                 && info.AllocationBase.addr() == base
-                && info.BaseAddress.addr().checked_add(info.RegionSize) == Some(record.end)
+                && info.BaseAddress.addr().checked_add(info.RegionSize) == Some(end)
         })
-    {
-        return record.gpu_id;
+    })
+}
+
+/// The ID of the graphics reservation holding `at..end`, or 0. `alive(last,
+/// base, end)` asks the system whether the reservation is still all there.
+/// It runs without the pool lock: the call goes to Wine, and every thread
+/// recording a root view in GPU memory asks. Under the lock these queries
+/// took up to 5 s of every 5 s across ProjectScarlett's threads, waiting on
+/// each other and on every other XMem call. The record is checked again
+/// afterwards, and looked up anew if it changed meanwhile.
+pub(super) fn verified(
+    pool: &std::sync::Mutex<super::Pool>,
+    at: usize,
+    end: usize,
+    alive: impl Fn(usize, usize, usize) -> bool,
+) -> u64 {
+    loop {
+        let (base, record) = {
+            let pool = pool.lock().unwrap_or_else(|e| e.into_inner());
+            let Some((&base, &record)) = pool.aperture_kinds.range(..=at).next_back() else { return 0 };
+            if record.gpu_id == 0 || end > record.end {
+                return 0;
+            }
+            if pool.apertures.contains_key(&base) {
+                return record.gpu_id;
+            }
+            (base, record)
+        };
+        let live = alive(record.end - PAGE, base, record.end);
+        let mut pool = pool.lock().unwrap_or_else(|e| e.into_inner());
+        match pool.aperture_kinds.get_mut(&base) {
+            Some(now) if now.gpu_id == record.gpu_id && now.end == record.end => {
+                if live {
+                    return record.gpu_id;
+                }
+                // Once a release has been observed, even an identical plain
+                // Win32 reservation at the old VA cannot revive the ID.
+                now.gpu_id = 0;
+                return 0;
+            }
+            _ => {}
+        }
     }
-    // Once a release has been observed, even an identical plain Win32
-    // reservation at the old VA cannot revive the ID.
-    pool.aperture_kinds.get_mut(&base).expect("record found above").gpu_id = 0;
-    0
 }
 
 type Reset = extern "system" fn(u64, u64);
@@ -145,3 +175,7 @@ pub(super) fn reset_pages(pages: impl Iterator<Item = usize>) {
         reset_range(start, end);
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/reservations.rs"]
+mod tests;
