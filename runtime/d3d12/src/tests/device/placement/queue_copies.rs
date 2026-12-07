@@ -57,6 +57,33 @@ fn detile_tables_split_long_runs_and_refuse_partial_words() {
     assert!(detile::table(&[Run { tiled: 2, linear: 0, bytes: 4 }]).is_none());
 }
 
+#[test]
+fn staged_scatter_copies_exactly_the_bytes_the_runs_cover() {
+    // Two runs that touch and one apart, out of order: two copies.
+    let runs = [
+        Run { tiled: 64, linear: 0, bytes: 64 },
+        Run { tiled: 0, linear: 64, bytes: 64 },
+        Run { tiled: 256, linear: 128, bytes: 32 },
+    ];
+    assert_eq!(detile::written_by_runs(&runs), [0..128, 256..288]);
+    // A gap the runs leave (padding, another image's bytes) is not copied.
+    assert_eq!(detile::merged(vec![0..4, 8..12, 4..6, 10..10]), [0..6, 8..12]);
+}
+
+#[test]
+fn staged_scatter_covers_what_the_separable_kernel_writes() {
+    // shape: low, columns, runBytes, rowBytes. Columns 0x00 and 0x20, rows
+    // 0x00 and 0x40, no low bits: 16 bytes at each sum.
+    let written = detile::written_separable(&[0x00, 0x20, 0x00, 0x40], [0x10, 2, 16, 32]);
+    assert_eq!(written, [0x00..0x10, 0x20..0x30, 0x40..0x50, 0x60..0x70]);
+    // The low bit interleaves: (c & !low) + (r & !low) + ((c ^ r) & low).
+    // A 12-byte row ends with a 4-byte run.
+    let written = detile::written_separable(&[0x00, 0x10, 0x00, 0x30], [0x10, 2, 8, 12]);
+    assert_eq!(written, [0x00..0x08, 0x10..0x14, 0x20..0x24, 0x30..0x38]);
+    // Fewer words than columns: nothing.
+    assert!(detile::written_separable(&[0x00], [0x10, 2, 8, 12]).is_empty());
+}
+
 mod gpu {
     use super::super::super::{Images, Texture, color_plane};
     use super::*;
@@ -161,7 +188,7 @@ mod gpu {
             return;
         };
         let images = Arc::new(Images::default());
-        let mut dispatched = 0;
+        let (mut dispatched, mut staged_runs, mut unified) = (0, 0, 0);
         for (format, width, height, mips, layout) in [
             (DXGI_FORMAT_R8G8B8A8_UNORM, 300, 77, 9, 0x105),
             (DXGI_FORMAT_R8G8B8A8_UNORM, 256, 256, 1, 0x10a),
@@ -254,10 +281,53 @@ mod gpu {
                     written.iter().zip(scattered).all(|(&w, &b)| w || b == 0),
                     "scatter wrote outside its runs, {what}"
                 );
+                if !staged::applies(&detiled.1) {
+                    unified += 1;
+                    continue;
+                }
+                // Staged through card memory: the table names exactly the
+                // runs' bytes, and the pages end up the same, byte for byte.
+                let base = detile::page_base(&detiled.1, subpage, start).unwrap();
+                let named: Vec<_> = detiled.1.written.iter().map(|r| r.start + base..r.end + base).collect();
+                let covered =
+                    detile::merged(found.iter().map(|r| start + r.tiled..start + r.tiled + r.bytes).collect());
+                assert_eq!(named, covered, "staged ranges, {what}");
+                let queue_scratch = QueueScratch::default();
+                let staged_pages = buffer(&device, D3D12_HEAP_TYPE_DEFAULT, pages_bytes);
+                let staged_back = buffer(&device, D3D12_HEAP_TYPE_READBACK, pages_bytes);
+                run(
+                    &device,
+                    &[
+                        &|list| {
+                            let mut states = States(Vec::new());
+                            // The queue's scratch keeps the staging buffer.
+                            staged::scatter_mip(
+                                list,
+                                &mut states,
+                                (&device, &queue_scratch),
+                                &detiled,
+                                (&staged_pages, subpage, start),
+                                (&scratch, offset, pitch),
+                            )
+                            .unwrap();
+                            states.finish(list);
+                        },
+                        &|list| unsafe { list.CopyBufferRegion(&staged_back, 0, &staged_pages, 0, pages_bytes) },
+                    ],
+                );
+                staged_runs += 1;
+                assert!(
+                    mapped(&staged_back, guest.len()) == mapped(&back, guest.len()),
+                    "a staged scatter wrote other bytes than the direct one, {what}"
+                );
             }
             drop(texture);
             unsafe { VirtualFree(memory, 0, MEM_RELEASE).unwrap() };
         }
         assert!(dispatched > 0, "no mip was large enough to dispatch");
+        if unified > 0 {
+            eprintln!("staged scatters not checked for {unified} mips: the GPU's memory is the system's");
+        }
+        assert!(staged_runs == 0 || unified == 0, "one device both staged and did not");
     }
 }

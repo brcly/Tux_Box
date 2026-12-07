@@ -1613,6 +1613,17 @@ def verify(host, output, adapter, selected=None, samples=1, *, windows_dxc=None)
                   providers={"lanes/xmem.dll": memory_symbols, "lanes/GameInput.dll": ("#1",),
                              "lanes/d3d12_xs.dll": ("D3D12XboxCreateDevice",)},
                   config="lanes/MicrosoftGame.config", device_factory="xbox")
+            # Scatters write the pages directly where the GPU's memory is the
+            # system's and stage through card memory elsewhere: run both on
+            # every card.
+            for memory in ("unified", "discrete"):
+                host.env["TUXBOX_HOST_PROFILE"] = f"memory={memory}"
+                check(f"lanes-selftest-queue-texture-scatter-{memory}", "lanes/lanes.exe",
+                      ["--selftest", "queue-texture-scatter", *gpu_args, "--report"],
+                      rf"lanes-selftest PASS pci={pci} scenario=queue-texture-scatter passed=1",
+                      providers={"lanes/xmem.dll": memory_symbols, "lanes/GameInput.dll": ("#1",),
+                                 "lanes/d3d12_xs.dll": ("D3D12XboxCreateDevice",)},
+                      config="lanes/MicrosoftGame.config", device_factory="xbox")
             if saved_profile is None:
                 host.env.pop("TUXBOX_HOST_PROFILE", None)
             else:
@@ -1796,6 +1807,8 @@ GATE_LABELS = {
     "lanes-selftest-gpu-indirect-order": "Indirect arguments and counts read after the dispatch that wrote them",
     "lanes-selftest-mesh-signature": "A mesh dispatch signature made only when the device reports mesh shaders",
     "lanes-selftest-descriptor-reclaim-split": "Descriptor slot reclamation with the guest heap kept in several CPU heaps, as when a host refuses one heap that large",
+    "lanes-selftest-queue-texture-scatter-unified": "A texture's scatter writes exactly its texels into queue-mapped pages, written directly",
+    "lanes-selftest-queue-texture-scatter-discrete": "A texture's scatter writes exactly its texels into queue-mapped pages, staged through card memory",
     "lanes-selftest-mesh-signature-none": "A mesh dispatch signature refused when the host profile takes mesh shaders away",
     "lanes-selftest-dispatch-wait": "A memory wait before and after a compute dispatch",
     "lanes-selftest-texture-readback": "A guest texture copied back to title memory",

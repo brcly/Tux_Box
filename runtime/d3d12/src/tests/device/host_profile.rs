@@ -83,3 +83,13 @@ fn a_profile_can_cap_cpu_view_heaps() {
         assert!(parse_overrides(text).is_err(), "{text}");
     }
 }
+
+#[test]
+fn a_profile_can_say_whether_the_gpu_memory_is_the_systems() {
+    assert_eq!(parse_overrides("memory=unified").unwrap().unified_memory, Some(true));
+    assert_eq!(parse_overrides("memory=discrete").unwrap().unified_memory, Some(false));
+    assert_eq!(parse_overrides("wave=32").unwrap().unified_memory, None);
+    for text in ["memory=", "memory=uma", "memory=none"] {
+        assert!(parse_overrides(text).is_err(), "{text}");
+    }
+}

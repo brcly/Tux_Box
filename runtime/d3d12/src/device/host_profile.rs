@@ -5,7 +5,8 @@
 //! `TUXBOX_HOST_PROFILE` replaces what the driver reports, so one machine can
 //! exercise a path meant for another, for example `wave=32` or
 //! `wave=32-64;section-import=substituted;mesh=none;doubles=none`, or
-//! `cpu-view-heap=262144` to refuse larger CPU-only view heaps as a driver may.
+//! `cpu-view-heap=262144` to refuse larger CPU-only view heaps as a driver may,
+//! or `memory=unified` to take the paths of a GPU without memory of its own.
 mod section_probe;
 mod watch_probe;
 
@@ -13,10 +14,10 @@ use super::Device;
 use std::sync::OnceLock;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12_FEATURE,
-    D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_D3D12_OPTIONS1, D3D12_FEATURE_D3D12_OPTIONS5,
-    D3D12_FEATURE_D3D12_OPTIONS7, D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS1,
-    D3D12_FEATURE_DATA_D3D12_OPTIONS5, D3D12_FEATURE_DATA_D3D12_OPTIONS7, D3D12_MESH_SHADER_TIER_1,
-    D3D12_RAYTRACING_TIER_1_0,
+    D3D12_FEATURE_ARCHITECTURE1, D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_D3D12_OPTIONS1,
+    D3D12_FEATURE_D3D12_OPTIONS5, D3D12_FEATURE_D3D12_OPTIONS7, D3D12_FEATURE_DATA_ARCHITECTURE1,
+    D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS1, D3D12_FEATURE_DATA_D3D12_OPTIONS5,
+    D3D12_FEATURE_DATA_D3D12_OPTIONS7, D3D12_MESH_SHADER_TIER_1, D3D12_RAYTRACING_TIER_1_0,
 };
 
 const VARIABLE: &str = "TUXBOX_HOST_PROFILE";
@@ -60,6 +61,9 @@ pub(crate) struct Overrides {
     /// not report its own limit, so a larger heap is refused for memory as the
     /// driver would refuse it.
     pub(crate) cpu_view_heap: Option<u32>,
+    /// `Some(true)` when the GPU's memory is the system's (`memory=unified`),
+    /// `Some(false)` when it has its own (`memory=discrete`).
+    pub(crate) unified_memory: Option<bool>,
 }
 
 fn lane_count(text: &str) -> Option<u32> {
@@ -93,6 +97,8 @@ pub(crate) fn parse_overrides(text: &str) -> Result<Overrides, String> {
                 let most = value.parse::<u32>().ok().filter(|&most| most > 0).ok_or_else(bad)?;
                 overrides.cpu_view_heap = Some(most);
             }
+            ("memory", "unified") => overrides.unified_memory = Some(true),
+            ("memory", "discrete") => overrides.unified_memory = Some(false),
             _ => return Err(bad()),
         }
     }
@@ -113,6 +119,27 @@ fn overrides() -> Overrides {
 /// The most descriptors one CPU-only view heap may hold when a profile sets it.
 pub(super) fn cpu_view_heap() -> Option<u32> {
     overrides().cpu_view_heap
+}
+
+/// Whether the GPU's memory is the system's own (`UMA`), as on an integrated
+/// GPU. There the memory a copy would stage through is the same system
+/// memory, so the copies that stage through card memory are left out. A
+/// driver that does not answer counts as unified, which keeps those paths
+/// as they were.
+pub(super) fn unified_memory(native: &windows::Win32::Graphics::Direct3D12::ID3D12Device) -> bool {
+    overrides().unified_memory.unwrap_or_else(|| {
+        let mut record = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
+        // SAFETY: the record is a local of the size passed, asking about node 0.
+        let answered = unsafe {
+            native.CheckFeatureSupport(
+                D3D12_FEATURE_ARCHITECTURE1,
+                (&raw mut record).cast(),
+                u32::try_from(size_of_val(&record)).expect("a small record"),
+            )
+        }
+        .is_ok();
+        !answered || record.UMA.as_bool()
+    })
 }
 
 /// Per-device answers, each found when first needed.

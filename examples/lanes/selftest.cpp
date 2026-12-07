@@ -174,6 +174,7 @@ struct Queue {
 
 #include "queue_page_mappings.h"
 #include "queue_texture_boundary.h"
+#include "queue_texture_scatter.h"
 
 void expect_value(const Memory& memory, size_t offset, UINT64 value, const char* what) {
     const UINT64 found = memory.read64(offset);
@@ -6334,6 +6335,7 @@ constexpr Scenario scenarios[] = {
     {L"labels", labels},
     {L"queue-page-mappings", queue_page_mappings},
     {L"queue-texture-boundary", queue_texture_boundary},
+    {L"queue-texture-scatter", queue_texture_scatter},
     {L"cross-queue", cross_queue},
     {L"cross-queue-late", cross_queue_late},
     {L"compute-frame", compute_frame},
@@ -6458,7 +6460,7 @@ std::string narrow(const wchar_t* text) {
 }
 }
 
-const wchar_t* const selftest_scenarios[] = {L"labels", L"queue-page-mappings", L"queue-texture-boundary", L"cross-queue",      L"cross-queue-late", L"compute-frame",
+const wchar_t* const selftest_scenarios[] = {L"labels", L"queue-page-mappings", L"queue-texture-boundary", L"queue-texture-scatter", L"cross-queue",      L"cross-queue-late", L"compute-frame",
                                              L"skipped-command",   L"copy-memory",      L"direct-copy-wait", L"shared-texture", L"shared-view",
                                              L"indirect-dispatch", L"gpu-indirect-dispatch", L"gpu-indirect-order",
                                              L"branch-chain", L"mesh-signature", L"mesh-signature-none",

@@ -5,6 +5,7 @@ use std::mem::ManuallyDrop;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
 mod detile;
+mod staged;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Run {
@@ -59,6 +60,8 @@ pub(super) struct QueuedCopies {
     textures: Vec<(Arc<Texture>, residency::Held)>,
     scratch: Option<ID3D12Resource>,
     tables: Vec<(detile::Kernel, Arc<detile::Table>)>,
+    /// The staging buffers its scatters wrote (`staged`).
+    staging: Vec<ID3D12Resource>,
 }
 
 /// Each queue keeps one scratch buffer for every batch it runs. A batch's
@@ -66,9 +69,10 @@ pub(super) struct QueuedCopies {
 /// one queue never use it at once; and each texture's mips pass through it in
 /// turn, so it holds the largest texture rather than a whole batch. One
 /// buffer per batch, sized to all its textures, let batches waiting behind
-/// label waits hold gigabytes until the driver ran out of memory.
+/// label waits hold gigabytes until the driver ran out of memory. The second
+/// buffer is the queue's staging for scatters (`staged`), kept the same way.
 #[derive(Default)]
-pub(crate) struct QueueScratch(Mutex<Option<ID3D12Resource>>);
+pub(crate) struct QueueScratch(Mutex<Option<ID3D12Resource>>, Mutex<Option<ID3D12Resource>>);
 
 /// Scratch grows in steps of this size.
 const SCRATCH_STEP: u64 = 16 << 20;
@@ -81,7 +85,21 @@ fn width(buffer: &ID3D12Resource) -> u64 {
 impl QueueScratch {
     /// The queue's buffer, made larger first when it cannot hold `bytes`.
     fn at_least(&self, device: &ID3D12Device, bytes: u64, unordered: bool) -> Result<ID3D12Resource> {
-        let mut slot = lock(&self.0);
+        Self::grow(&self.0, device, bytes, unordered)
+    }
+
+    /// The queue's staging buffer for scatters (`staged`), at least `bytes` long.
+    fn staging_at_least(&self, device: &ID3D12Device, bytes: u64) -> Result<ID3D12Resource> {
+        Self::grow(&self.1, device, bytes, true)
+    }
+
+    fn grow(
+        slot: &Mutex<Option<ID3D12Resource>>,
+        device: &ID3D12Device,
+        bytes: u64,
+        unordered: bool,
+    ) -> Result<ID3D12Resource> {
+        let mut slot = lock(slot);
         if let Some(buffer) = slot.as_ref().filter(|buffer| width(buffer) >= bytes) {
             return Ok(buffer.clone());
         }
@@ -297,6 +315,7 @@ impl QueuedCopies {
             holds.textures = reads.iter().map(|texture| (texture.clone(), texture.hold())).collect();
             return Ok(holds);
         }
+        let queue_scratch = scratch;
         let scratch = scratch.at_least(device, bytes, dispatches)?;
         let mut recording = || -> Result<ID3D12GraphicsCommandList> {
             let (allocator, list) = writeback::recording(device, kind)?;
@@ -439,6 +458,19 @@ impl QueuedCopies {
                 for (_, mip, footprint, start, way) in &mips {
                     let pitch = mip.footprint.Footprint.RowPitch;
                     match way {
+                        Move::Kernel(kernel) if staged::applies(&kernel.1) => {
+                            let staging = staged::scatter_mip(
+                                scatter,
+                                &mut scatter_states,
+                                (device, queue_scratch),
+                                kernel,
+                                (raw, subpage, *start),
+                                (&scratch, footprint.start, pitch),
+                            )?;
+                            if holds.staging.last().is_none_or(|last| last.as_raw() != staging.as_raw()) {
+                                holds.staging.push(staging);
+                            }
+                        }
                         Move::Kernel(kernel) => {
                             scatter_states.to(scatter, raw, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                             detile::record(
