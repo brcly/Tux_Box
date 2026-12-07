@@ -46,7 +46,7 @@ BUILT_SUITES = {
                   ("runtime/dxc", "build.py", "Cargo.lock")),
 }
 # The scenarios of `lanes.exe --selftest`, one gate each.
-LANES_SCENARIOS = ("labels", "queue-page-mappings", "queue-texture-boundary", "cross-queue", "cross-queue-late", "compute-frame", "skipped-command", "copy-memory", "shared-texture",
+LANES_SCENARIOS = ("labels", "queue-page-mappings", "queue-texture-boundary", "root-reach-reservation", "cross-queue", "cross-queue-late", "compute-frame", "skipped-command", "copy-memory", "shared-texture",
                    "indirect-dispatch", "gpu-indirect-dispatch", "gpu-indirect-order", "mesh-signature",
                    "dispatch-wait", "direct-copy-wait", "texture-readback", "texture-publication", "texture-publication-copy-queue",
                    "placed-depth-uav", "xg-texture",
@@ -1783,6 +1783,7 @@ GATE_LABELS = {
     "lanes-overlay": "TuxBox's performance panel on screen over Lanes",
     "lanes-selftest-queue-texture-boundary": "Texture crossing from ordinary memory into a remapped GPU page",
     "lanes-selftest-queue-page-mappings": "Direct and DMA queue mappings of a live buffer, with independent CPU pages",
+    "lanes-selftest-root-reach-reservation": "Root SRV in a GPU reservation read past the 4 MiB boundary after it",
     "lanes-selftest-labels": "Bottom-of-pipe label writes with and without a flush",
     "lanes-selftest-cross-queue": "Compute and direct queues waiting on each other's labels",
     "lanes-selftest-cross-queue-late": "A compute queue held for a label whose recorded write is submitted six seconds later",

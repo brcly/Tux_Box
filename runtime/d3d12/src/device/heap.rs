@@ -3,11 +3,13 @@ pub(in super::super) mod backing;
 mod gpu_tiles;
 mod import;
 mod pages;
+mod view_window;
 pub(crate) use backing::gpu_reservation;
 pub(super) use gpu_tiles::unbacked_reservation_page;
 pub(crate) use gpu_tiles::{
     GpuTile, gpu_buffer_for_recording, gpu_buffer_for_view, gpu_tile, supports_gpu_tiles, texture_page_buffer,
 };
+pub(crate) use view_window::gpu_reach;
 mod shadow;
 mod virtual_place;
 pub(super) use import::ImportedHeap;

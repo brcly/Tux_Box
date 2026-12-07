@@ -53,7 +53,7 @@ mod graphics;
 mod heap;
 pub(crate) use allocation::{InitTransition, initialize_gpu_tiles, reset_gpu_tiles, reset_native_gpu_tiles};
 pub(crate) use heap::{
-    GpuTile, gpu_buffer_for_recording, gpu_buffer_for_view, gpu_reservation, gpu_tile, hold_gpu_tiles,
+    GpuTile, gpu_buffer_for_recording, gpu_buffer_for_view, gpu_reach, gpu_reservation, gpu_tile, hold_gpu_tiles,
     supports_gpu_tiles, texture_page_buffer,
 };
 pub(crate) mod host_profile;

@@ -400,6 +400,8 @@ def build_target(tools, target, dxc, d3d12_reference=None):
                         "-Vn", "gpu_indirect_dxil", str(src / "gpu_indirect.hlsl")], cwd=objects, check=True)
         subprocess.run([dxc, "-T", "cs_6_0", "-E", "main", "-O3", "-Fh", "alias_pixel_shader.h",
                         "-Vn", "alias_pixel_dxil", str(src / "alias_pixel.hlsl")], cwd=objects, check=True)
+        subprocess.run([dxc, "-T", "cs_6_0", "-E", "main", "-O3", "-Fh", "root_reach_shader.h",
+                        "-Vn", "root_reach_dxil", str(src / "root_reach.hlsl")], cwd=objects, check=True)
         for profile, entry, name in (("vs_6_0", "VSFromBuffer", "triangle_input_vs"),
                                      ("ps_6_0", "PSMain", "triangle_ps")):
             subprocess.run([dxc, "-T", profile, "-E", entry, "-O3", "-Fh", f"{name}.h", "-Vn", name,

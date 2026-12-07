@@ -215,15 +215,15 @@ pub(super) fn sparse_buffer(
     }))
 }
 
-/// A view named by a GPU-only address has no guest resource behind it. Give it
-/// a sparse buffer that follows the reservation's page mappings, and publish
-/// it so later views of the same range share it. The descriptor that holds
-/// the view keeps it alive.
-/// Views of a GPU reservation are created a few at a time by the thousand
-/// while a title streams. A sparse buffer per view cost its own reserved
-/// resource, tile binds and queue wait on the creating thread, so read-only
-/// views share one buffer per window of the reservation.
-const VIEW_WINDOW: u64 = 4 << 20;
+// A view named by a GPU-only address has no guest resource behind it. Give it
+// a sparse buffer that follows the reservation's page mappings, and publish
+// it so later views of the same range share it. The descriptor that holds
+// the view keeps it alive.
+// Views of a GPU reservation are created a few at a time by the thousand
+// while a title streams. A sparse buffer per view cost its own reserved
+// resource, tile binds and queue wait on the creating thread, so read-only
+// views share one buffer per window of the reservation (`view_window`).
+use super::view_window::{self, VIEW_WINDOW};
 
 struct WindowView {
     end: u64,
@@ -281,10 +281,10 @@ pub(crate) fn gpu_buffer_for_view(
     if !read_only || flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
         return exact();
     }
-    let window_end = end.checked_next_multiple_of(VIEW_WINDOW).ok_or(E_INVALIDARG)?;
-    if reservation == 0 || gpu_reservation(start, window_end - start) != reservation {
+    let Some(window) = view_window::window(address, bytes, &gpu_reservation) else {
         return exact();
-    }
+    };
+    let window_end = window.end;
     // Made without the lock: creation waits for the GPU, and other views
     // must not wait behind it. Two threads may both make one; the later
     // finds the first and drops its own.

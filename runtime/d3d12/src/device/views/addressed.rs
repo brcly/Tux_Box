@@ -226,9 +226,15 @@ pub(super) fn root_view_window(
 /// host GPU address, not title memory: widening it to the root-view window
 /// imports whatever committed range the number falls in, and NVIDIA rejects
 /// the command list (`0x80070057`) when that import is not a buffer.
+///
+/// The registry also holds the sparse buffers published over title addresses
+/// in a GPU reservation. One of those binds only if it holds `bytes` from
+/// `address`: a root there is read past its address, and a buffer that ends
+/// sooner would be read past its end.
 fn recorded_buffer(
     device: &Device,
     address: u64,
+    bytes: u64,
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<std::sync::Arc<TextureAddress>> {
     let at = usize::try_from(address).expect("64-bit usize");
@@ -240,7 +246,7 @@ fn recorded_buffer(
         let host = unsafe { entry.native.GetDesc() };
         host.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
             && host.Flags.0 & flags.0 == flags.0
-            && entry.offset(address) < host.Width
+            && entry.offset(address).checked_add(bytes).is_some_and(|end| end <= host.Width)
     })
 }
 
@@ -262,7 +268,16 @@ pub(crate) unsafe fn root_view_address(
     use windows::Win32::Foundation::E_INVALIDARG;
     // SAFETY: the caller passes a live guest `Device` (`# Safety`).
     let device = unsafe { &*device_ptr.cast::<Device>() };
-    if let Some(entry) = recorded_buffer(device, address, flags) {
+    // A root SRV or CBV is only read, so one in a GPU reservation can share a
+    // window buffer: a buffer of its own per draw made the render thread
+    // create, bind and wait for a sparse buffer each time.
+    let read_only = !flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    // A GPU reservation has no committed run to measure. A root there that is
+    // only read is mapped as far past its address as one in committed memory,
+    // within its reservation: a buffer that ended sooner let a shader read
+    // past its end, and lose the device where nothing was mapped after it.
+    let reserved = if read_only && address != 0 { super::super::gpu_reach(address, ROOT_VIEW_REACH).max(1) } else { 1 };
+    if let Some(entry) = recorded_buffer(device, address, reserved, flags) {
         // SAFETY: the resource is live; the call only reads its GPU address.
         let host = unsafe { entry.native.GetGPUVirtualAddress() } + entry.offset(address);
         device.state.command_imports.lock().unwrap_or_else(|e| e.into_inner()).keep(&entry);
@@ -272,12 +287,8 @@ pub(crate) unsafe fn root_view_address(
     let window = (address != 0).then(|| committed_run(address, limit)).flatten().and_then(|(allocation, end)| {
         root_view_window(address, allocation, end, |start| committed_run(start, limit).map(|(_, end)| end))
     });
-    // A root SRV or CBV is only read, so one in a GPU reservation can share a
-    // window buffer: a buffer of its own per draw made the render thread
-    // create, bind and wait for a sparse buffer each time.
-    let read_only = !flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
     let Some((start, span)) = window else {
-        return imported(device, address, 1, flags, read_only);
+        return imported(device, address, reserved, flags, read_only);
     };
     let reach = ROOT_VIEW_REACH.min(start + span - address);
     let entry = match covering_buffer(device, address, reach, 1, flags) {
