@@ -21,7 +21,7 @@ from .vkd3d_cache import merge_pipeline_cache
 
 # The Proton distribution used when none is selected. Its dxil-spirv converts
 # large translated shaders in seconds, where older releases take minutes.
-PINNED_PROTON = "GE-Proton11-15"
+PINNED_PROTON = "GE-Proton11-17"
 
 
 # Titles that are only ever launched without network access. ProjectScarlett's

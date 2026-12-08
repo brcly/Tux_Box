@@ -15,7 +15,7 @@ export UMU_RUNTIME_UPDATE="${UMU_RUNTIME_UPDATE:-0}"
 
 # Must match PINNED_PROTON in project_tuxbox/host.py, otherwise verify would
 # look for a different installation directory.
-proton="${PROTON_NAME:-GE-Proton11-15}"
+proton="${PROTON_NAME:-GE-Proton11-17}"
 tools="${HOME}/.local/share/Steam/compatibilitytools.d"
 proton_path="${tools}/${proton}-x86_64"
 runtime="${HOME}/.local/share/umu/steamrt4"

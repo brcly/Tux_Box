@@ -29,9 +29,9 @@
       # nixpkgs' proton-ge-bin follows its own release schedule, so pin the
       # upstream release archive here and keep both versions in sync.
       proton-ge = pkgs.fetchzip {
-        name = "GE-Proton11-15";
-        url = "https://github.com/GloriousEggroll/proton-ge-custom/releases/download/GE-Proton11-15/GE-Proton11-15-x86_64.tar.gz";
-        hash = "sha256-JB9T6eHdrsDPg91IoAdQ9OHpRzGLRj/rSwBkUOF5miw=";
+        name = "GE-Proton11-17";
+        url = "https://github.com/GloriousEggroll/proton-ge-custom/releases/download/GE-Proton11-17/GE-Proton11-17-x86_64.tar.gz";
+        hash = "sha256-dZQ1aV2tC5OD0Z/6HrctckTeWTXYP1h3fPy2Hhj1IzE=";
       };
 
       # Microsoft's Linux DXC release instead of nixpkgs' directx-shader-compiler,
