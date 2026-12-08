@@ -6,12 +6,14 @@ pub(in crate::hlsl) fn clamped_product24(ins: &Insn) -> bool {
         && (ins.aux.imm != 0 || ins.aux.sdwa.is_some_and(|ext| ext & (1 << 13) != 0))
 }
 
-/// Prove the non-returning 2D, DMASK=3 UMAX encoding and return its X/Y VGPRs.
-/// NSA accepts one extension word with zero unused bytes; A16/D16 stay rejected.
+/// Prove the 2D, DMASK=3 UMAX encoding, returning (GLC) or not, and return its
+/// X/Y VGPRs. NSA accepts one extension word with zero unused bytes; A16/D16 stay rejected.
 pub(in crate::hlsl) fn wide_atomic_coordinates(ins: &Insn) -> Result<[u8; 2], String> {
     let nsa = match ins.raw.as_slice() {
-        [0xf05c1308, flags] if flags & 0xc000_0000 == 0 => false,
-        [0xf05c130a, flags, coordinates] if flags & 0xc000_0000 == 0 && coordinates & 0xffff_ff00 == 0 => true,
+        [0xf05c1308 | 0xf05c3308, flags] if flags & 0xc000_0000 == 0 => false,
+        [0xf05c130a | 0xf05c330a, flags, coordinates] if flags & 0xc000_0000 == 0 && coordinates & 0xffff_ff00 == 0 => {
+            true
+        }
         _ => return Err("unsupported 64-bit image access flags".into()),
     };
     if ins.enc != Enc::Mimg

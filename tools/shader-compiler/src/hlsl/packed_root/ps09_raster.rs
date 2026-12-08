@@ -157,6 +157,11 @@ pub(in crate::hlsl) fn emit_wide_image(em: &mut Emitter<'_>, ins: &Insn, image: 
     if ins.mnemonic == "image_load" {
         em.line(&format!("uint64_t val{temp} = {image}[{uv}];"));
         em.line(&format!("v{d} = (uint)val{temp}; v{} = (uint)(val{temp} >> 32);", d1));
+    } else if ins.raw[0] & 1 << 13 != 0 {
+        // GLC returns the texel's previous value in the data registers.
+        em.line(&format!("uint64_t old{temp};"));
+        em.line(&format!("InterlockedMax({image}[{uv}], (uint64_t(v{d1}) << 32) | v{d}, old{temp});"));
+        em.line(&format!("v{d} = (uint)old{temp}; v{d1} = (uint)(old{temp} >> 32);"));
     } else {
         em.line(&format!("InterlockedMax({image}[{uv}], (uint64_t(v{}) << 32) | v{d});", d1));
     }

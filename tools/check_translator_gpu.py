@@ -152,6 +152,9 @@ CHECKS = {
     "wide-read": Check("check_wide_atomic",
                        capture=("a_two_word_read_beside_the_atomics_reads_the_wide_texel", "--body"),
                        extra=("--read",)),
+    "wide-returning": Check("check_wide_atomic",
+                            capture=("a_returning_atomic_gives_back_the_previous_texel", "--body"),
+                            extra=("--returning",)),
 }
 CARGO = ["--release", "--locked", "--target", TARGET, "--manifest-path", str(MANIFEST),
          "--target-dir", str(ROOT / "build/shader-compiler")]

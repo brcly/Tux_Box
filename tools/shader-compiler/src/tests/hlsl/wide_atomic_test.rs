@@ -122,10 +122,9 @@ fn verified_nsa_atomic_uses_the_encoded_second_coordinate() {
 }
 
 #[test]
-/// Refuse returning, packed, differently shaped, and nonzero-padded NSA encodings.
+/// Refuse packed, differently shaped, and nonzero-padded NSA encodings.
 fn unverified_nsa_atomic_forms_stay_rejected() {
     for (word, bits) in [
-        (0, 1 << 13), // GLC returns the previous value.
         (1, 1 << 30), // A16 changes coordinates.
         (1, 1 << 31), // D16 changes data width.
         (0, 1 << 8),  // DMASK=2.
@@ -240,4 +239,28 @@ fn a_two_word_read_beside_the_atomics_reads_the_wide_texel() {
     let mut em = bind(&ex);
     em.res.insert(at, vec![Res::Uav(0, 1)]);
     assert!(em.resolve_wide_image_atomics().is_err());
+}
+
+#[test]
+/// With GLC the maximum returns the texel's previous value in the data
+/// registers, low word first. ProjectScarlett's PS 5899034c compares the
+/// returned depth word with its own to learn whether its write won.
+fn a_returning_atomic_gives_back_the_previous_texel() {
+    for (ex, y) in [(fixture(), 2), (nsa_fixture(), 5)] {
+        let mut ex = ex;
+        ex.isa[1] |= 0x20; // GLC, bit 13 of the first word.
+        ex.isa_data = ex.isa.clone();
+        let mut em = bind(&ex);
+        em.resolve_wide_image_atomics().unwrap();
+        assert!(em.wide_visibility_uavs.contains(&0));
+        let op = em.insns[0].clone();
+        em.emit_mimg(0, &op).unwrap();
+        let max = format!("InterlockedMax(uav0[uint2(v1, v{y})], (uint64_t(v4) << 32) | v3, old0);");
+        assert!(em.body.contains(&max), "{}", em.body);
+        assert!(em.body.contains("v3 = (uint)old0; v4 = (uint)(old0 >> 32);"), "{}", em.body);
+        if y == 2 {
+            // `tools/check_wide_atomic.py --returning` runs this on the GPU.
+            println!("BEGIN_ATOMIC\n{}\nEND_ATOMIC", em.body);
+        }
+    }
 }
