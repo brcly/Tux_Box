@@ -72,7 +72,8 @@ fn guest_barrier_orders_an_in_place_uav_access_across_the_group() {
     for (input, output, expected) in [
         (Res::Buf(0, true), Res::Buf(0, true), "AllMemoryBarrierWithGroupSync"),
         (Res::Buf(0, false), Res::Buf(0, true), "GroupMemoryBarrierWithGroupSync"),
-        (Res::Buf(0, true), Res::Buf(1, true), "GroupMemoryBarrierWithGroupSync"),
+        // Two UAV registers may view one buffer (`two_uav_registers_may_view_one_buffer`).
+        (Res::Buf(0, true), Res::Buf(1, true), "AllMemoryBarrierWithGroupSync"),
     ] {
         let ops = disassemble(&ex.isa);
         let mut em = Emitter::new(&ex, ops.clone());
