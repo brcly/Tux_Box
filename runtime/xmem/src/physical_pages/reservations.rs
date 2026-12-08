@@ -9,7 +9,10 @@ pub(super) struct Aperture {
     pub(super) is_cpu: bool,
     pub(super) clustered: bool,
     pub(super) read_only: bool,
-    gpu_id: u64,
+    /// The title's CPU may read and write the pages mapped here: a
+    /// mappable reservation (XMEM_MAPPABLE), graphics or not.
+    pub(super) cpu_access: bool,
+    pub(super) gpu_id: u64,
 }
 
 /// A new reservation supersedes any old XMem apertures at the same address.
@@ -48,7 +51,8 @@ pub(crate) fn record_allocation(
         };
         let clustered = allocation_type & 0x2040_0000 == 0x2000_0000;
         let read_only = protect & 0xff == windows_sys::Win32::System::Memory::PAGE_READONLY;
-        pool.aperture_kinds.insert(base, Aperture { end, is_cpu, clustered, read_only, gpu_id });
+        let cpu_access = is_cpu || profile & 0x20 != 0;
+        pool.aperture_kinds.insert(base, Aperture { end, is_cpu, clustered, read_only, cpu_access, gpu_id });
     }
     drop(pool);
     if let Some(callback) = reset_callback() {
@@ -124,6 +128,36 @@ pub(super) fn verified(
             _ => {}
         }
     }
+}
+
+/// `1` when a page in `address..address+bytes` shows physical memory that
+/// the title's CPU can also reach: some address showing it lies in a
+/// mappable reservation, or outside every XMem reservation. A GPU write to
+/// such memory must reach it before the CPU reads it. `0` otherwise,
+/// including for pages XMem has not mapped.
+#[unsafe(export_name = "TuxBoxHasCpuView")]
+pub extern "system" fn has_cpu_view_export(address: u64, bytes: u64) -> i32 {
+    let (Ok(at), Ok(bytes)) = (usize::try_from(address), usize::try_from(bytes)) else { return 1 };
+    let Some(end) = at.checked_add(bytes) else { return 1 };
+    let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    i32::from(has_cpu_view(&pool, at, end))
+}
+
+pub(super) fn has_cpu_view(pool: &super::Pool, at: usize, end: usize) -> bool {
+    (at & !(PAGE - 1)..end)
+        .step_by(PAGE)
+        .filter_map(|page| pool.mappings.get(&page))
+        .any(|&token| pool.views_of(token).iter().any(|&view| cpu_reachable(pool, view)))
+}
+
+/// Whether the title's CPU can reach `view`: it lies outside every recorded
+/// reservation or in a mappable one. Only the pool is asked, not the system.
+pub(super) fn cpu_reachable(pool: &super::Pool, view: usize) -> bool {
+    pool.aperture_kinds
+        .range(..=view)
+        .next_back()
+        .filter(|(_, kind)| view < kind.end)
+        .is_none_or(|(_, kind)| kind.cpu_access)
 }
 
 type Reset = extern "system" fn(u64, u64);

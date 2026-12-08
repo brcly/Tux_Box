@@ -42,6 +42,9 @@ EXPORTS
     TuxBoxAcquirePhysicalBackingRuns PRIVATE
     TuxBoxClassifyPhysicalRange PRIVATE
     TuxBoxCopyPageMappings PRIVATE
+    TuxBoxCpuGuardCounts PRIVATE
+    TuxBoxGuardCpuViews PRIVATE
+    TuxBoxHasCpuView PRIVATE
     TuxBoxIsPhysicalBacked PRIVATE
     TuxBoxNotePhysicalWrite PRIVATE
     TuxBoxPrepareKernelWrite PRIVATE
@@ -54,6 +57,7 @@ EXPORTS
     TuxBoxScanPhysicalWrites PRIVATE
     TuxBoxSetBackingInvalidationCallback PRIVATE
     TuxBoxSetGpuMappingResetCallback PRIVATE
+    TuxBoxUnguardCpuViews PRIVATE
     TuxBoxUnwatchPhysicalRange PRIVATE
     TuxBoxValidatePinnedPageMappings PRIVATE
     TuxBoxWatchHeldPages PRIVATE

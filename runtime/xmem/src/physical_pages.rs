@@ -22,6 +22,7 @@ mod allocation;
 mod backing;
 mod classes;
 mod copy_mappings;
+mod cpu_guard;
 mod private_alias_veh;
 mod private_views;
 mod reservations;
