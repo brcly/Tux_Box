@@ -85,7 +85,7 @@ fn split_loop_latches_keep_their_exact_destinations() {
             words.push(0xbf810000);
             let original = decode(&words);
             let exit = target(&original, &original[1]).unwrap();
-            let mut result = original.clone();
+            let mut result = original;
             normalize_latches(&mut result);
             assert_eq!(result[1].op, inverse);
             assert_eq!(target(&result, &result[1]), Some(0));

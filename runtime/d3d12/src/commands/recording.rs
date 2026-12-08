@@ -355,11 +355,29 @@ pub(super) struct AliasSegment {
     pub(super) before_wait: usize,
 }
 
+/// Keep one entry per texture in first-seen order. `track_texture` pushes
+/// without scanning, so this runs once per phase instead of per insertion.
+fn dedup_first_seen(textures: &mut Vec<Arc<Texture>>) {
+    if textures.len() < 2 {
+        return;
+    }
+    let mut seen = std::collections::HashSet::new();
+    textures.retain(|texture| seen.insert(Arc::as_ptr(texture)));
+}
+
 impl Recording {
+    /// Cloned into a phase for the batch being built. The recording retains
+    /// its working set so a replay of the same list builds the same phase
+    /// again, and dedup happens here (the O(n^2) scan is what `track_texture`
+    /// deliberately avoids at insertion time).
     pub(super) fn tail_phase(&self) -> placement::Phase {
+        let mut reads = self.placed_reads.clone();
+        let mut writes = self.placed_writes.clone();
+        dedup_first_seen(&mut reads);
+        dedup_first_seen(&mut writes);
         placement::Phase {
-            reads: self.placed_reads.clone(),
-            writes: self.placed_writes.clone(),
+            reads,
+            writes,
             heaps: self.sampled_heaps.clone(),
             read_heaps: self.read_heaps.clone(),
             fed_heaps: self.fed_heaps.clone(),
@@ -519,11 +537,11 @@ impl Recording {
         Ok((closed, self.allocator.clone()))
     }
 
+    /// Push the texture the batch's accesses name. Dedup happens at phase
+    /// build time (`tail_phase`), so this is O(1) per insertion.
     pub(super) fn track_texture(accesses: &mut Vec<Arc<Texture>>, texture: &Arc<Texture>) -> Result<(), HRESULT> {
-        if !accesses.iter().any(|known| Arc::ptr_eq(known, texture)) {
-            accesses.try_reserve(1).map_err(|_| E_OUTOFMEMORY)?;
-            accesses.push(Arc::clone(texture));
-        }
+        accesses.try_reserve(1).map_err(|_| E_OUTOFMEMORY)?;
+        accesses.push(Arc::clone(texture));
         Ok(())
     }
 
