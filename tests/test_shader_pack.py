@@ -139,7 +139,7 @@ class ScarlettPreparationOptions(unittest.TestCase):
             exe.with_name("shaders.rpf").write_bytes(record("CS_A", shader("a")) + record("PS_B", shader("b")))
             requests = root / "requests"
             requests.mkdir()
-            host = SimpleNamespace(env={"WINEPREFIX": str(root), **env})
+            host = SimpleNamespace(env={"WINEPREFIX": str(root), **env}, version="GE-Proton11-15")
             with patch("project_tuxbox.scarlett_prep.scarlett_requests", return_value=requests), \
                     patch("project_tuxbox.scarlett_prep.snapshot_compiler_cache", return_value=(None, None)), \
                     patch("project_tuxbox.scarlett_prep.desktop_progress", return_value=nullcontext(None)), \

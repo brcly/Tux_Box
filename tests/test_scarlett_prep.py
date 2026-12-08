@@ -40,7 +40,7 @@ class ScarlettPreparation(unittest.TestCase):
                 raise ValueError("invalid digest")
 
             stderr = io.StringIO()
-            host = SimpleNamespace(env={"WINEPREFIX": str(root), "TUXBOX_PERSISTENT_DXC": "0"})
+            host = SimpleNamespace(env={"WINEPREFIX": str(root), "TUXBOX_PERSISTENT_DXC": "0"}, version="GE-Proton11-15")
             with patch("project_tuxbox.scarlett_prep.scarlett_requests", return_value=requests), \
                     patch("project_tuxbox.scarlett_prep.snapshot_compiler_cache", return_value=(None, None)), \
                     patch("project_tuxbox.scarlett_prep.desktop_progress", return_value=nullcontext(None)), \
@@ -98,7 +98,7 @@ class ScarlettPreparation(unittest.TestCase):
                 raise ShaderRefused("xshader failed (65): unverified mesh shader bindings", cached=False)
 
             stderr = io.StringIO()
-            host = SimpleNamespace(env={"WINEPREFIX": str(root), "TUXBOX_PERSISTENT_DXC": "0"})
+            host = SimpleNamespace(env={"WINEPREFIX": str(root), "TUXBOX_PERSISTENT_DXC": "0"}, version="GE-Proton11-15")
             with patch("project_tuxbox.scarlett_prep.scarlett_requests", return_value=requests), \
                     patch("project_tuxbox.scarlett_prep.count_programs", return_value=25889), \
                     patch("project_tuxbox.scarlett_prep.snapshot_compiler_cache", return_value=(None, None)), \
@@ -131,7 +131,7 @@ class ScarlettPreparation(unittest.TestCase):
                 raise ShaderRefused("xshader failed (65): unverified mesh launch register", cached=False)
 
             stderr = io.StringIO()
-            host = SimpleNamespace(env={"WINEPREFIX": str(root), "TUXBOX_PERSISTENT_DXC": "0"})
+            host = SimpleNamespace(env={"WINEPREFIX": str(root), "TUXBOX_PERSISTENT_DXC": "0"}, version="GE-Proton11-15")
             with patch("project_tuxbox.scarlett_prep.scarlett_requests", return_value=requests), \
                     patch("project_tuxbox.scarlett_prep.snapshot_compiler_cache", return_value=(None, None)), \
                     patch("project_tuxbox.scarlett_prep.desktop_progress", return_value=nullcontext(None)), \
@@ -224,7 +224,7 @@ class BoundedPreparation(unittest.TestCase):
                 return True
 
             host = SimpleNamespace(env={"WINEPREFIX": str(root), "TUXBOX_PERSISTENT_DXC": "0",
-                                        "TUXBOX_SHADER_PREP_JOBS": "1"})
+                                        "TUXBOX_SHADER_PREP_JOBS": "1"}, version="GE-Proton11-15")
             with patch("project_tuxbox.scarlett_prep.scarlett_requests", return_value=requests), \
                     patch("project_tuxbox.scarlett_prep.snapshot_compiler_cache", return_value=(("x", "d", "v"), cache)), \
                     patch("project_tuxbox.scarlett_prep.desktop_progress", return_value=nullcontext(None)), \
@@ -250,7 +250,7 @@ class BoundedPreparation(unittest.TestCase):
                 self.assertEqual(mock_compile.call_count, 1)
 
                 mock_compile.reset_mock()
-                verify_host = SimpleNamespace(env={**host.env, "TUXBOX_SHADER_PREP_VERIFY": "1"})
+                verify_host = SimpleNamespace(env={**host.env, "TUXBOX_SHADER_PREP_VERIFY": "1"}, version=host.version)
                 self.assertTrue(prepare_scarlett(exe, verify_host))
                 self.assertEqual(mock_compile.call_count, 3)
 
@@ -268,7 +268,7 @@ class PreparationStamp(unittest.TestCase):
         self.provider.write_bytes(b"provider 1")
         self.translator = root / "xshader"
         self.translator.write_bytes(b"translator 1")
-        self.host = SimpleNamespace(env={"WINEPREFIX": str(root / "prefix")})
+        self.host = SimpleNamespace(env={"WINEPREFIX": str(root / "prefix")}, version="1795924817 GE-Proton11-15")
         self.compiler = patch("project_tuxbox.shader_prep.shader_compiler", return_value=self.translator)
         self.compiler.start()
 
@@ -292,6 +292,14 @@ class PreparationStamp(unittest.TestCase):
                 record_preparation(self.exe, self.host)
                 changed.write_bytes(changed.read_bytes() + b"+")
                 self.assertTrue(needs_preparation(self.exe, self.host))
+
+    def test_a_new_proton_build_needs_preparation(self):
+        # vkd3d-proton keeps no pipeline cache written by another of its builds,
+        # so the replayed pipelines are gone although the cache files remain.
+        from project_tuxbox.scarlett_prep import needs_preparation, record_preparation
+        record_preparation(self.exe, self.host)
+        self.host.version = "1796543759 GE-Proton11-17"
+        self.assertTrue(needs_preparation(self.exe, self.host))
 
     def test_a_missing_translator_leaves_the_decision_to_preparation(self):
         from project_tuxbox.scarlett_prep import needs_preparation, record_preparation

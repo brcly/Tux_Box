@@ -766,7 +766,8 @@ class RuntimeShaderLinks(unittest.TestCase):
         title.write_bytes(b"one title build")
         title.with_name("shaders.rpf").touch()
         title.with_name("d3d12_xs.dll").touch()
-        host = SimpleNamespace(backend="proton", env={"WINEPREFIX": str(directory), "TUXBOX_SHADER_PREP_UI": "0"})
+        host = SimpleNamespace(backend="proton", env={"WINEPREFIX": str(directory), "TUXBOX_SHADER_PREP_UI": "0"},
+                               version="GE-Proton11-15")
         archive = scarlett_requests(title, directory / SOURCE_CACHE.parent)
         archive.mkdir(parents=True)
         key, source = self.request(portable_program(0, b"r0.z"))

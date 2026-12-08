@@ -40,19 +40,21 @@ PREP_MANIFEST = ".prep-verified.json"
 PREP_STAMP = ".prep-stamp.json"
 
 
-def _preparation_inputs(executable):
-    """The translator and provider a preparation's output belongs to.
+def _preparation_inputs(executable, host):
+    """The translator, provider and Proton build a preparation's output belongs to.
 
     A new translator emits new programs and a new provider can ask for others,
     and either leaves the driver to compile them during play, where a cold run
-    has run out of memory. New requests the title records are not counted: the
-    runtime translates them, and replaying every record again would cost every
-    launch minutes.
+    has run out of memory. A new Proton does the same: vkd3d-proton keeps no
+    pipeline cache written by another of its builds. New requests the title
+    records are not counted: the runtime translates them, and replaying every
+    record again would cost every launch minutes.
     """
     from . import shader_prep
 
     return {"translator": digest(shader_prep.shader_compiler()),
-            "provider": digest(executable.with_name("d3d12_xs.dll"))}
+            "provider": digest(executable.with_name("d3d12_xs.dll")),
+            "backend": host.version}
 
 
 def _stamp_path(host):
@@ -75,13 +77,13 @@ def needs_preparation(executable, host):
     """Whether a launch should prepare first.
 
     It should when the prefix was never prepared, was prepared for another
-    translator or provider, or its driver cache has since lost most of what it
-    held (cleared, or dropped by the driver), which takes the replayed pipelines
-    with it.
+    translator, provider or Proton build, or its driver cache has since lost
+    most of what it held (cleared, or dropped by the driver), which takes the
+    replayed pipelines with it.
     """
     try:
         saved = json.loads(_stamp_path(host).read_text())
-        inputs = _preparation_inputs(executable)
+        inputs = _preparation_inputs(executable, host)
         if any(saved.get(key) != value for key, value in inputs.items()):
             return True
         return driver_cache_bytes(host) < saved.get("driver_cache_bytes", 0) // 2
@@ -93,7 +95,7 @@ def record_preparation(executable, host):
     """Remember what this complete preparation was built for, and what it left in the cache."""
     path = _stamp_path(host)
     path.parent.mkdir(parents=True, exist_ok=True)
-    stamp = {**_preparation_inputs(executable), "driver_cache_bytes": driver_cache_bytes(host)}
+    stamp = {**_preparation_inputs(executable, host), "driver_cache_bytes": driver_cache_bytes(host)}
     path.write_text(json.dumps(stamp, sort_keys=True))
 
 

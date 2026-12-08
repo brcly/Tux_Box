@@ -86,10 +86,10 @@ def run_game(args, exe, host, package_dir, profile=None):
             host.env["TUXBOX_TITLE_MEMORY_PROFILE"] = title_memory_profile(
                 package_dir, series_s=profile == PROFILES["series-s"])
             # Project Scarlett's recorded archive blocks launch for many minutes, so
-            # a launch prepares it only when the translator or provider changed
-            # since the last complete preparation. Without that, a cold run made
-            # the driver compile thousands of pipelines during play and ran out of
-            # memory. The runtime worker still compiles new requests.
+            # a launch prepares it only when the translator, provider or Proton
+            # build changed since the last complete preparation. Without that, a
+            # cold run made the driver compile thousands of pipelines during play
+            # and ran out of memory. The runtime worker still compiles new requests.
             scarlett = exe.name.casefold() == "game_scarlett_master.exe"
             automatic = (not args.no_shader_prep and os.environ.get("TUXBOX_SHADER_PREP") != "0"
                          and "-nullrhi" not in (arg.lower() for arg in args.arguments)
