@@ -249,3 +249,17 @@ pub(super) fn redirect(
     formats.NumRenderTargets += 1;
     Ok(Some((slot, code)))
 }
+
+// The retail builder at RVA 0x57572f0 repeats depth/stencil masks and per-face
+// enables at the end of the stream. Dropping that record preserves state only
+// when it agrees with DEPTH_STENCIL1 and all extra state fields are inactive.
+/// # Safety
+///
+/// `payload` must point to 18 readable bytes.
+pub(super) unsafe fn equivalent_stencil(payload: *const u8, depth: &D3D12_DEPTH_STENCIL_DESC1) -> bool {
+    let enabled = u8::from(depth.StencilEnable.as_bool());
+    let mut expected = [0; 18];
+    expected[12..18].copy_from_slice(&[depth.StencilReadMask, depth.StencilWriteMask, 0, 0, enabled, enabled]);
+    // SAFETY: the caller guarantees 18 readable bytes at `payload` (`# Safety`); the read is unaligned.
+    unsafe { payload.cast::<[u8; 18]>().read_unaligned() == expected }
+}

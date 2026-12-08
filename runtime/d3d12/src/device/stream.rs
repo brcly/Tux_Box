@@ -52,20 +52,6 @@ pub(super) fn layout(tag: i32) -> Option<(usize, usize)> {
     })
 }
 
-// The retail builder at RVA 0x57572f0 repeats depth/stencil masks and per-face
-// enables at the end of the stream. Dropping that record preserves state only
-// when it agrees with DEPTH_STENCIL1 and all extra state fields are inactive.
-/// # Safety
-///
-/// `payload` must point to 18 readable bytes.
-unsafe fn equivalent_stencil(payload: *const u8, depth: &D3D12_DEPTH_STENCIL_DESC1) -> bool {
-    let enabled = u8::from(depth.StencilEnable.as_bool());
-    let mut expected = [0; 18];
-    expected[12..18].copy_from_slice(&[depth.StencilReadMask, depth.StencilWriteMask, 0, 0, enabled, enabled]);
-    // SAFETY: the caller guarantees 18 readable bytes at `payload` (`# Safety`); the read is unaligned.
-    unsafe { payload.cast::<[u8; 18]>().read_unaligned() == expected }
-}
-
 fn stream_label(original: &[Option<(&[u8], Option<usize>)>; 8]) -> String {
     const NAMES: [&str; 8] = ["VS", "PS", "DS", "HS", "GS", "CS", "AS", "MS"];
     let mut label = String::new();
@@ -252,7 +238,7 @@ pub(super) unsafe fn create(
                 let depth = unsafe { depth.as_ref() }.ok_or(E_NOTIMPL)?;
                 // SAFETY: `payload` is the STENCIL_X record's payload inside `storage`; its layout leaves 24
                 // bytes, more than the 18 `equivalent_stencil` reads.
-                if at + bytes != size || !unsafe { equivalent_stencil(payload, depth) } {
+                if at + bytes != size || !unsafe { stencil::equivalent_stencil(payload, depth) } {
                     return Err(E_NOTIMPL.into());
                 }
                 size = at;
@@ -681,6 +667,8 @@ pub(super) unsafe fn create(
         }
         pipeline.stencil_slot = Some(slot);
     }
+    // SAFETY: `blend` and `formats` are null or their distinct records inside `storage`.
+    super::format::host_stream_blend(unsafe { blend.as_mut() }, unsafe { formats.as_ref() });
     let pixel_bytecode = || {
         fields[1]
             // SAFETY: `fields` point at shader fields inside the live `storage`.

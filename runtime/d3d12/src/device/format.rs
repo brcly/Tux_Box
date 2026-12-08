@@ -170,6 +170,18 @@ pub(super) fn host_blend(blend: &D3D12_BLEND_DESC, formats: &[DXGI_FORMAT]) -> O
     Some(host)
 }
 
+/// `host_blend` for a pipeline stream, whose blend and target records are
+/// each optional: without one there is nothing to blend into an integer target.
+pub(super) fn host_stream_blend(blend: Option<&mut D3D12_BLEND_DESC>, formats: Option<&D3D12_RT_FORMAT_ARRAY>) {
+    let (Some(blend), Some(formats)) = (blend, formats) else {
+        return;
+    };
+    let count = (formats.NumRenderTargets as usize).min(8);
+    if let Some(host) = host_blend(blend, &formats.RTFormats[..count]) {
+        *blend = host;
+    }
+}
+
 #[cfg(test)]
 #[path = "../tests/device/format.rs"]
 mod tests;
