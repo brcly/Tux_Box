@@ -218,19 +218,48 @@ pub(super) fn section_import(device: &Device) -> SectionImport {
 /// XMem backs physical pages with sections by default. A host that cannot
 /// import a section can then be given none of them as GPU tiles, so every
 /// queue page mapping was refused there (#656). It imports private memory
-/// directly, so at the first device, before the title maps most of its
-/// memory, ask XMem to back new pages privately.
+/// directly, so at the first device on each adapter, before the title maps
+/// most of its memory, ask XMem to back new pages privately.
 pub(super) fn steer_xmem_backing(native: &windows::Win32::Graphics::Direct3D12::ID3D12Device) {
-    static ASKED: std::sync::Once = std::sync::Once::new();
-    ASKED.call_once(|| {
-        let section = overrides().section_import.unwrap_or_else(|| section_probe::run(native));
-        if needs_mirror(section) && super::heap::backing::prefer_private_backing() {
-            crate::diagnostics::log(&format!(
-                "XMem backs new physical pages with private memory: this host's section import is {}",
-                section.name()
-            ));
+    static STEERING: std::sync::Mutex<Steering> = std::sync::Mutex::new(Steering::new());
+    // SAFETY: the caller holds the native device through the call.
+    let luid = unsafe { native.GetAdapterLuid() };
+    let adapter = (luid.HighPart, luid.LowPart);
+    if !STEERING.lock().unwrap_or_else(|e| e.into_inner()).first_device(adapter) {
+        return;
+    }
+    let section = overrides().section_import.unwrap_or_else(|| section_probe::run(native));
+    if needs_mirror(section) && super::heap::backing::prefer_private_backing() {
+        STEERING.lock().unwrap_or_else(|e| e.into_inner()).asked = true;
+        crate::diagnostics::log(&format!(
+            "XMem backs new physical pages with private memory: this host's section import is {}",
+            section.name()
+        ));
+    }
+}
+
+/// Which adapters' section import has been probed for XMem. A process can
+/// create a device on the default adapter before the one that maps its pages
+/// (Lanes does on a host with two GPUs), and the two can import differently.
+pub(crate) struct Steering {
+    probed: Vec<(i32, u32)>,
+    /// XMem already backs new pages privately, which serves every adapter.
+    asked: bool,
+}
+
+impl Steering {
+    pub(crate) const fn new() -> Self {
+        Self { probed: Vec::new(), asked: false }
+    }
+
+    /// Whether a device on `adapter`, by its LUID, still has to be probed.
+    pub(crate) fn first_device(&mut self, adapter: (i32, u32)) -> bool {
+        if self.asked || self.probed.contains(&adapter) {
+            return false;
         }
-    });
+        self.probed.push(adapter);
+        true
+    }
 }
 
 /// Whether an import of game memory leaves the OS write watch on it alone, so
