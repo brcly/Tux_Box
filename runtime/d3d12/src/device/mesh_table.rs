@@ -193,10 +193,12 @@ pub(super) fn reflected(
     }
     // The pixel stage is translated against the guest root, so it can read any
     // register of a pixel-visible table, not only the ones its guest resource
-    // list names. Mirror every pixel-visible table the mesh layout rewrote.
+    // list names. Mirror every pixel-visible parameter the mesh layout rewrote:
+    // the translation names a root constant or descriptor by the root's
+    // register too, whatever register the program's own records give it. A
+    // draw binds each copy with the title's table, constants or descriptor.
     if pixel.is_some() {
         for (index, param) in root.params.iter().enumerate() {
-            let RootParamKind::Table(ranges) = &param.kind else { continue };
             if !layout.replacements.contains_key(&index)
                 || !matches!(param.visibility, 0 | 5)
                 || mirrored.contains(&index)
@@ -204,6 +206,7 @@ pub(super) fn reflected(
                 continue;
             }
             mirrored.push(index);
+            let RootParamKind::Table(ranges) = &param.kind else { continue };
             let target = root.params.len() + mirrored.len() - 1;
             if lengths.len() <= target {
                 lengths.resize(target + 1, 0);
@@ -363,9 +366,6 @@ pub(super) fn reflected(
         let mut mirrors = Vec::new();
         for &guest in &mirrored {
             let mut copy = originals[guest];
-            if copy.ParameterType != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE {
-                return Err(E_NOTIMPL.into());
-            }
             copy.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
             if let Some(table) = pixel_table(guest) {
                 copy.Anonymous.DescriptorTable = table;
@@ -539,8 +539,10 @@ fn pixel_mirror_accesses(root: &RootSig, mirrors: &[(u32, u32)], resources: &[[u
         if !matches!(param.visibility, 0 | 5) {
             return None;
         }
+        // A copy of a root constant or descriptor holds no table records, so
+        // there is nothing to refine and the table mirrors are refined still.
         let RootParamKind::Table(ranges) = &param.kind else {
-            return None;
+            continue;
         };
         // Validate even an unused mirror before treating it as resource-free.
         let mut next = 0u32;
@@ -648,20 +650,7 @@ fn collect_pixel_accesses(
                         }
                     }
                 }
-                RootParamKind::Descriptor { kind: descriptor, register, space: owner }
-                    if rewritten
-                        && *descriptor == 3
-                        && kind == 0
-                        && *owner == space
-                        && (low..=high).contains(register) =>
-                {
-                    return Err(E_NOTIMPL.into());
-                }
-                RootParamKind::Constants { register, space: owner, .. }
-                    if rewritten && kind == 2 && *owner == space && (low..=high).contains(register) =>
-                {
-                    return Err(E_NOTIMPL.into());
-                }
+                // A rewritten root constant or descriptor has a pixel copy too.
                 RootParamKind::Constants { .. } | RootParamKind::Descriptor { .. } => {}
             }
         }

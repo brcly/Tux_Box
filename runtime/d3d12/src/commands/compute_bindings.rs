@@ -591,6 +591,12 @@ impl Bindings {
                     {
                         list.SetGraphicsRootDescriptorTable(host, base);
                     }
+                    for (&(_, offset), &value) in self.graphics_constants.range((guest, 0)..=(guest, u32::MAX)) {
+                        list.SetGraphicsRoot32BitConstant(host, value, offset);
+                    }
+                    if let Some(view) = self.graphics_buffers.get(&guest) {
+                        view.apply::<false>(list, host);
+                    }
                 }
                 if let Some((slot, address)) = bitmap {
                     list.SetGraphicsRootUnorderedAccessView(slot, address);

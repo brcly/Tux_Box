@@ -83,9 +83,19 @@ fn invalid_mirror_parameters_do_not_look_resource_free() {
     assert!(pixel_mirror_accesses(&root, &[(1, 1)], &[]).is_none());
     root.params[0].visibility = 7;
     assert!(pixel_mirror_accesses(&root, &[(0, 1)], &[]).is_none());
-    root.params[0].visibility = 0;
-    root.params[0].kind = RootParamKind::Descriptor { kind: 3, register: 0, space: 1 };
-    assert!(pixel_mirror_accesses(&root, &[(0, 1)], &[]).is_none());
+}
+
+#[test]
+fn copies_of_root_constants_and_descriptors_leave_the_table_mirrors_refined() {
+    // A mesh table also gives the pixel stage copies of the root constants and
+    // descriptors it moves. They hold no table records, so a resource-free
+    // pixel stage still consumes none of the table mirror's, whose holes may
+    // hold anything (Lanes `mesh-descriptor-empty`).
+    let mut root = mirror(vec![range(0, 0, 1, 9, 0)]);
+    root.params.push(RootParam { visibility: 5, kind: RootParamKind::Constants { register: 500, space: 0, num32: 1 } });
+    root.params.push(RootParam { visibility: 5, kind: RootParamKind::Descriptor { kind: 3, register: 0, space: 1 } });
+    assert_eq!(pixel_mirror_accesses(&root, &[(1, 2), (0, 1), (2, 3)], &[]), Some(vec![(0, Vec::new())]));
+    assert_eq!(pixel_mirror_accesses(&root, &[(0, 1), (1, 2)], &[[4, 1, 8, 8]]), Some(vec![(0, vec![(0, 8..9)])]));
 }
 
 #[test]
@@ -112,10 +122,16 @@ fn duplicate_resource_rows_do_not_duplicate_materialization() {
 /// A container holding one console mesh program, which reads a structured
 /// buffer at t7 in space 1 from slot 2 of the table in root parameter 0.
 fn console_mesh() -> Vec<u8> {
+    console_mesh_reading([3, 16, 1, 7, 0x009], [0x300, 16, 7, 64, 0x00904], [5, 1, 7, 7])
+}
+
+/// A container holding one console mesh program with one user-data row, one
+/// used-resource row and the PSV resource row that names what it reads.
+fn console_mesh_reading(user: [u32; 5], used: [u32; 5], resource: [u32; 4]) -> Vec<u8> {
     let words = |words: &[u32]| words.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<u8>>();
     let mut program = vec![0u8; 0x100];
     program[..8].copy_from_slice(b"FSSM\x01\x01\0\0");
-    for (field, count, row) in [(0xe8, 0xf8, [3u32, 16, 1, 7, 0x009]), (0xf0, 0xfc, [0x300, 16, 7, 64, 0x00904])] {
+    for (field, count, row) in [(0xe8, 0xf8, user), (0xf0, 0xfc, used)] {
         let offset = (program.len() - 16) as u64;
         program[field..field + 8].copy_from_slice(&offset.to_le_bytes());
         program[count..count + 4].copy_from_slice(&1u32.to_le_bytes());
@@ -145,7 +161,8 @@ fn console_mesh() -> Vec<u8> {
     dxil.extend(words(&[1, 36, 13, 48, section.len() as u32]));
     dxil.extend(section);
     dxil.resize(dxil.len().next_multiple_of(4), 0);
-    let psv = words(&[0, 1, 16, 5, 1, 7, 7]);
+    let mut psv = words(&[0, 1, 16]);
+    psv.extend(words(&resource));
     let mut bytes = b"DXBC".to_vec();
     bytes.extend([0u8; 16]);
     let total = 40 + 8 + dxil.len() + 8 + psv.len();
@@ -267,5 +284,90 @@ fn a_table_whose_root_indexes_the_heap_directly_has_the_index_map() {
             assert!(strided.heap_strides > strided.index_map.map(|map| map.slot));
         }
         assert!(plain.index_map.is_none());
+    }
+}
+
+/// A container with only a PSV0 part, naming `resources`.
+fn psv_only(resources: &[[u32; 4]]) -> Vec<u8> {
+    let words = |words: &[u32]| words.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<u8>>();
+    let mut psv = words(&[0, resources.len() as u32, 16]);
+    psv.extend(resources.iter().flat_map(|row| words(row)));
+    let mut bytes = b"DXBC".to_vec();
+    bytes.extend([0u8; 16]);
+    bytes.extend(words(&[1, (36 + 8 + psv.len()) as u32, 1, 36]));
+    bytes.extend(b"PSV0");
+    bytes.extend((psv.len() as u32).to_le_bytes());
+    bytes.extend(psv);
+    bytes
+}
+
+/// The pixel program of a mesh pipeline is translated against the title's
+/// root, so it names a root constant or descriptor by the register that root
+/// declares. A mesh program that reads the same parameter at another register
+/// gets it mesh-only, at its own register; the pixel stage then needs a copy
+/// at the declared one, as a rewritten table has. ProjectScarlett's deferred
+/// mesh materials read b501 where their root declares b500, and without the
+/// copy vkd3d-proton refused each pipeline ("Failed to remap CBV 0:500").
+#[test]
+#[cfg_attr(miri, ignore = "calls D3D12CreateDevice, which Miri cannot emulate")]
+fn a_rewritten_root_parameter_keeps_a_pixel_copy_at_its_declared_register() {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    let mut device: Option<ID3D12Device> = None;
+    if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device) }.is_err() {
+        return;
+    }
+    let device = device.unwrap();
+    let constants = D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 500, RegisterSpace: 0, Num32BitValues: 2 },
+        },
+    };
+    let buffer = D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            Descriptor: D3D12_ROOT_DESCRIPTOR1 { ShaderRegister: 1, RegisterSpace: 3, ..Default::default() },
+        },
+    };
+    // The mesh program reads parameter 0 from s17 on, under its own register.
+    // Its pixel program's records name that register or the declared one.
+    let cases = [
+        (constants, [0, 0, 2, 501, 0x009], [2, 0, 501, 0, 0x00904], [2, 0, 501, 501], [2, 0, 500, 500]),
+        (buffer, [1, 0, 2, 4, 0x009], [0x100, 0, 4, 1, 0x00904], [4, 3, 4, 4], [4, 3, 1, 1]),
+    ];
+    for (parameter, user, used, resource, pixel) in
+        cases.into_iter().flat_map(|(parameter, user, used, resource, root)| {
+            [resource, root].map(|pixel| (parameter, user, used, resource, pixel))
+        })
+    {
+        let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+            Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                    NumParameters: 1,
+                    pParameters: &parameter,
+                    ..Default::default()
+                },
+            },
+        };
+        let mut blob = None;
+        unsafe { D3D12SerializeVersionedRootSignature(&desc, &mut blob, None) }.unwrap();
+        let blob = blob.unwrap();
+        let root = RootSource::new(unsafe {
+            std::slice::from_raw_parts(blob.GetBufferPointer().cast(), blob.GetBufferSize())
+        });
+        let declared = format!("{:?}", parse_rts0(root.payload()).unwrap().params[0].kind);
+        let mesh = console_mesh_reading(user, used, resource);
+        let table = reflected(&device, &root, &mesh, Some(&psv_only(&[pixel])), 0, &[], MeshRoot::Title)
+            .unwrap_or_else(|error| panic!("pixel records {pixel:?}: {error}"))
+            .expect("a reflected table");
+        let host = parse_rts0(table.layout.payload()).unwrap();
+        assert_eq!(host.params[0].visibility, 7, "the rewritten parameter is the mesh program's");
+        assert_ne!(format!("{:?}", host.params[0].kind), declared);
+        let &(copy, _) = table.mirrors.iter().find(|&&(_, guest)| guest == 0).expect("a pixel copy of parameter 0");
+        let copy = &host.params[copy as usize];
+        assert_eq!((copy.visibility, format!("{:?}", copy.kind)), (5, declared));
     }
 }
