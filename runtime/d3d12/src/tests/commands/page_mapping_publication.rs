@@ -69,3 +69,19 @@ fn new_sparse_texture_reads_published_pages_while_a_remap_is_queued() {
     assert_eq!(read(&before), [7; 4]);
     assert_eq!(read(&after), [0; 4]);
 }
+
+#[test]
+fn pending_remaps_list_the_pages_of_unpublished_bindings() {
+    let buffers = Buffers::default();
+    buffers.state.lock().unwrap().pending.extend([
+        ((4, 3 * PAGE), (1, 7)),
+        ((5, PAGE), (2, 8)),
+        // The same page under another reservation is still in flight.
+        ((9, 3 * PAGE), (1, 9)),
+    ]);
+    let remaps = buffers.pending_remaps();
+    let mut starts: Vec<u64> = remaps.iter().map(|range| range.start).collect();
+    starts.sort_unstable();
+    assert_eq!(starts, [PAGE, 3 * PAGE, 3 * PAGE]);
+    assert!(remaps.iter().all(|range| range.end - range.start == PAGE));
+}

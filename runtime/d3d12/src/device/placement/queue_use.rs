@@ -3,6 +3,7 @@
 //! A future title fence can therefore release an earlier submitted batch.
 use super::{QueueAccess, Texture, lock, queue_copies::QueuedCopies, remapped};
 use std::collections::HashSet;
+use std::ops::Range;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use windows::Win32::Foundation::{E_FAIL, E_OUTOFMEMORY, S_OK};
@@ -49,6 +50,8 @@ impl Images {
 }
 
 struct Job {
+    /// The native queue this job's images belong to, for the wedge-moment report.
+    queue: usize,
     fence: ID3D12Fence,
     images: Vec<usize>,
     /// Whether this job copies anything. A batch whose reads are all fresh may
@@ -101,11 +104,25 @@ impl Worker {
                     result
                 };
                 for job in jobs {
+                    super::worker_report::note_copy(
+                        job.queue,
+                        super::worker_report::CopyPhase::Waiting,
+                        job.hold,
+                        &job.fence,
+                        &job.images,
+                    );
                     let done = images.at_head(
                         &job.images,
                         job.hold,
                         || wait(&waiter, &job.fence, 1),
                         || {
+                            super::worker_report::note_copy(
+                                job.queue,
+                                super::worker_report::CopyPhase::Holding,
+                                job.hold,
+                                &job.fence,
+                                &job.images,
+                            );
                             // SAFETY: this private fence releases only this recording on its native queue.
                             let _ = remember(unsafe { job.fence.Signal(2).or_else(|_| job.fence.Signal(2)) });
                             wait(&waiter, &job.fence, 3)?;
@@ -115,6 +132,7 @@ impl Worker {
                             Ok(())
                         },
                     );
+                    super::worker_report::clear_copy(job.queue);
                     if remember(done).is_ok() {
                         // SAFETY: later title signals must observe the CPU cache invalidation above.
                         let _ = remember(unsafe { job.fence.Signal(4).or_else(|_| job.fence.Signal(4)) });
@@ -158,7 +176,7 @@ impl Batch {
         access: &QueueAccess,
         memory: &super::PlacementMemory,
         phases: &[Batch],
-        may_skip: bool,
+        pending_remaps: impl Fn() -> Vec<Range<u64>>,
         execute: impl FnOnce(&[super::Handoff], super::AroundWait<'_>) -> Result<()>,
     ) -> Result<()> {
         if self.reads.is_empty() {
@@ -169,21 +187,22 @@ impl Batch {
             unsafe { (queue.GetDesc().Type, device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?) };
         // Record all transfers before issuing the first guest list. A later
         // recording failure must not submit a prefix of the guest's batch.
-        let record = |part: &Batch, may_skip| {
-            QueuedCopies::record(device, kind, &access.scratch, &part.reads, &part.writes, may_skip)
+        let record = |part: &Batch, pending: Option<&[Range<u64>]>| {
+            QueuedCopies::record(device, kind, &access.scratch, &part.reads, &part.writes, pending)
         };
         let ordered = !phases.is_empty();
         // A later phase follows a handoff inside this submission: an earlier
         // phase may write its pages, and that write is not yet in flight when
         // the skip is decided here, so the image is always gathered there.
         let copies = Arc::new(if ordered {
+            let pending = pending_remaps();
             phases
                 .iter()
                 .enumerate()
-                .map(|(index, part)| record(part, may_skip && index == 0))
+                .map(|(index, part)| record(part, (index == 0).then_some(pending.as_slice())))
                 .collect::<Result<Vec<_>>>()?
         } else {
-            vec![record(self, may_skip)?]
+            vec![record(self, Some(pending_remaps().as_slice()))?]
         });
         let handoffs = if ordered { super::handoffs::lists(&copies) } else { Vec::new() };
         let worker = Worker::for_queue(access, &memory.queue_images, &memory.failed)?;
@@ -199,8 +218,10 @@ impl Batch {
         // alive through the fence.
         let nothing_to_copy =
             !ordered && copies[0].before.is_empty() && copies[0].after.is_empty() && self.writes.is_empty();
+        let queue_key = queue.as_raw().addr();
         let open = |fence: &ID3D12Fence, hold: bool| -> Result<()> {
             let job = Job {
+                queue: queue_key,
                 fence: fence.clone(),
                 images: keys.clone(),
                 hold,
@@ -261,9 +282,14 @@ impl Batch {
                     let next: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? };
                     open(&next, true)?;
                     current = next;
-                    // The wait let the title write the pages after this was
-                    // submitted, so this gather cannot be skipped.
-                    let again = record(self, false)?;
+                    // The wait let the title write the pages and another queue
+                    // queue a remap after this gather, so ask the skip question
+                    // again here, at the wait: `unchanged` says per image whether
+                    // the gather still holds what its pages hold now, and a remap
+                    // queued over an image's pages since then gathers that image
+                    // again. A write XMem has not marked yet reaches the next
+                    // batch, as for the first gather.
+                    let again = record(self, Some(pending_remaps().as_slice()))?;
                     for list in &again.before {
                         // SAFETY: a fresh gather for this queue, retained with the segment's job.
                         unsafe { access.trace.list(queue, "texture regather", list, current.as_raw().addr() as u64) };

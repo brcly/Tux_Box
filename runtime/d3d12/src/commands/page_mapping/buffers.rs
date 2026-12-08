@@ -636,6 +636,14 @@ impl Buffers {
         !self.state.lock().unwrap_or_else(|e| e.into_inner()).pending.is_empty()
     }
 
+    /// The guest pages of every tile remap that is queued but not yet published.
+    /// `unchanged` can only see published mappings, so a gather may skip an
+    /// image only while no remap in this list reaches its pages.
+    pub(crate) fn pending_remaps(&self) -> Vec<Range<u64>> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.pending.keys().map(|&(_, va)| va..va + PAGE).collect()
+    }
+
     pub(in crate::commands) fn tracks_textures(&self) -> bool {
         self.tracks_textures.load(Ordering::Acquire)
     }
