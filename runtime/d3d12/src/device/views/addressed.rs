@@ -46,7 +46,6 @@ pub(super) fn buffer_at(
 ) -> windows::core::Result<Option<std::sync::Arc<TextureAddress>>> {
     use windows::Win32::Foundation::E_INVALIDARG;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
-    use windows::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
     // An address view of no elements still names a buffer. At a page start no
     // import covers, 0 bytes made a buffer of width 0, which the host refuses,
     // and the view's creation failed. One byte imports one 64 KiB page.
@@ -59,11 +58,7 @@ pub(super) fn buffer_at(
     // the guest byte offset using the adapter's tight buffer alignment.
     let nearest = address & !0xffff;
     let tight = !(address - nearest).is_multiple_of(u64::from(stride));
-    let mut region = MEMORY_BASIC_INFORMATION::default();
-    // SAFETY: the query writes at most the size passed into the local `MEMORY_BASIC_INFORMATION`, for any
-    // address.
-    if unsafe { VirtualQuery(Some(address as _), &mut region, size_of_val(&region)) } == 0 || region.State != MEM_COMMIT
-    {
+    let Some(region) = committed_region(address, super::super::unmapped_gpu_page, query_region) else {
         if super::super::gpu_reservation(address, bytes) != 0 {
             // A guest GPU-only VA cannot be sent directly to a desktop GPU. A
             // sparse buffer over the reservation follows its page mappings.
@@ -73,7 +68,7 @@ pub(super) fn buffer_at(
             };
         }
         return if required { Err(E_INVALIDARG.into()) } else { Ok(None) };
-    }
+    };
     let host = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: bytes,
@@ -170,7 +165,31 @@ pub(super) fn earlier_page(address: u64, stride: u32, origin: u64) -> Option<u64
 /// it as the title placed data: ProjectScarlett reads per-instance records
 /// 80 KiB past one. A one-page import faults there, or reads whatever import
 /// the host placed next to it.
-const ROOT_VIEW_REACH: u64 = 4 << 20;
+pub(super) const ROOT_VIEW_REACH: u64 = 4 << 20;
+
+/// The memory region at `at`, as VirtualQuery reports it.
+fn query_region(at: u64) -> Option<windows::Win32::System::Memory::MEMORY_BASIC_INFORMATION> {
+    use windows::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    let mut region = MEMORY_BASIC_INFORMATION::default();
+    // SAFETY: the query writes at most the size passed into the local `MEMORY_BASIC_INFORMATION`, for any
+    // address.
+    (unsafe { VirtualQuery(Some(at as _), &mut region, size_of_val(&region)) } != 0).then_some(region)
+}
+
+/// The region at `at` when it is committed memory. A page XMem keeps in a
+/// graphics reservation without mapping it (`unmapped_gpu_page`) is not, and
+/// is answered without `query`, which is slow there (see `unmapped_gpu_page`
+/// in the heap module).
+pub(super) fn committed_region(
+    at: u64,
+    unmapped_gpu_page: impl FnOnce(u64) -> bool,
+    query: impl FnOnce(u64) -> Option<windows::Win32::System::Memory::MEMORY_BASIC_INFORMATION>,
+) -> Option<windows::Win32::System::Memory::MEMORY_BASIC_INFORMATION> {
+    if unmapped_gpu_page(at) {
+        return None;
+    }
+    query(at).filter(|region| region.State == windows::Win32::System::Memory::MEM_COMMIT)
+}
 
 /// The import, as start and length, that maps a root SRV or UAV at `address`:
 /// whole 64 KiB pages of the committed run holding it, which begins in the
@@ -187,14 +206,8 @@ const ROOT_VIEW_REACH: u64 = 4 << 20;
 /// around a page XMem's section watch keeps read-only, and a root window must
 /// not shrink with it.
 pub(super) fn committed_run(at: u64, limit: u64) -> Option<(u64, u64)> {
-    use windows::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
-    let committed = |at: u64| {
-        let mut region = MEMORY_BASIC_INFORMATION::default();
-        // SAFETY: the query writes at most the size passed into the local `MEMORY_BASIC_INFORMATION`, for any
-        // address.
-        (unsafe { VirtualQuery(Some(at as _), &mut region, size_of_val(&region)) } != 0 && region.State == MEM_COMMIT)
-            .then_some(region)
-    };
+    use windows::Win32::System::Memory::MEMORY_BASIC_INFORMATION;
+    let committed = |at: u64| committed_region(at, super::super::unmapped_gpu_page, query_region);
     // `BaseAddress` is the queried page; the region continues for `RegionSize`.
     let region_end =
         |region: &MEMORY_BASIC_INFORMATION| (region.BaseAddress.addr() as u64).checked_add(region.RegionSize as u64);
@@ -224,6 +237,32 @@ pub(super) fn root_view_window(
     let span =
         start.checked_add(2 * ROOT_VIEW_REACH).map_or(end, |limit| limit.min(end)).saturating_sub(start) & !0xffff;
     (start <= address && address < start + span).then_some((start, span))
+}
+
+/// The buffer a root view at `address` binds: a live one that `covering`
+/// finds over the given reach of bytes from `address`, or a new import of
+/// the `(start, span)` that `window` returns. `None` when `window` finds no
+/// committed memory there.
+pub(super) fn root_view_import<T>(
+    address: u64,
+    mut covering: impl FnMut(u64) -> Option<T>,
+    window: impl FnOnce() -> Option<(u64, u64)>,
+    import: impl FnOnce(u64, u64) -> windows::core::Result<T>,
+) -> windows::core::Result<Option<T>> {
+    // The window reaches at most `ROOT_VIEW_REACH` past the address, so a
+    // live buffer over all of that serves any window, and finding one first
+    // skips the VirtualQuery walk: each call takes Wine's address-space lock,
+    // and XMem's section watch splits title memory into many regions to walk.
+    if address != 0
+        && let Some(found) = covering(ROOT_VIEW_REACH)
+    {
+        return Ok(Some(found));
+    }
+    let Some((start, span)) = window() else {
+        return Ok(None);
+    };
+    let reach = ROOT_VIEW_REACH.min(start + span - address);
+    covering(reach).map_or_else(|| import(start, span), Ok).map(Some)
 }
 
 /// A buffer whose `GetGPUVirtualAddress` value is `address`. That value is a
@@ -273,20 +312,23 @@ pub(crate) unsafe fn root_view_address(
         return Ok((Some(entry.native.clone()), host));
     }
     let limit = (address & !(ROOT_VIEW_REACH - 1)).saturating_add(2 * ROOT_VIEW_REACH);
-    let window = (address != 0).then(|| committed_run(address, limit)).flatten().and_then(|(allocation, end)| {
-        root_view_window(address, allocation, end, |start| committed_run(start, limit).map(|(_, end)| end))
-    });
+    let window = || {
+        (address != 0).then(|| committed_run(address, limit)).flatten().and_then(|(allocation, end)| {
+            root_view_window(address, allocation, end, |start| committed_run(start, limit).map(|(_, end)| end))
+        })
+    };
     // A root SRV or CBV is only read, so one in a GPU reservation can share a
     // window buffer: a buffer of its own per draw made the render thread
     // create, bind and wait for a sparse buffer each time.
     let read_only = !flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-    let Some((start, span)) = window else {
+    let entry = root_view_import(
+        address,
+        |reach| covering_buffer(device, address, reach, 1, flags),
+        window,
+        |start, span| buffer_at(device, start, span, 1, false, flags, read_only)?.ok_or(E_INVALIDARG.into()),
+    )?;
+    let Some(entry) = entry else {
         return imported(device, address, 1, flags, read_only);
-    };
-    let reach = ROOT_VIEW_REACH.min(start + span - address);
-    let entry = match covering_buffer(device, address, reach, 1, flags) {
-        Some(entry) => entry,
-        None => buffer_at(device, start, span, 1, false, flags, read_only)?.ok_or(E_INVALIDARG)?,
     };
     // SAFETY: the resource is live; the call only reads its GPU address.
     let host = unsafe { entry.native.GetGPUVirtualAddress() } + entry.offset(address);

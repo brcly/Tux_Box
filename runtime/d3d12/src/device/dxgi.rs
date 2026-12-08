@@ -74,7 +74,9 @@ impl DxgiDevice {
             gpu_mappings: Default::default(),
             gpu_tiles: OnceLock::new(),
             shader_imports: Default::default(),
-            imported_views: Default::default(),
+            imported_views: std::sync::Arc::new(super::placement::DescriptorMap::noting(
+                super::views::DescriptorBacking::buffer_uses,
+            )),
             view_strides: Default::default(),
             texture_addresses: Default::default(),
             command_imports: Default::default(),

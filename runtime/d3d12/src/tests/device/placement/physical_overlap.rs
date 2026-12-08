@@ -1,4 +1,4 @@
-use super::{Overlap, Span, classify};
+use super::{Overlap, Span, SpanCache, SpanKey, classify};
 
 #[test]
 fn only_a_buffer_that_shares_writable_bytes_needs_a_handoff() {
@@ -12,4 +12,37 @@ fn only_a_buffer_that_shares_writable_bytes_needs_a_handoff() {
     // A disjoint fixed descriptor in the same heap cannot turn an image/image
     // alias into a CPU-dependent one.
     assert_eq!(classify(vec![image, Span { write: true, ..image }, outside], 2, vec![]), Overlap::QueueBacked);
+}
+
+#[test]
+fn a_texture_resolves_its_host_ranges_again_only_when_its_key_moves_on() {
+    // Every batch asks where each bound texture's pages live, ~1,000 textures
+    // and one XMem call per 64 KiB page: ~4.5 ms a batch in ProjectScarlett's
+    // world. The answer only changes with XMem's mappings, the page buffers'
+    // tiles, the installed overrides or the texture gaining a page buffer.
+    let key = |mapping, tiles| Some(SpanKey { mapping, tiles, installs: 0, queue_mapped: false });
+    let cache = SpanCache::default();
+    let mut resolved = 0;
+    let mut ask = |key: Option<SpanKey>, at: u64| {
+        let mut seen = Vec::new();
+        let has_null = cache
+            .spans(
+                key,
+                |span| {
+                    resolved += 1;
+                    span(at, at + 0x1000);
+                    Ok(true)
+                },
+                |from, to| seen.push((from, to)),
+            )
+            .unwrap();
+        (seen, has_null)
+    };
+    assert_eq!(ask(key(1 << 16, 0), 0x10_0000), (vec![(0x10_0000, 0x10_1000)], true));
+    assert_eq!(ask(key(1 << 16, 0), 0x20_0000), (vec![(0x10_0000, 0x10_1000)], true), "same key: the cached ranges");
+    assert_eq!(ask(key(2 << 16, 0), 0x20_0000).0, [(0x20_0000, 0x20_1000)], "XMem remapped a page");
+    assert_eq!(ask(key(2 << 16, 1), 0x30_0000).0, [(0x30_0000, 0x30_1000)], "a tile changed");
+    assert_eq!(ask(None, 0x40_0000).0, [(0x40_0000, 0x40_1000)], "no key: always resolved");
+    assert_eq!(ask(key(2 << 16, 1), 0x50_0000).0, [(0x30_0000, 0x30_1000)], "no key is not stored");
+    assert_eq!(resolved, 4);
 }

@@ -59,6 +59,28 @@ impl Registry {
         }
         arena.cpu(handle.ptr)
     }
+
+    /// Copy from the host handle `copy_source` finds for `handle`, which
+    /// cannot be replaced until `copy` returns (`Arena::copy_record`).
+    pub(super) fn with_copy_source<R>(
+        &self,
+        handle: D3D12_CPU_DESCRIPTOR_HANDLE,
+        copy: impl FnOnce(D3D12_CPU_DESCRIPTOR_HANDLE) -> R,
+    ) -> R {
+        let Some(arena) = self.find(handle.ptr) else {
+            return copy(handle);
+        };
+        let mut copy = Some(copy);
+        if arena.inline && (handle.ptr - arena.base()).is_multiple_of(arena.guest_stride()) {
+            let mut copied = None;
+            let record = arena.inline_record(handle.ptr);
+            arena.copy_record(record, |from| copied = copy.take().map(|copy| copy(from)));
+            if let Some(copied) = copied {
+                return copied;
+            }
+        }
+        (copy.take().expect("not called above"))(arena.cpu(handle.ptr))
+    }
 }
 
 // Only the opaque record lives in guest-writable memory. The host descriptor
@@ -688,21 +710,31 @@ impl Arena {
         self.registry.history.get()?.as_ref()?.find(record.source, record.version)
     }
 
-    /// Copy the view `record` names with `copy`, again if its slot was reused
-    /// meanwhile. `preserve` moves a version to the history before its slot
-    /// is written, so a record that still resolves to the handle copied from
-    /// named that view throughout the copy. False when the record names no
-    /// view, or none any more.
-    fn copy_record(&self, record: InlineDescriptor, mut copy: impl FnMut(D3D12_CPU_DESCRIPTOR_HANDLE)) -> bool {
-        let mut from = self.resolve_inline(record);
-        while let Some(source) = from {
-            copy(source);
-            from = self.resolve_inline(record);
-            if from == Some(source) {
+    /// Copy the view `record` names with `copy`, which cannot be replaced
+    /// until the copy returns. `preserve` takes the slot's version lock
+    /// before the slot is written, and the history keeps its entry locked
+    /// while it is copied from. False when the record names no view, or none
+    /// any more.
+    fn copy_record(&self, record: InlineDescriptor, copy: impl FnOnce(D3D12_CPU_DESCRIPTOR_HANDLE)) -> bool {
+        if record.source == 0 || record.version == 0 {
+            return false;
+        }
+        let Some(source) = self.registry.find(record.source) else {
+            return false;
+        };
+        {
+            let versions = source.authored.lock().unwrap_or_else(|e| e.into_inner());
+            if versions.get(&record.source) == Some(&record.version) {
+                copy(source.cpu(record.source));
                 return true;
             }
         }
-        false
+        // A copy of a view the API has replaced since.
+        self.registry
+            .history
+            .get()
+            .and_then(Option::as_ref)
+            .is_some_and(|history| history.copy_kept(record.source, record.version, copy))
     }
 
     fn copy_native_view(

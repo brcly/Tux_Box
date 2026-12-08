@@ -1,7 +1,12 @@
 //! Keep CPU-backed tiled Xbox textures coherent with their desktop images.
 mod addresses;
+mod ahead;
+pub(crate) use ahead::publish_before_remap;
 mod budget;
 mod check_pool;
+mod committed;
+pub(crate) use committed::charged_buffer;
+use committed::{committed, committed_in};
 mod descriptors;
 mod digest;
 pub(crate) mod gpu_writes;
@@ -35,7 +40,7 @@ mod tracking;
 mod upload;
 mod waits;
 mod writeback;
-pub(crate) use descriptors::{DescriptorMap, DescriptorRange, HeapViews, PlacedView, Views};
+pub(crate) use descriptors::{DescriptorMap, DescriptorRange, HeapViews, PlacedView, Reach, Views};
 pub(in crate::device) use digest::{Digest, Hasher};
 pub(crate) use guarded_copy::recover as recover_guarded_copy;
 pub(in crate::device) use guarded_copy::{available as guarded_copy_available, read as guarded_copy_read};
@@ -52,7 +57,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use tuxbox_xg_layout::{Desc, Plane};
-use windows::Win32::Foundation::{E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER};
+use windows::Win32::Foundation::{E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{HRESULT, Interface, Result};
 
@@ -74,77 +79,6 @@ pub(crate) fn supported_state(state: D3D12_RESOURCE_STATES, flags: D3D12_RESOURC
 
 fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
     value.lock().unwrap_or_else(|error| error.into_inner())
-}
-
-/// A committed buffer in default memory, in COMMON, charged to `category`.
-pub(crate) fn charged_buffer(
-    device: &ID3D12Device,
-    category: crate::device::charges::Category,
-    desc: &D3D12_RESOURCE_DESC,
-) -> Result<ID3D12Resource> {
-    committed(device, category, D3D12_HEAP_TYPE_DEFAULT, desc, D3D12_RESOURCE_STATE_COMMON, None)
-}
-
-fn committed(
-    device: &ID3D12Device,
-    category: crate::device::charges::Category,
-    kind: D3D12_HEAP_TYPE,
-    desc: &D3D12_RESOURCE_DESC,
-    initial: D3D12_RESOURCE_STATES,
-    clear: Option<&D3D12_CLEAR_VALUE>,
-) -> Result<ID3D12Resource> {
-    let heap = D3D12_HEAP_PROPERTIES { Type: kind, CreationNodeMask: 1, VisibleNodeMask: 1, ..Default::default() };
-    committed_in(device, category, heap, desc, initial, clear)
-}
-
-fn committed_in(
-    device: &ID3D12Device,
-    category: crate::device::charges::Category,
-    heap: D3D12_HEAP_PROPERTIES,
-    desc: &D3D12_RESOURCE_DESC,
-    initial: D3D12_RESOURCE_STATES,
-    clear: Option<&D3D12_CLEAR_VALUE>,
-) -> Result<ID3D12Resource> {
-    let mut native = None;
-    // SAFETY: D3D12 only borrows the input structures during creation.
-    if super::allocation::needs_packed_uav_cast(device, desc.Format, desc.Flags) {
-        use windows::core::Interface;
-        let api: ID3D12Device10 = device.cast().map_err(|_| windows::core::Error::from(E_NOTIMPL))?;
-        let layout =
-            super::allocation::initial_barrier_layout(initial).ok_or_else(|| windows::core::Error::from(E_NOTIMPL))?;
-        let desc1 = super::allocation::resource_desc1(desc);
-        let formats = super::allocation::packed_uav_formats(desc.Format, desc.Flags);
-        // SAFETY: `api` and the heap properties, description and formats are live for the call, and `native`
-        // is a local `Option` the call fills.
-        unsafe {
-            api.CreateCommittedResource3::<_, ID3D12Resource>(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                &desc1,
-                layout,
-                clear.map(core::ptr::from_ref),
-                None,
-                Some(formats),
-                &mut native,
-            )?;
-        }
-    } else {
-        // SAFETY: `device` and the heap properties and description are live for the call, and `native` is a
-        // local `Option` the call fills.
-        unsafe {
-            device.CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                desc,
-                initial,
-                clear.map(core::ptr::from_ref),
-                &mut native,
-            )?;
-        }
-    }
-    let native: ID3D12Resource = native.ok_or_else(|| windows::core::Error::from(E_POINTER))?;
-    crate::device::charges::committed(device, &native, &heap, category);
-    Ok(native)
 }
 
 /// A texture's geometry: the size it occupies, the alignment it needs, and the
@@ -247,6 +181,7 @@ pub(crate) struct Texture {
     addresses: Box<[addresses::Slot]>,
     contents: Mutex<Contents>,
     gpu_pages: OnceLock<Mutex<Option<Arc<crate::commands::page_mapping::TexturePages>>>>,
+    spans: remapped::SpanCache,
     pub(crate) queue_mapping: Arc<OnceLock<crate::commands::page_mapping::TextureBacking>>,
     mapped_publications: AtomicU64,
     order: Arc<Mutex<Order>>,
@@ -534,6 +469,7 @@ impl Texture {
             mips,
             contents,
             gpu_pages: OnceLock::new(),
+            spans: remapped::SpanCache::default(),
             queue_mapping: shared.map(|texture| texture.queue_mapping.clone()).unwrap_or_default(),
             mapped_publications: AtomicU64::new(0),
             order: shared.map(|texture| texture.order.clone()).unwrap_or_default(),
@@ -616,6 +552,8 @@ struct PlacementMemory {
     ledger: budget::Ledger,
     submissions: Mutex<Option<Submissions>>,
     failed: Arc<AtomicI32>,
+    /// Queue-backed textures newer than their pages.
+    ahead: Arc<ahead::Ahead>,
 }
 
 // The Xbox export is process-wide. Keep only weak references so that a cache
@@ -936,6 +874,7 @@ pub(crate) unsafe fn submit(
     HRESULT(placements.memory.failed.load(Ordering::Acquire)).ok()?;
     let remapped = |texture: &Arc<Texture>| texture.queue_mapping().is_some() || texture.mapped_pages().is_some();
     let queue_open = textures.iter().chain(&may_write).any(remapped) && holds.is_none() && guest_gate_open()?;
+    let begin = tally.begin();
     let ordered = handoffs::logged(handoffs::plan(
         device,
         phases,
@@ -947,6 +886,7 @@ pub(crate) unsafe fn submit(
         narrow,
         queue_open,
     ))?;
+    tally.add(begin, Step::Order, 1, 0);
     unique(textures);
     let submission = match slot.as_mut() {
         Some(s) => s,
@@ -1103,7 +1043,10 @@ pub(crate) unsafe fn submit(
     // A queued remap not yet published can change the pages under an image,
     // which then gathers (`PendingBindings::touches`).
     let bindings = device.state.gpu_mappings.pending_bindings();
-    copies.execute(&device.native, queue, access, &placements.memory, &ordered, &bindings, execute)?;
+    let begin = tally.begin();
+    let copied = copies.reads.len() as u64;
+    copies.execute(&device.native, queue, access, &placements.memory, &ordered, &bindings, &[], tally, execute)?;
+    tally.add(begin, Step::Copies, copied, 0);
     if let Some((readback, ..)) = &check {
         // SAFETY: `queue` is live, and the readback list was recorded and closed for it.
         unsafe { access.trace.list(queue, "comparison readback", &readback.list, tick) };

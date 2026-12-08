@@ -40,6 +40,12 @@ impl Texture {
         self.queue_mapping.get()?.buffer.as_ref()
     }
 
+    /// Where the texture's first page lies in its queue backing, which a
+    /// window can share with other textures.
+    pub(crate) fn queue_offset(&self) -> u64 {
+        self.queue_mapping.get().map_or(0, |backing| backing.offset)
+    }
+
     /// Stable sparse resource holding the texture's Xbox-layout bytes. Its
     /// start address is the texture's guest address rounded down to 64 KiB.
     pub(crate) fn queue_backing(&self) -> Option<&ID3D12Resource> {

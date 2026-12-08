@@ -236,6 +236,23 @@ type WindowViews = std::collections::HashMap<(usize, u64), Vec<WindowView>>;
 
 static WINDOW_VIEWS: std::sync::LazyLock<std::sync::Mutex<WindowViews>> = std::sync::LazyLock::new(Default::default);
 
+/// The window, as start and end, that a read-only view of `address..end`
+/// shares: from the window boundary below `address` to a whole window past
+/// `end`, or to the boundary at or after `end` where the reservation stops
+/// sooner. `same(start, end)` says whether one reservation holds a range.
+/// `None` when it holds no such window.
+///
+/// A root view has no size, and ProjectScarlett's shaders read records past
+/// one: 0x51f0 bytes past a root view 0x41f0 below a boundary. A window that
+/// ended at the boundary let the read reach whatever the host placed next, a
+/// freed texture's pages (Xid 13). On the console it is the title's memory.
+fn view_window(address: u64, end: u64, same: impl Fn(u64, u64) -> bool) -> Option<(u64, u64)> {
+    let start = address & !(VIEW_WINDOW - 1);
+    let fits = end.checked_next_multiple_of(VIEW_WINDOW)?;
+    let reach = end.checked_add(VIEW_WINDOW)?.checked_next_multiple_of(VIEW_WINDOW)?;
+    [reach, fits].into_iter().find(|&window_end| same(start, window_end)).map(|window_end| (start, window_end))
+}
+
 pub(crate) fn gpu_buffer_for_view(
     device: &Device,
     address: u64,
@@ -259,31 +276,32 @@ pub(crate) fn gpu_buffer_for_view(
             .map(|found| found.map(|(_, buffer)| buffer))
     };
     let end = address.checked_add(bytes).ok_or(E_INVALIDARG)?;
-    let start = address & !(VIEW_WINDOW - 1);
-    let key = (device.native.as_raw().addr(), start);
     let reservation = gpu_reservation(address, bytes);
-    let lock = || WINDOW_VIEWS.lock().unwrap_or_else(|error| error.into_inner());
-    let cached = |views: &WindowViews| {
-        views.get(&key).and_then(|list| {
-            list.iter().find_map(|view| {
-                (view.end >= end && view.flags.contains(flags) && view.reservation == reservation)
-                    .then(|| view.buffer.upgrade())
-                    .flatten()
-            })
-        })
-    };
-    if read_only && let Some(found) = cached(&lock()) {
-        return Ok(Some(found));
-    }
     // A store widens what write tracking watches to the whole buffer, and a
     // shared window is never published, so a GPU write through it would not
     // reach title memory: a label the CPU polls stayed zero.
     if !read_only || flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
         return exact();
     }
-    let window_end = end.checked_next_multiple_of(VIEW_WINDOW).ok_or(E_INVALIDARG)?;
-    if reservation == 0 || gpu_reservation(start, window_end - start) != reservation {
+    let window = (reservation != 0)
+        .then(|| view_window(address, end, |from, to| gpu_reservation(from, to - from) == reservation))
+        .flatten();
+    let Some((start, window_end)) = window else {
         return exact();
+    };
+    let key = (device.native.as_raw().addr(), start);
+    let lock = || WINDOW_VIEWS.lock().unwrap_or_else(|error| error.into_inner());
+    let cached = |views: &WindowViews| {
+        views.get(&key).and_then(|list| {
+            list.iter().find_map(|view| {
+                (view.end >= window_end && view.flags.contains(flags) && view.reservation == reservation)
+                    .then(|| view.buffer.upgrade())
+                    .flatten()
+            })
+        })
+    };
+    if let Some(found) = cached(&lock()) {
+        return Ok(Some(found));
     }
     // Made without the lock: creation waits for the GPU, and other views
     // must not wait behind it. Two threads may both make one; the later
@@ -381,3 +399,7 @@ pub(crate) fn gpu_buffer_for_recording(
         Ok(Some((ID3D12Resource::from_raw(holder), gpu)))
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/device/heap_gpu_tiles.rs"]
+mod tests;

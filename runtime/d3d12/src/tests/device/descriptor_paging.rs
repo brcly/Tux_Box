@@ -773,7 +773,7 @@ fn a_record_never_resolves_to_a_slot_being_written() {
 }
 
 #[test]
-fn a_view_whose_slot_is_reused_during_its_copy_is_copied_again() {
+fn a_view_in_its_slot_is_not_replaced_during_its_copy() {
     let mut backing = vec![0u8; 16 * INLINE_BYTES];
     let registry = Arc::new(Registry::default());
     let _ = registry.history.set(Some(history::History::at(None, KEPT_AT, 32)));
@@ -783,16 +783,60 @@ fn a_view_whose_slot_is_reused_during_its_copy_is_copied_again() {
     let record = arena.inline_record(at);
     let mut sources = Vec::new();
     let copied = arena.copy_record(record, |from| {
-        if sources.is_empty() {
-            // Another thread reuses the slot between resolving and copying.
-            arena.preserve(at, 1);
-            arena.author(at, 1);
-        }
+        // `preserve` would wait here before another thread wrote the slot.
+        assert!(arena.authored.try_lock().is_err(), "the slot could be reused during its copy");
         sources.push(from);
     });
     assert!(copied);
-    assert_eq!(sources, [arena.cpu(at), arena.resolve_inline(record).unwrap()]);
-    assert_ne!(sources[0], sources[1]);
+    assert_eq!(sources, [arena.cpu(at)]);
+}
+
+#[test]
+fn a_kept_view_is_not_replaced_during_its_copy() {
+    let mut backing = vec![0u8; 16 * INLINE_BYTES];
+    let registry = Arc::new(Registry::default());
+    let _ = registry.history.set(Some(history::History::at(None, KEPT_AT, 32)));
+    let history = registry.history.get().unwrap().as_ref().unwrap();
+    let arena = inline_arena(&mut backing, &registry);
+    let at = arena.base();
+    arena.author(at, 1);
+    let record = arena.inline_record(at);
+    arena.preserve(at, 1);
+    arena.author(at, 1);
+    let kept = arena.resolve_inline(record).expect("the replaced view is kept");
+    let mut sources = Vec::new();
+    let copied = arena.copy_record(record, |from| {
+        // The ring wraps within a second: another write could take this entry.
+        assert!(!history.replaceable(), "the kept view could be replaced during its copy");
+        sources.push(from);
+    });
+    assert!(copied);
+    assert_eq!(sources, [kept]);
+}
+
+#[test]
+fn a_kept_view_the_title_copies_is_not_replaced_during_the_copy() {
+    let mut backing = vec![0u8; 16 * INLINE_BYTES];
+    let registry = Arc::new(Registry::default());
+    let _ = registry.history.set(Some(history::History::at(None, KEPT_AT, 32)));
+    let history = registry.history.get().unwrap().as_ref().unwrap();
+    let arena = inline_arena(&mut backing, &registry);
+    let at = arena.base();
+    let copy = at + 3 * INLINE_BYTES;
+    arena.author(at, 1);
+    // The title copies the record with a store, then reuses the slot.
+    let record = arena.inline_record(at);
+    // SAFETY: `copy` is a whole record inside the arena's backing.
+    unsafe { (copy as *mut InlineDescriptor).write_unaligned(record) };
+    arena.preserve(at, 1);
+    arena.author(at, 1);
+    let kept = arena.resolve_inline(record).expect("the replaced view is kept");
+    // CopyDescriptors from the copied record reads the kept view.
+    let from = registry.with_copy_source(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: copy }, |from| {
+        assert!(!history.replaceable(), "the kept view could be replaced during the title's copy");
+        from
+    });
+    assert_eq!(from, kept);
 }
 
 #[test]

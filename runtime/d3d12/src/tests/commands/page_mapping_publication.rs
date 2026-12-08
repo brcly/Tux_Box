@@ -47,7 +47,7 @@ fn new_sparse_texture_reads_published_pages_while_a_remap_is_queued() {
     let span = PAGE + 64..2 * PAGE;
     let changes = BTreeMap::from([(PAGE, clear(4))]);
     let mut state = State::default();
-    state.pending.insert((4, PAGE), (1, 1));
+    state.pending.issue((4, PAGE), 1);
     State::store(&mut state.reservations, &changes);
     assert!(state.check_pending_placement(4, PAGE..span.end, true).is_ok());
     assert!(state.check_pending_placement(4, PAGE..span.end, false).is_err());
@@ -73,8 +73,8 @@ fn new_sparse_texture_reads_published_pages_while_a_remap_is_queued() {
 #[test]
 fn a_pending_remap_touches_only_ranges_over_its_page() {
     let mut state = State::default();
-    state.pending.insert((4, 3 * PAGE), (1, 1));
-    let pending = PendingBindings(Arc::new(Mutex::new(state)));
+    state.pending.issue((4, 3 * PAGE), 1);
+    let pending = PendingBindings(state.pending.pages());
     assert!(pending.any());
     // An image elsewhere still holds what its pages held: it may skip its gather.
     assert!(!pending.touches(&(PAGE..2 * PAGE)));
@@ -82,4 +82,27 @@ fn a_pending_remap_touches_only_ranges_over_its_page() {
     // Inside the page, from an unaligned start, or across it.
     assert!(pending.touches(&(3 * PAGE + 64..3 * PAGE + 128)));
     assert!(pending.touches(&(2 * PAGE + 64..4 * PAGE)));
+}
+
+#[test]
+fn a_batch_asks_about_queued_remaps_without_waiting_for_the_mapping_state() {
+    // The state stays locked while a new texture's page buffer is made and
+    // its tiles are bound. ProjectScarlett's submitting thread spent ~44% of
+    // its time waiting there to ask about the pages of each batch's images.
+    let buffers = Buffers::default();
+    buffers.state.lock().unwrap().pending.issue((4, 3 * PAGE), 1);
+    let pending = buffers.pending_bindings();
+    let held = buffers.state.lock().unwrap();
+    let (sender, answers) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send((pending.any(), pending.touches(&(3 * PAGE..4 * PAGE)), pending.touches(&(0..PAGE))));
+    });
+    let answer = answers.recv_timeout(std::time::Duration::from_secs(5));
+    drop(held);
+    assert_eq!(answer.expect("answered while the state was locked"), (true, true, false));
+    // A remap that has been published no longer counts.
+    let mut state = buffers.state.lock().unwrap();
+    state.pending.remove(&(4, 3 * PAGE));
+    drop(state);
+    assert!(!buffers.bindings_pending());
 }

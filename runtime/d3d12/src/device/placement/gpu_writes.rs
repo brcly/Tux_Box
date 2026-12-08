@@ -84,7 +84,10 @@ struct Writes {
     next_id: u64,
     /// Imported buffers a write that names no range can reach, while their
     /// import lives.
-    writable: Vec<(Range<u64>, Reach, Weak<dyn Send + Sync>)>,
+    /// Each carries its number in the order noted (`imports`).
+    writable: Vec<(Range<u64>, Reach, Weak<dyn Send + Sync>, u64)>,
+    /// How many imports have been noted.
+    imports: u64,
     /// `writable` as sorted, disjoint ranges per reach, rebuilt when `stale`.
     unnamed: Vec<Range<u64>>,
     unordered: Vec<Range<u64>>,
@@ -100,6 +103,33 @@ static WRITES: Mutex<Option<Writes>> = Mutex::new(None);
 #[cfg(test)]
 thread_local! {
     static WRITES: Mutex<Option<Writes>> = const { Mutex::new(None) };
+}
+
+/// Moves on after any change that can make `written_since` true where it
+/// was false: a new import, a new batch, or batches seen finished.
+#[cfg(not(test))]
+static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+// Each test thread has a record of its own (`WRITES`), and so a generation.
+#[cfg(test)]
+thread_local! {
+    static GENERATION: std::sync::atomic::AtomicU64 = const { std::sync::atomic::AtomicU64::new(0) };
+}
+
+/// While this stays the same, `written_since` answers as before for a check
+/// that began at the same counter.
+pub(super) fn generation() -> u64 {
+    #[cfg(not(test))]
+    return GENERATION.load(std::sync::atomic::Ordering::Acquire);
+    #[cfg(test)]
+    GENERATION.with(|generation| generation.load(std::sync::atomic::Ordering::Acquire))
+}
+
+fn moved_on() {
+    #[cfg(not(test))]
+    GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    #[cfg(test)]
+    GENERATION.with(|generation| generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel));
 }
 
 /// Runs `f` on the record.
@@ -133,7 +163,7 @@ fn any_overlaps(merged: &[Range<u64>], range: &Range<u64>) -> bool {
 
 impl Writes {
     fn merge(&mut self) {
-        self.writable.retain(|(_, _, import)| import.strong_count() != 0);
+        self.writable.retain(|(_, _, import, _)| import.strong_count() != 0);
         let of = |reach| self.writable.iter().filter(|entry| entry.1 == reach).map(|entry| entry.0.clone()).collect();
         self.unnamed = merged(of(Reach::Unnamed));
         self.unordered = merged(of(Reach::Unordered));
@@ -155,10 +185,22 @@ pub(super) fn any_import_overlaps(range: &Range<u64>) -> bool {
     let mut found = false;
     with(|writes| {
         if let Some(writes) = writes.as_ref() {
-            found = writes.writable.iter().any(|(r, _, import)| import.strong_count() != 0 && overlaps(r, range));
+            found = writes.writable.iter().any(|(r, _, import, _)| import.strong_count() != 0 && overlaps(r, range));
         }
     });
     found
+}
+
+/// The live imports noted after the first `seen`, and how many have been
+/// noted in all, which is `seen` for the next call.
+pub(super) fn imports_since(seen: u64) -> (Vec<Range<u64>>, u64) {
+    with(|writes| {
+        let Some(writes) = writes.as_ref() else { return (Vec::new(), seen) };
+        // `writable` stays in the order noted.
+        let after = writes.writable.partition_point(|entry| entry.3 <= seen);
+        let live = writes.writable[after..].iter().filter(|(_, _, import, _)| import.strong_count() != 0);
+        (live.map(|entry| entry.0.clone()).collect(), writes.imports)
+    })
 }
 
 /// Notes an imported buffer at `range`, which the GPU can write for as long
@@ -171,8 +213,11 @@ pub(in super::super) fn writable<T: Send + Sync + 'static>(range: Range<u64>, re
             writes.merge();
         }
         let owner = Arc::downgrade(import);
-        writes.writable.push((range, reach, owner));
+        writes.imports += 1;
+        let number = writes.imports;
+        writes.writable.push((range, reach, owner, number));
         writes.stale = true;
+        moved_on();
     })
 }
 
@@ -192,6 +237,7 @@ pub(crate) fn submitting(ranges: &[Range<u64>], lost: bool, unknown: bool) -> Su
         writes.next_id += 1;
         let id = writes.next_id;
         writes.in_flight.push(Batch { id, ranges: ranges.to_vec(), unknown, lost, fence: None, done: u64::MAX });
+        moved_on();
         Submitting(id)
     })
 }
@@ -242,6 +288,7 @@ pub(super) fn begin() -> u64 {
             {
                 writes.forgotten = old.done;
             }
+            moved_on();
         }
         writes.counter
     })
@@ -272,6 +319,7 @@ pub(super) fn completed() -> bool {
 #[cfg(test)]
 pub(super) fn reset() {
     with(|writes| *writes = None);
+    moved_on();
 }
 
 /// A batch in flight with no fence to wait for, which `finish` ends.
@@ -287,6 +335,7 @@ pub(super) fn submitted_for_test(ranges: &[Range<u64>], unknown: bool) {
             fence: None,
             done: u64::MAX,
         });
+        moved_on();
     })
 }
 
@@ -315,5 +364,6 @@ pub(super) fn writable_for_test(range: Range<u64>, reach: Reach) {
         };
         list.push(range);
         list.sort_unstable_by_key(|range| range.start);
+        moved_on();
     })
 }

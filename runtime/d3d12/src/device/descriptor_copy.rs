@@ -148,11 +148,39 @@ unsafe fn copy_host_range(
         }
         return;
     }
-    let from = registry.copy_source(src);
     if let Some(arena) = &arena {
         // A record the title copied may still name the views being replaced.
         arena.preserve(dst.ptr, count);
     }
+    // The source's view and its owners are copied together: a kept view the
+    // history replaced between them would leave the destination's descriptor
+    // naming an image nothing holds.
+    registry.with_copy_source(src, |from| {
+        // SAFETY: forwarded from the caller (`# Safety`).
+        unsafe { copy_resolved(device, count, dst, translated, from, src, kind, arena.as_deref()) }
+    });
+    if let Some(arena) = arena {
+        arena.author(dst.ptr, count);
+        arena.publish(dst.ptr, count);
+    }
+}
+
+/// The part of `copy_host_range` that reads the resolved source `from`.
+///
+/// # Safety
+///
+/// `translated` and `from` name `count` descriptors of type `kind` in live heaps.
+#[allow(clippy::too_many_arguments)]
+unsafe fn copy_resolved(
+    device: &Device,
+    count: u32,
+    dst: D3D12_CPU_DESCRIPTOR_HANDLE,
+    translated: D3D12_CPU_DESCRIPTOR_HANDLE,
+    from: D3D12_CPU_DESCRIPTOR_HANDLE,
+    src: D3D12_CPU_DESCRIPTOR_HANDLE,
+    kind: D3D12_DESCRIPTOR_HEAP_TYPE,
+    arena: Option<&super::descriptor_paging::Arena>,
+) {
     if kind == D3D12_DESCRIPTOR_HEAP_TYPE_RTV {
         // SAFETY: the device is live; the call only reads a constant.
         let stride = unsafe { device.native.GetDescriptorHandleIncrementSize(kind) } as usize;
@@ -172,7 +200,7 @@ unsafe fn copy_host_range(
         device.state.view_strides.copy(stride, to.clone(), source.clone());
         crate::diagnostics::display::copy_texture_views(translated.ptr, from.ptr, count, stride);
         device.state.placements.views.copy(stride, to, source);
-        if let Some(arena) = &arena {
+        if let Some(arena) = arena {
             // A copied buffer view keeps its console stride at the destination slot.
             let strides: Vec<u32> = (0..count as usize)
                 .map(|i| device.state.view_strides.lookup(translated.ptr + i * stride).unwrap_or(0))
@@ -183,8 +211,4 @@ unsafe fn copy_host_range(
     // SAFETY: `translated` and `from` name `count` descriptors in live heaps: the title's, or the arena's
     // translation of them (`# Safety`).
     unsafe { device.native.CopyDescriptorsSimple(count, translated, from, kind) };
-    if let Some(arena) = arena {
-        arena.author(dst.ptr, count);
-        arena.publish(dst.ptr, count);
-    }
 }

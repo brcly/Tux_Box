@@ -44,6 +44,7 @@ impl Texture {
         }
         *active = Some(Arc::new(pages));
         drop(active);
+        INSTALLS.fetch_add(1, Ordering::AcqRel);
         let mut contents = lock(&self.contents);
         contents.previous.fill(None);
         contents.published.clear();
@@ -116,6 +117,69 @@ pub(super) struct Span {
     pub(super) to: u64,
     pub(super) mapped: bool,
     pub(super) write: bool,
+}
+
+/// Moves on when a texture's page overrides are installed (`install_pages`).
+static INSTALLS: AtomicU64 = AtomicU64::new(0);
+
+/// What a texture's host byte ranges were resolved from: XMem's physical
+/// mapping state, the generation of every page buffer's tiles, the page
+/// overrides installed, and whether the texture had a page buffer. While all
+/// four stay the same, so do the ranges.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct SpanKey {
+    mapping: u64,
+    tiles: u64,
+    installs: u64,
+    queue_mapped: bool,
+}
+
+impl SpanKey {
+    /// `None` while XMem is changing a mapping, or without its mapping state.
+    fn now(queue_mapped: bool) -> Option<Self> {
+        let mapping = backing::mapping_state()?.load(Ordering::Acquire);
+        (mapping & backing::MAPPING_ACTIVE_MASK == 0).then(|| Self {
+            mapping,
+            tiles: crate::commands::page_mapping::generations().0,
+            installs: INSTALLS.load(Ordering::Acquire),
+            queue_mapped,
+        })
+    }
+}
+
+/// A texture's host byte ranges as last resolved, and whether a page had no
+/// backing.
+#[derive(Default)]
+pub(super) struct SpanCache(Mutex<Option<(SpanKey, Vec<(u64, u64)>, bool)>>);
+
+impl SpanCache {
+    /// Emit the ranges resolved under `key`, resolving them with `resolve`
+    /// only when the last resolution was under another key or none.
+    pub(super) fn spans(
+        &self,
+        key: Option<SpanKey>,
+        resolve: impl FnOnce(&mut dyn FnMut(u64, u64)) -> Result<bool>,
+        mut emit: impl FnMut(u64, u64),
+    ) -> Result<bool> {
+        if let Some(key) = key
+            && let Some((cached, spans, has_null)) = lock(&self.0).as_ref()
+            && *cached == key
+        {
+            for &(from, to) in spans {
+                emit(from, to);
+            }
+            return Ok(*has_null);
+        }
+        let mut spans = Vec::new();
+        let has_null = resolve(&mut |from, to| {
+            spans.push((from, to));
+            emit(from, to);
+        })?;
+        if let Some(key) = key {
+            *lock(&self.0) = Some((key, spans, has_null));
+        }
+        Ok(has_null)
+    }
 }
 
 /// Each image is visited once. Overlapping pieces of a writable remapped image
@@ -209,6 +273,20 @@ pub(super) fn conflicts_in_batch(
     heaps: [&[Range<usize>]; 3],
     guest_gate_open: bool,
 ) -> Result<Overlap> {
+    conflicts_with(device, reads, writes, roots, heaps, guest_gate_open, true)
+}
+
+/// `cache`: reuse each texture's ranges resolved under the same `SpanKey`.
+/// When that key moves on during the check, the ranges are resolved again.
+fn conflicts_with(
+    device: &super::Device,
+    reads: &[Arc<Texture>],
+    writes: &[Arc<Texture>],
+    roots: &crate::device::shader_buffers::ShaderBuffers,
+    heaps: [&[Range<usize>]; 3],
+    guest_gate_open: bool,
+    cache: bool,
+) -> Result<Overlap> {
     let is_mapped = |texture: &Texture| texture.queue_mapping().is_some() || texture.mapped_pages().is_some();
     if !reads.iter().chain(writes).any(|texture| is_mapped(texture)) {
         return Ok(Overlap::Independent);
@@ -218,6 +296,7 @@ pub(super) fn conflicts_in_batch(
         return Ok(Overlap::Independent);
     }
     let stable = !device.state.gpu_mappings.bindings_pending() && guest_gate_open;
+    let key = (stable && cache).then(|| SpanKey::now(false)).flatten();
     let mut uses = BTreeMap::new();
     for (textures, write) in [(reads, false), (writes, true)] {
         for texture in textures {
@@ -232,31 +311,13 @@ pub(super) fn conflicts_in_batch(
         let mapped = is_mapped(texture);
         let mut span = |from, to| spans.push(Span { from, to, mapped, write });
         let range = texture.range();
-        let mut has_null = false;
-        if !stable {
-            possible_pages(range, |r| span(r.start, r.end));
-            has_null = mapped;
-        } else if let Some(mapping) = texture.queue_mapping() {
-            let offset = range.start % PAGE;
-            has_null = mapping.physical_ranges(offset..offset + texture.size, |r| span(r.start, r.end))?;
-        } else if let Some(pages) = texture.mapped_pages() {
-            let size = usize::try_from(texture.size).expect("64-bit usize");
-            pages.visit(range.start, size, |source, bytes| {
-                match source {
-                    Source::Mapped(tile, off) => {
-                        let start = tile.host_address() + off;
-                        span(start, start + bytes.len() as u64);
-                    }
-                    Source::Original(start) => {
-                        has_null |= original_spans(start, start + bytes.len() as u64, &mut holds, &mut span)?;
-                    }
-                    Source::Null => has_null = true,
-                }
-                Ok(())
-            })?;
+        let has_null = if stable {
+            let key = key.map(|key| SpanKey { queue_mapped: texture.queue_mapping().is_some(), ..key });
+            texture.spans.spans(key, |span| host_spans(texture, range.clone(), &mut holds, span), span)?
         } else {
-            original_spans(range.start, range.end, &mut holds, &mut span)?;
-        }
+            possible_pages(range.clone(), |r| span(r.start, r.end));
+            mapped
+        };
         let read_modify_write = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         // The console drops stores to an unmapped page and reads it as zeros,
         // as the null tiles of the page buffer do; the native image alone can
@@ -272,6 +333,9 @@ pub(super) fn conflicts_in_batch(
                 )
             });
         }
+    }
+    if key.is_some() && SpanKey::now(false) != key {
+        return conflicts_with(device, reads, writes, roots, heaps, guest_gate_open, false);
     }
     let image_spans = spans.len();
     let mut sparse_spans = Vec::new();
@@ -297,6 +361,40 @@ pub(super) fn conflicts_in_batch(
         },
     )?;
     Ok(classify(spans, image_spans, sparse_spans))
+}
+
+/// The host byte ranges behind a texture's guest `range`, and whether a page
+/// has no backing.
+fn host_spans(
+    texture: &Texture,
+    range: Range<u64>,
+    holds: &mut Vec<backing::Hold>,
+    span: &mut dyn FnMut(u64, u64),
+) -> Result<bool> {
+    if let Some(mapping) = texture.queue_mapping() {
+        let offset = texture.queue_offset() + range.start % PAGE;
+        return mapping.physical_ranges(offset..offset + texture.size, |r| span(r.start, r.end));
+    }
+    let Some(pages) = texture.mapped_pages() else {
+        // A page without backing here is the title's own hole, not a null tile.
+        return original_spans(range.start, range.end, holds, span).map(|_| false);
+    };
+    let mut has_null = false;
+    let size = usize::try_from(texture.size).expect("64-bit usize");
+    pages.visit(range.start, size, |source, bytes| {
+        match source {
+            Source::Mapped(tile, off) => {
+                let start = tile.host_address() + off;
+                span(start, start + bytes.len() as u64);
+            }
+            Source::Original(start) => {
+                has_null |= original_spans(start, start + bytes.len() as u64, holds, &mut *span)?;
+            }
+            Source::Null => has_null = true,
+        }
+        Ok(())
+    })?;
+    Ok(has_null)
 }
 
 fn classify(mut spans: Vec<Span>, image_spans: usize, sparse_spans: Vec<Span>) -> Overlap {

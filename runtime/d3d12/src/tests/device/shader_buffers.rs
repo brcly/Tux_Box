@@ -57,7 +57,7 @@ fn a_reachable_shader_descriptor_reports_its_guest_bytes_and_access_mode() {
 #[test]
 fn constant_buffer_table_rebinds_are_resolved_on_each_submission() {
     use crate::device::{placement::DescriptorMap, views::DescriptorBacking};
-    let descriptors = DescriptorMap::default();
+    let descriptors = DescriptorMap::noting(DescriptorBacking::buffer_uses);
     let cbv = |address| DescriptorBacking::ConstantBuffer {
         _address: None,
         access: Some(BufferUse::new(address, 256, false)),
@@ -73,4 +73,43 @@ fn constant_buffer_table_rebinds_are_resolved_on_each_submission() {
     assert!(current() == BTreeSet::from([BufferUse::new(0x1000, 256, false)]));
     descriptors.store(8, Some(cbv(0x3000)));
     assert!(current() == BTreeSet::from([BufferUse::new(0x3000, 256, false)]));
+}
+
+#[test]
+fn a_heap_keeps_what_its_views_reach_as_they_change() {
+    // Collecting ~100,000 uses from a batch's heaps took ~80 ms, and the title
+    // rewrites views between batches. A heap counts its views' uses instead.
+    use crate::device::{placement::DescriptorMap, views::DescriptorBacking};
+    let views = Arc::new(DescriptorMap::noting(DescriptorBacking::buffer_uses));
+    let heap = views.as_heap(0x100..0x200);
+    let cbv = |address, write| DescriptorBacking::ConstantBuffer {
+        _address: None,
+        access: Some(BufferUse::new(address, 256, write)),
+    };
+    let reached = |ranges: &[std::ops::Range<usize>]| {
+        let buffers = ShaderBuffers::default().resolved(&views, [ranges, &[], &[]]);
+        let reach = buffers.heaps.clone().unwrap();
+        let uses: Vec<_> =
+            reach.range(BufferUse::new(0, 0, false), BufferUse::new(u64::MAX, 0, false)).copied().collect();
+        (uses, buffers.can_write(), reach.heaps.len())
+    };
+    views.store(0x100, Some(cbv(0x1000, false)));
+    views.store(0x120, Some(cbv(0x1000, false)));
+    assert_eq!(reached(&[0x100..0x200]), (vec![BufferUse::new(0x1000, 256, false)], false, 1), "the whole heap");
+    views.store(0x140, Some(cbv(0x2000, true)));
+    assert!(reached(&[0x100..0x200]).1, "a new writable view");
+    views.store(0x140, None);
+    assert!(!reached(&[0x100..0x200]).1, "and its removal");
+    // One of two views with the same use goes: the use stays.
+    views.store(0x100, None);
+    assert_eq!(reached(&[0x100..0x200]).0, [BufferUse::new(0x1000, 256, false)]);
+    views.copy(0x20, std::iter::once((0x180, 1)), std::iter::once((0x120, 1)));
+    drop(views.clear_deferred(0x20, 0x120, 1));
+    assert_eq!(reached(&[0x100..0x200]).0, [BufferUse::new(0x1000, 256, false)], "the copy holds it");
+    // Part of a heap: only the views there, collected.
+    views.store(0x1a0, Some(cbv(0x3000, true)));
+    assert_eq!(reached(&[0x180..0x190]), (vec![BufferUse::new(0x1000, 256, false)], false, 0));
+    assert!(reached(&[0x100..0x200]).1);
+    drop(heap);
+    assert_eq!(reached(&[0x100..0x200]).0, [], "a released heap's views go with it");
 }

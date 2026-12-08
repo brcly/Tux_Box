@@ -1,11 +1,15 @@
 //! Track only descriptors with additional guest state, such as placed SRVs and stencil DSVs.
 use super::lock;
+use crate::device::shader_buffers::BufferUse;
 use std::{
     collections::{BTreeMap, VecDeque},
     ops::Range,
     sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
+
+mod noted;
+pub(crate) use noted::Reach;
 use windows::Win32::Graphics::Direct3D12::*;
 
 pub(crate) type Views<T> = DescriptorMap<Weak<T>>;
@@ -17,17 +21,43 @@ pub(crate) type HeapViews<T> = DescriptorRange<Weak<T>>;
 /// running on the GPU. On the console the old view names guest memory that
 /// stays mapped; here its backing (an imported buffer or placed texture) would
 /// be released under the running dispatch, an SM MMU fault (Xid 13).
-pub(crate) struct DescriptorMap<V>(Mutex<BTreeMap<usize, V>>, Mutex<VecDeque<(Instant, V)>>);
+///
+/// The third field holds the buffer uses the fourth finds in each value, by
+/// handle and summed per heap (`noted`). It changes only with the first
+/// field's lock held.
+pub(crate) struct DescriptorMap<V>(
+    Mutex<BTreeMap<usize, V>>,
+    Mutex<VecDeque<(Instant, V)>>,
+    Mutex<noted::Noted>,
+    fn(&V, &mut Vec<BufferUse>),
+);
 
 const RETIRE_GRACE: Duration = Duration::from_secs(3);
 
-impl<V> Default for DescriptorMap<V> {
+impl<V: 'static> Default for DescriptorMap<V> {
     fn default() -> Self {
-        Self(Default::default(), Default::default())
+        Self::noting(|_, _| {})
     }
 }
 
-impl<V> DescriptorMap<V> {
+impl<V: 'static> DescriptorMap<V> {
+    /// A map that keeps the buffer uses `uses` finds in its values.
+    pub(crate) fn noting(uses: fn(&V, &mut Vec<BufferUse>)) -> Self {
+        Self(Default::default(), Default::default(), Default::default(), uses)
+    }
+
+    fn uses(&self, value: &V) -> Vec<BufferUse> {
+        let mut uses = Vec::new();
+        (self.3)(value, &mut uses);
+        uses
+    }
+
+    /// What the views in `ranges` reach.
+    pub(crate) fn reach(&self, ranges: &[Range<usize>]) -> Reach {
+        let _views = lock(&self.0);
+        lock(&self.2).reach(&coalesce(ranges))
+    }
+
     /// Hold replaced values until in-flight GPU work has finished with them.
     fn retire(&self, replaced: impl IntoIterator<Item = V>) {
         // Dropped outside the lock: a backing's Drop takes other registries' locks.
@@ -56,6 +86,7 @@ impl<V> DescriptorMap<V> {
             if views.is_empty() {
                 return Vec::new();
             }
+            lock(&self.2).remove_range(dst..end);
             views.extract_if(dst..end, |_, _| true).map(|(_, v)| v).collect()
         };
         if removed.is_empty() { Vec::new() } else { self.retire_deferred(removed) }
@@ -67,7 +98,7 @@ pub(crate) struct DescriptorRange<V> {
     pub(crate) range: Range<usize>,
 }
 
-impl<V> DescriptorRange<V> {
+impl<V: 'static> DescriptorRange<V> {
     #[allow(dead_code)]
     pub(crate) fn clear(&self, stride: usize, dst: usize, count: u32) {
         drop(self.clear_deferred(stride, dst, count));
@@ -78,7 +109,7 @@ impl<V> DescriptorRange<V> {
     }
 }
 
-impl<V: Clone> DescriptorRange<V> {
+impl<V: Clone + 'static> DescriptorRange<V> {
     pub(crate) fn copy_to_deferred(&self, stride: usize, dst: usize, src: usize, count: u32) -> Vec<V> {
         self.views.copy_deferred(stride, std::iter::once((dst, count)), std::iter::once((src, count)))
     }
@@ -86,11 +117,16 @@ impl<V: Clone> DescriptorRange<V> {
 
 impl<V> Drop for DescriptorRange<V> {
     fn drop(&mut self) {
-        lock(&self.views.0).extract_if(self.range.clone(), |_, _| true).for_each(drop);
+        let mut views = lock(&self.views.0);
+        let mut noted = lock(&self.views.2);
+        noted.remove_range(self.range.clone());
+        noted.remove_heap(self.range.clone());
+        drop(noted);
+        views.extract_if(self.range.clone(), |_, _| true).for_each(drop);
     }
 }
 
-impl<T> Views<T> {
+impl<T: 'static> Views<T> {
     pub(crate) fn get(&self, handle: usize) -> Option<Arc<T>> {
         lock(&self.0).get(&handle)?.upgrade()
     }
@@ -112,6 +148,7 @@ impl<T> Views<T> {
         let mut entries = lock(&self.0);
         if entries.get(&handle).is_some_and(|entry| entry.as_ptr() == value) {
             entries.remove(&handle);
+            lock(&self.2).remove(handle);
         }
     }
 }
@@ -166,7 +203,7 @@ fn outside(ranges: &[Range<usize>], covered: &[Range<usize>]) -> Vec<Range<usize
     parts
 }
 
-impl<T> DescriptorMap<PlacedView<T>> {
+impl<T: 'static> DescriptorMap<PlacedView<T>> {
     /// The placed textures with a writable view in `read` outside `sampled`:
     /// what `gather` takes as only read where a view could write it.
     pub(crate) fn doubted(&self, sampled: &[Range<usize>], read: &[Range<usize>]) -> Vec<Arc<T>> {
@@ -254,12 +291,32 @@ impl<T> DescriptorMap<PlacedView<T>> {
         }
     }
 }
-impl<V: Clone> DescriptorMap<V> {
+impl<V: Clone + 'static> DescriptorMap<V> {
+    /// Every value in `ranges`: what `visit_noted` must agree with.
+    #[cfg(test)]
     pub(in crate::device) fn visit(&self, ranges: &[Range<usize>], mut f: impl FnMut(&V)) {
         let views = lock(&self.0);
         for range in coalesce(ranges) {
             for (_, view) in views.range(range) {
                 f(view);
+            }
+        }
+    }
+
+    /// Each value in `ranges` with buffer uses, outside `covered`.
+    pub(in crate::device) fn visit_noted(
+        &self,
+        ranges: &[Range<usize>],
+        covered: &[Range<usize>],
+        mut f: impl FnMut(&V),
+    ) {
+        let views = lock(&self.0);
+        let noted = lock(&self.2);
+        for range in outside(&coalesce(ranges), &coalesce(covered)) {
+            for handle in noted.handles(range) {
+                if let Some(view) = views.get(&handle) {
+                    f(view);
+                }
             }
         }
     }
@@ -275,6 +332,7 @@ impl<V: Clone> DescriptorMap<V> {
     pub(crate) fn store(&self, handle: usize, value: Option<V>) {
         let old = {
             let mut views = lock(&self.0);
+            lock(&self.2).set(handle, value.as_ref().map(|value| self.uses(value)).unwrap_or_default());
             if let Some(value) = value { views.insert(handle, value) } else { views.remove(&handle) }
         };
         if old.is_some() {
@@ -296,7 +354,14 @@ impl<V: Clone> DescriptorMap<V> {
         let start = unsafe { native.GetCPUDescriptorHandleForHeapStart() }.ptr;
         // SAFETY: the device is live; the call only reads a constant.
         let stride = unsafe { device.GetDescriptorHandleIncrementSize(desc.Type) } as usize;
-        Some(DescriptorRange { views: self.clone(), range: start..start + stride * desc.NumDescriptors as usize })
+        Some(self.as_heap(start..start + stride * desc.NumDescriptors as usize))
+    }
+
+    /// The views in `range`, held as one heap.
+    pub(crate) fn as_heap(self: &Arc<Self>, range: Range<usize>) -> DescriptorRange<V> {
+        let _views = lock(&self.0);
+        lock(&self.2).add_heap(range.clone());
+        DescriptorRange { views: self.clone(), range }
     }
 
     pub(crate) fn copy(
@@ -331,6 +396,12 @@ impl<V: Clone> DescriptorMap<V> {
             let span = count as usize * stride;
             copied.extend(views.range(from..from + span).map(|(&key, value)| (to + (key - from), value.clone())));
             replaced.extend(views.extract_if(to..to + span, |_, _| true).map(|(_, v)| v));
+            let mut noted = lock(&self.2);
+            noted.remove_range(to..to + span);
+            for (handle, value) in &copied {
+                noted.set(*handle, self.uses(value));
+            }
+            drop(noted);
             views.extend(copied.drain(..));
             d = if count == left { dst.next() } else { Some((to + span, left - count)) };
             s = if count == available { src.next() } else { Some((from + span, available - count)) };

@@ -64,6 +64,27 @@ pub(crate) enum Step {
     /// Noting the batch as a reader of every texture it views, after the host
     /// submit. Units are textures.
     Readers,
+    /// Deciding whether the batch runs in phases (`handoffs::plan`). Units
+    /// are batches.
+    Order,
+    /// Planning, recording and issuing the queue-backed copies around the
+    /// guest lists, with the host submit inside. Units are images read.
+    Copies,
+    /// Inside `Copies`: which textures ahead of their pages land first
+    /// (`ahead::plan`). Units are images read.
+    CopiesPlan,
+    /// Inside `Copies`: recording the gathers and publications, and noting
+    /// the batch's writers. Units are images read.
+    CopiesRecord,
+    /// Inside `Copies`: the guest lists with the lease around each label
+    /// wait. Units are batches.
+    CopiesGuest,
+    /// Inside `CopiesRecord`: XMem's scan and which images still hold their
+    /// pages' bytes (`unchanged`). Units are images.
+    RecordFresh,
+    /// Inside `CopiesRecord`: what each image needs, with the pages
+    /// publications land on. Units are images.
+    RecordMoves,
     /// On the publication worker: comparing read back mips, and the title
     /// memory they came from, with the last publication. Units are mips.
     Compare,
@@ -75,7 +96,7 @@ pub(crate) enum Step {
     Store,
 }
 
-const STEPS: usize = 15;
+const STEPS: usize = 22;
 const STEP_NAMES: [&str; STEPS] = [
     "gather",
     "pending",
@@ -89,6 +110,13 @@ const STEP_NAMES: [&str; STEPS] = [
     "flush",
     "scan",
     "readers",
+    "order",
+    "copies",
+    "copies-plan",
+    "copies-record",
+    "copies-guest",
+    "record-fresh",
+    "record-moves",
     "publish-compare",
     "publish-retile",
     "publish-store",

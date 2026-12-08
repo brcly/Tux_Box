@@ -587,6 +587,18 @@ pub(in super::super) fn is_backed_range(start: u64, end: u64) -> bool {
     matches!(acquired_runs(page_start, page_end - page_start), Ok(Some(_)))
 }
 
+/// Whether `address` is in an XMem graphics reservation, on a page XMem has
+/// not mapped: memory that is reserved and so never committed. XMem answers
+/// from its own records. Asking Wine instead is slow there: a VirtualQuery
+/// inside a reservation scans every page's flags up to the reservation's
+/// end, ~114 µs a call in ProjectScarlett's reservations of 4 GiB and more
+/// against under 1 µs near their end, and its threads ask for every view.
+pub(crate) fn unmapped_gpu_page(address: u64) -> bool {
+    const PAGE: u64 = 0x10000;
+    let page = address & !(PAGE - 1);
+    gpu_reservation(page, PAGE) != 0 && !is_backed_range(page, page + PAGE)
+}
+
 /// Identity of the live XMem reservation that owns this GPU-mappable range.
 pub(crate) fn gpu_reservation(address: u64, bytes: u64) -> u64 {
     let Some(query) = exports().and_then(|exports| exports.reservation) else { return 0 };

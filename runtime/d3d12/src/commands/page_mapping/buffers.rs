@@ -1,4 +1,5 @@
 //! Per-device GPU overrides and live desktop reserved buffers that cover each guest VA.
+use super::pending::{Pending, PendingPages};
 use super::reset::Changes;
 use super::retirement::{Holds, Job, Retirement};
 use super::{Mapping, PAGE, Queue, QueueActivity, TexturePages};
@@ -24,6 +25,9 @@ pub(crate) struct BufferMapping {
 pub(crate) struct TextureBacking {
     reservation: u64,
     pub(crate) buffer: Option<Arc<BufferMapping>>,
+    /// Where the texture's first page lies in `buffer`, which a window
+    /// shares with other textures (`windows`).
+    pub(crate) offset: u64,
 }
 
 /// A native image placed in a GPU reservation. Its texels live in device memory
@@ -88,13 +92,12 @@ struct State {
     published: HashMap<u64, Overrides>,
     last_buffer: u64,
     reservations: HashMap<u64, Overrides>,
-    // Pending publications per (reservation, VA), with the most recently issued
-    // submission. Different queues may reach those submissions in either order.
-    pending: HashMap<(u64, u64), (usize, u64)>,
+    pending: Pending,
     last_submission: u64,
     buffers: Vec<Weak<BufferMapping>>,
     fixed: Vec<Weak<FixedPlacement>>,
     textures: HashMap<usize, TextureMapping>,
+    windows: super::page_windows::Windows<Arc<BufferMapping>>,
     new_textures: usize,
     refresh: Vec<Range<u64>>,
 }
@@ -102,27 +105,45 @@ struct State {
 #[derive(Default)]
 pub(crate) struct Buffers {
     state: Arc<Mutex<State>>,
+    /// `State::pending`'s pages, kept here so that asking about them never
+    /// takes the state's lock.
+    pending: OnceLock<PendingPages>,
     resets: OnceLock<Arc<Changes>>,
     needs_refresh: std::sync::atomic::AtomicBool,
     tracks_textures: std::sync::atomic::AtomicBool,
     has_updates: std::sync::atomic::AtomicBool,
 }
 
+/// Moves on after any buffer's tiles change, so a cached view of them can
+/// tell it is still current.
+static TILES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Moves on after a queued remap is added to or leaves `State::pending`.
+static PENDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The generation of every buffer's tiles and of the queued remaps. While it
+/// stays the same, `page_hosts` and `PendingBindings::touches` answer as
+/// before.
+pub(crate) fn generations() -> (u64, u64) {
+    (TILES.load(Ordering::Acquire), PENDING.load(Ordering::Acquire))
+}
+
+fn tiles_changed() {
+    TILES.fetch_add(1, Ordering::AcqRel);
+}
+
 /// Whether a queued remap is still to be published.
 #[derive(Clone)]
-pub(crate) struct PendingBindings(Arc<Mutex<State>>);
+pub(crate) struct PendingBindings(PendingPages);
 
 impl PendingBindings {
     pub(crate) fn any(&self) -> bool {
-        !self.0.lock().unwrap_or_else(|e| e.into_inner()).pending.is_empty()
+        self.0.any()
     }
 
     /// Whether a queued remap not yet published changes a page under `range`.
     /// A remap elsewhere leaves what the range's pages hold as it was.
     pub(crate) fn touches(&self, range: &Range<u64>) -> bool {
-        let pages = (range.start & !(PAGE - 1))..range.end;
-        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        state.pending.keys().any(|(_, va)| pages.contains(va))
+        self.0.touches((range.start & !(PAGE - 1))..range.end)
     }
 }
 
@@ -135,6 +156,36 @@ impl State {
         for table in [&mut self.reservations, &mut self.published] {
             table.retain(|&id, record| device::gpu_reservation(record.sample_address, 1) == id);
         }
+        self.windows.retain(|&(id, start), _| device::gpu_reservation(start, 1) == id);
+    }
+
+    /// The page buffer a texture over `pages` of `reservation` reads its
+    /// bytes through, and the offset of its first page there: a window it
+    /// shares with the textures near it (`windows`).
+    fn texture_window(
+        &mut self,
+        device: &Device,
+        reservation: u64,
+        pages: Range<u64>,
+    ) -> Result<Option<(Arc<BufferMapping>, u64)>> {
+        use super::page_windows::{Choice, choose};
+        let span = match choose(&self.windows, reservation, &pages, |span| {
+            device::gpu_reservation(span.start, span.end - span.start) == reservation
+        }) {
+            Choice::Live(start) => {
+                let (_, window) = &self.windows[&(reservation, start)];
+                return Ok(Some((window.clone(), pages.start - start)));
+            }
+            Choice::New(span) => span,
+        };
+        let bytes = span.end - span.start;
+        let count = u32::try_from(bytes / PAGE).map_err(|_| E_INVALIDARG)?;
+        let Some(native) = device::texture_page_buffer(device, bytes)? else {
+            return Ok(None);
+        };
+        let window = self.register_buffer(device, span.start, span.end, count, reservation, &native)?;
+        self.windows.insert((reservation, span.start), (span.end, window.clone()));
+        Ok(Some((window, pages.start - span.start)))
     }
 
     fn invalidate(&mut self, range: Range<u64>) {
@@ -229,6 +280,7 @@ impl State {
             for (index, tile) in changed {
                 tiles[index as usize] = tile;
             }
+            tiles_changed();
         }
         for mapping in self.textures.values().filter(|m| m.reset) {
             if let Some(texture) = mapping.texture.upgrade()
@@ -415,6 +467,7 @@ impl State {
                     binds.push((index, update.tile.clone()));
                 } else {
                     held[index as usize] = update.tile.clone();
+                    tiles_changed();
                 }
             }
             if !binds.is_empty() {
@@ -435,6 +488,7 @@ impl State {
             for (index, tile) in binds {
                 held[index as usize] = tile;
             }
+            tiles_changed();
         }
         Ok(())
     }
@@ -473,6 +527,7 @@ impl State {
             }
             if outstanding.0 == 0 {
                 self.pending.remove(&key);
+                PENDING.fetch_add(1, Ordering::AcqRel);
             }
         }
     }
@@ -670,7 +725,9 @@ impl Buffers {
 
     /// [`Self::bindings_pending`] for another thread to ask later.
     pub(crate) fn pending_bindings(&self) -> PendingBindings {
-        PendingBindings(self.state.clone())
+        PendingBindings(
+            self.pending.get_or_init(|| self.state.lock().unwrap_or_else(|e| e.into_inner()).pending.pages()).clone(),
+        )
     }
 
     pub(in crate::commands) fn tracks_textures(&self) -> bool {
@@ -710,12 +767,23 @@ impl Buffers {
             state.prune();
         }
         let pages = (span.start & !(PAGE - 1))..span.end;
+        let mut offset = 0;
         let mapping = if let Some(backing) = texture.queue_mapping.get() {
             if backing.reservation != reservation {
                 texture_rejection(texture, &span, None, "changed reservation for a shared image");
                 return Err(E_NOTIMPL.into());
             }
+            offset = backing.offset;
             backing.buffer.clone()
+        } else if reservation != 0 && super::page_windows::enabled() {
+            let end = span.end.checked_next_multiple_of(PAGE).ok_or(E_INVALIDARG)?;
+            match state.texture_window(device, reservation, pages.start..end) {
+                Err(error) if error.code() == E_NOTIMPL => None,
+                result => result?.map(|(window, at)| {
+                    offset = at;
+                    window
+                }),
+            }
         } else if reservation != 0 {
             let end = span.end.checked_next_multiple_of(PAGE).ok_or(E_INVALIDARG)?;
             let bytes = end - pages.start;
@@ -747,7 +815,7 @@ impl Buffers {
                 self.tracks_textures.store(true, Ordering::Release);
             }
         }
-        texture.queue_mapping.get_or_init(|| TextureBacking { reservation, buffer: mapping });
+        texture.queue_mapping.get_or_init(|| TextureBacking { reservation, buffer: mapping, offset });
         state
             .textures
             .insert(key, TextureMapping { texture: Arc::downgrade(texture), reservation, range: span, reset: false });
@@ -869,10 +937,9 @@ impl Buffers {
             return Err(error);
         }
         for (&va, update) in &changes {
-            let record = state.pending.entry((update.reservation, va)).or_default();
-            record.0 += 1;
-            record.1 = submission;
+            state.pending.issue((update.reservation, va), submission);
         }
+        PENDING.fetch_add(1, Ordering::AcqRel);
         State::store(&mut state.reservations, &changes);
         // SAFETY: the fence is live. At 1 all earlier queue operations have finished.
         if unsafe { fence.GetCompletedValue() } == 1 {

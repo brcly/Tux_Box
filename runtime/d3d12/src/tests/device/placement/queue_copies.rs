@@ -64,6 +64,26 @@ fn staged_page_ranges_join_shared_and_adjacent_bytes_once() {
     assert_eq!(joined, vec![0..150, 300..400]);
 }
 
+#[test]
+fn a_deferred_writer_keeps_its_image_and_publishes_only_when_asked() {
+    let writer = Seen { read: true, writes: true, fresh: true, ..Seen::default() };
+    // Today a writer gathers and scatters every batch, fresh or not.
+    assert_eq!(moves(writer, false), Moves { gather: true, after: true, before: false });
+    // Deferred, a fresh writer only runs; an image ahead of its pages never
+    // goes back to them.
+    assert_eq!(moves(writer, true), Moves::default());
+    let ahead = Seen { fresh: false, current: true, ..writer };
+    assert_eq!(moves(ahead, true), Moves::default());
+    assert_eq!(moves(ahead, false), Moves { gather: false, after: true, before: false });
+    // A reader gathers again where a publication lands on its pages.
+    let reader = Seen { read: true, fresh: true, ..Seen::default() };
+    assert_eq!(moves(reader, true), Moves::default());
+    assert!(moves(Seen { touched: true, ..reader }, true).gather);
+    // A published image the batch does not bind only lands.
+    let published = Seen { published: true, touched: true, ..Seen::default() };
+    assert_eq!(moves(published, true), Moves { gather: false, after: false, before: true });
+}
+
 mod gpu {
     use super::super::super::{Images, Texture, color_plane};
     use super::*;

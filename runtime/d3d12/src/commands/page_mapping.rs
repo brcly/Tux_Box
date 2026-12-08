@@ -10,13 +10,17 @@ use windows::core::{HRESULT, Result};
 
 mod buffers;
 mod order;
+mod pending;
 pub(super) use order::{QueueActivity, checkpoint, guest_gate_open, note_guest_gate};
+mod page_windows;
 mod pins;
 mod ranges;
 mod reset;
 mod retirement;
 pub(crate) mod texture;
-pub(crate) use buffers::{BufferMapping, Buffers, FixedPlacement, PendingBindings, TextureBacking, update_tiles};
+pub(crate) use buffers::{
+    BufferMapping, Buffers, FixedPlacement, PendingBindings, TextureBacking, generations, update_tiles,
+};
 pub(crate) use pins::{GPU_APERTURE, ImportPin, retire_from_xmem};
 pub(crate) use reset::reset_from_xmem;
 pub(super) use retirement::Retirement;
@@ -78,6 +82,10 @@ unsafe fn submit(queue: &Queue, batches: &[Batch], source: u64, pages: u32, flag
     if !mappings.is_empty() && !crate::device::supports_gpu_tiles(device) {
         return Err(E_NOTIMPL.into());
     }
+    // Textures ahead of the pages under these addresses land before the
+    // pages change.
+    let ranges: Vec<_> = mappings.iter().map(|m| m.destination..m.end).collect();
+    crate::device::placement::publish_before_remap(device, &queue.native, &queue.state.placement, &ranges)?;
     let hazard = if flags & 1 == 0 { D3D12_TILE_MAPPING_FLAG_NONE } else { D3D12_TILE_MAPPING_FLAG_NO_HAZARD };
     device.state.gpu_mappings.apply(device, queue, &mappings, source, pages, hazard, &mut submitted)?;
     Ok(())

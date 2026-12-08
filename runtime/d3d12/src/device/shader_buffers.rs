@@ -3,12 +3,12 @@ use super::{heap::ImportedBuffer, placement::DescriptorMap, views::DescriptorBac
 use crate::commands::page_mapping::BufferMapping;
 use std::collections::BTreeSet;
 use std::ops::Range;
-use std::sync::{Mutex, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use windows::Win32::Foundation::E_NOTIMPL;
 use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DIMENSION_BUFFER, ID3D12Resource};
 use windows::core::Result;
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(crate) struct BufferUse {
     address: u64,
     bytes: u64,
@@ -18,6 +18,10 @@ pub(crate) struct BufferUse {
 impl BufferUse {
     pub(crate) fn new(address: u64, bytes: u64, write: bool) -> Self {
         Self { address, bytes, write }
+    }
+
+    pub(crate) fn writes(&self) -> bool {
+        self.write
     }
 
     pub(crate) fn view(native: &ID3D12Resource, offset: u64, bytes: u64, write: bool) -> Option<Self> {
@@ -63,6 +67,8 @@ pub(crate) struct ShaderBuffers {
     pub(crate) cbv_tables: Vec<Range<usize>>,
     /// Local ray shader records can supply addresses from GPU memory.
     pub(crate) indirect: bool,
+    /// What the views in a batch's heaps reach, once `resolved`.
+    pub(crate) heaps: Option<Arc<super::placement::Reach>>,
 }
 
 impl ShaderBuffers {
@@ -72,19 +78,19 @@ impl ShaderBuffers {
         heaps: [&[Range<usize>]; 3],
     ) -> Self {
         let mut buffers = Self { uses: self.uses.clone(), indirect: self.indirect, ..Default::default() };
-        views.visit(&self.cbv_tables, |record| {
+        // A table inside the heaps is already in their reach below.
+        let heaps = heaps.concat();
+        views.visit_noted(&self.cbv_tables, &heaps, |record| {
             if let DescriptorBacking::ConstantBuffer { access, .. } = record {
                 buffers.uses.extend(access.iter().copied());
             }
         });
-        for ranges in heaps {
-            views.visit(ranges, |record| record.shader_uses(&mut buffers));
-        }
+        buffers.heaps = Some(Arc::new(views.reach(&heaps)));
         buffers
     }
 
     pub(in crate::device) fn can_write(&self) -> bool {
-        self.indirect || self.uses.iter().any(|u| u.write)
+        self.indirect || self.uses.iter().any(|u| u.write) || self.heaps.as_ref().is_some_and(|heaps| heaps.write)
     }
 
     pub(crate) fn extend(&mut self, other: &Self) {
@@ -183,7 +189,8 @@ impl Imports {
             } else {
                 let first = BufferUse::new(entry.native.start, 0, false);
                 let end = BufferUse::new(entry.native.end, 0, false);
-                for access in accesses.uses.range(first..end) {
+                let heaps = accesses.heaps.iter().flat_map(|heaps| heaps.range(first, end));
+                for access in accesses.uses.range(first..end).chain(heaps) {
                     if let Some(offsets) = access.offsets(&entry.native) {
                         inspect(offsets, access.write)?;
                     }

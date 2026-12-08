@@ -12,10 +12,10 @@ use addressed::buffer_at;
 pub(crate) use addressed::linear_resource;
 use addressed::placed_view;
 use addressed::rebase_view;
+#[cfg(test)]
+use addressed::{ROOT_VIEW_REACH, committed_region, committed_run, earlier_page, root_view_import, root_view_window};
 use addressed::{buffer_stride, element_stride};
 pub(crate) use addressed::{command_buffer_address, command_buffer_address_flags, root_view_address};
-#[cfg(test)]
-use addressed::{committed_run, earlier_page, root_view_window};
 #[cfg(test)]
 use creation::default_texture_uav_desc;
 pub(super) use creation::dsv;
@@ -332,18 +332,20 @@ impl DescriptorBacking {
         })
     }
 
-    pub(in crate::device) fn shader_uses(&self, uses: &mut super::shader_buffers::ShaderBuffers) {
+    /// The buffer bytes a shader can reach through this view. A descriptor
+    /// map keeps them per heap (`placement::DescriptorMap::noting`).
+    pub(in crate::device) fn buffer_uses(&self, uses: &mut Vec<super::shader_buffers::BufferUse>) {
         match self {
             Self::StructuredSrv { owner, .. } => {
                 if let Some(owner) = owner {
-                    owner.shader_uses(uses);
+                    owner.buffer_uses(uses);
                 }
             }
             Self::ShaderBuffer { access, counter, .. } => {
-                uses.uses.insert(*access);
-                uses.uses.extend(counter.iter().copied());
+                uses.push(*access);
+                uses.extend(counter.iter().copied());
             }
-            Self::ConstantBuffer { access, .. } => uses.uses.extend(access.iter().copied()),
+            Self::ConstantBuffer { access, .. } => uses.extend(access.iter().copied()),
             Self::TextureStore { .. }
             | Self::Registered { .. }
             | Self::BufferAlias { .. }

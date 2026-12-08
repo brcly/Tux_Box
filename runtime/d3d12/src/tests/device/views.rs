@@ -1,6 +1,6 @@
 use super::{
-    CommandImports, DescriptorBacking, HeldPages, committed_run, default_texture_uav_desc, desktop_cbv_bytes,
-    earlier_page, root_view_window, view_backing,
+    CommandImports, DescriptorBacking, HeldPages, ROOT_VIEW_REACH, committed_region, committed_run,
+    default_texture_uav_desc, desktop_cbv_bytes, earlier_page, root_view_import, root_view_window, view_backing,
 };
 use std::sync::Arc;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -51,6 +51,48 @@ fn a_root_view_maps_up_to_its_reach_of_committed_memory() {
     // partial page after it has no window.
     assert_eq!(root_view_window(base + 0x4480, base, base + 0x1_8000, |_| unreachable!()), Some((base, 0x1_0000)));
     assert_eq!(root_view_window(base + 0x1_4480, base, base + 0x1_8000, |_| Some(base + 0x1_8000)), None);
+}
+
+#[test]
+fn a_root_view_inside_a_live_import_skips_the_committed_memory_walk() {
+    // Finding the window walks VirtualQuery over every region up to 8 MiB
+    // away, and XMem's section watch splits that memory into many regions.
+    // ProjectScarlett's recording threads spent ~85% of their recording time
+    // there, once for each root view. An import that already maps the whole
+    // reach past the address is what that walk would end up binding.
+    const MIB: u64 = 1 << 20;
+    let address = 0x1_0012_3450;
+    let window = || -> Option<(u64, u64)> { panic!("walked committed memory for a covered address") };
+    let covered = |reach: u64| (reach == ROOT_VIEW_REACH).then_some("import");
+    let found = root_view_import(address, covered, window, |_, _| unreachable!()).unwrap();
+    assert_eq!(found, Some("import"));
+    // Nothing covers the whole reach: the window decides, as before.
+    let mut asked = Vec::new();
+    let partly = |reach: u64| {
+        asked.push(reach);
+        (reach == MIB).then_some("near the end")
+    };
+    let found = root_view_import(address, partly, || Some((address & !0xffff, MIB + 0x3450)), |_, _| unreachable!());
+    assert_eq!(found.unwrap(), Some("near the end"));
+    assert_eq!(asked, [ROOT_VIEW_REACH, MIB]);
+    let none = root_view_import(address, |_| None::<&str>, || None, |_, _| unreachable!()).unwrap();
+    assert_eq!(none, None, "no committed memory: resolved without a window");
+}
+
+#[test]
+fn an_unmapped_page_of_a_graphics_reservation_is_not_committed_without_asking_the_system() {
+    // VirtualQuery inside a reservation scans each page's flags up to its
+    // end: ~114 µs a call in ProjectScarlett's reservations of 4 GiB and
+    // more, made for each of tens of thousands of views every few seconds.
+    use windows::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, MEMORY_BASIC_INFORMATION};
+    let at = 0x2_0001_0040;
+    let asked = |_| -> Option<MEMORY_BASIC_INFORMATION> { panic!("asked the system about an unmapped GPU page") };
+    assert!(committed_region(at, |page| page == at, asked).is_none());
+    // Anywhere else the system decides, as before.
+    let region = |state| move |_| Some(MEMORY_BASIC_INFORMATION { State: state, ..Default::default() });
+    assert!(committed_region(at, |_| false, region(MEM_COMMIT)).is_some());
+    assert!(committed_region(at, |_| false, region(MEM_RESERVE)).is_none());
+    assert!(committed_region(at, |_| false, |_| None).is_none());
 }
 
 struct Pages(bool);

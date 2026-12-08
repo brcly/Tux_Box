@@ -77,6 +77,34 @@ impl History {
         let tags = self.tags.lock().unwrap_or_else(|e| e.into_inner());
         (tags[ring] == (address, version)).then_some(handle)
     }
+
+    /// Copy the view that `version` had at `address` with `copy`, if it is
+    /// still kept. Its entry is not replaced until the copy returns: the ring
+    /// wraps within a second of steady writes, and a copy that raced the
+    /// replacement could leave the destination's descriptor and its owner
+    /// naming different views, so that the image the descriptor reads is
+    /// freed while the destination still holds it.
+    pub(super) fn copy_kept(
+        &self,
+        address: usize,
+        version: u64,
+        copy: impl FnOnce(D3D12_CPU_DESCRIPTOR_HANDLE),
+    ) -> bool {
+        let (ring, handle) = self.entry(version);
+        let tags = self.tags.lock().unwrap_or_else(|e| e.into_inner());
+        if tags[ring] != (address, version) {
+            return false;
+        }
+        copy(handle);
+        drop(tags);
+        true
+    }
+
+    /// Whether an entry could be replaced now.
+    #[cfg(test)]
+    pub(super) fn replaceable(&self) -> bool {
+        self.tags.try_lock().is_ok()
+    }
 }
 
 impl Arena {

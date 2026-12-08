@@ -1,7 +1,9 @@
 //! Order access to one native image when several guest queues gather its pages.
 //! Only batches that have reached the fronts of their queues compete for images.
 //! A future title fence can therefore release an earlier submitted batch.
-use super::{QueueAccess, Texture, lock, queue_copies::QueuedCopies, remapped};
+use super::queue_copies::{Deferral, QueuedCopies, gpu_hosts};
+use super::{QueueAccess, Texture, ahead, gpu_writes, lock, remapped};
+use crate::submit_profile::{Step, Tally};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
@@ -238,20 +240,52 @@ impl Batch {
         memory: &super::PlacementMemory,
         phases: &[Batch],
         bindings: &crate::commands::page_mapping::PendingBindings,
+        force: &[Arc<Texture>],
+        tally: &mut Tally,
         execute: impl FnOnce(&[super::Handoff], super::AroundWait<'_>) -> Result<()>,
     ) -> Result<()> {
-        if self.reads.is_empty() {
-            return execute(&[], &mut |_| Ok(()));
+        // Textures ahead of pages this batch reads, or that must land now.
+        let deferring = ahead::enabled();
+        let begin = tally.begin();
+        let plan = if deferring {
+            memory.ahead.plan(&self.reads, force, gpu_writes::imports_since, gpu_hosts)
+        } else {
+            ahead::Plan::default()
+        };
+        tally.add(begin, Step::CopiesPlan, self.reads.len() as u64, 0);
+        if self.reads.is_empty() && plan.publish.is_empty() {
+            let begin = tally.begin();
+            let result = execute(&[], &mut |_| Ok(()));
+            tally.add(begin, Step::CopiesGuest, 1, 0);
+            return result;
         }
+        let begin = tally.begin();
         // SAFETY: queue and device are live; both calls take values or read a description.
         let (kind, fence): (_, ID3D12Fence) =
             unsafe { (queue.GetDesc().Type, device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?) };
         // Record all transfers before issuing the first guest list. A later
         // recording failure must not submit a prefix of the guest's batch.
-        let record = |part: &Batch, may_skip| {
-            QueuedCopies::record(device, kind, &access.scratch, &part.reads, &part.writes, &part.gates, may_skip)
-        };
         let ordered = !phases.is_empty();
+        let mut record = |part: &Batch, may_skip, first: bool| {
+            // Phases hand images to each other inside the submission, so
+            // their writers scatter as before.
+            let deferral = Deferral {
+                publish: if first { &plan.publish } else { &[] },
+                current: &plan.current,
+                defer: deferring && !ordered,
+            };
+            QueuedCopies::record(
+                device,
+                kind,
+                &access.scratch,
+                &part.reads,
+                &part.writes,
+                &part.gates,
+                may_skip,
+                &deferral,
+                tally,
+            )
+        };
         // A later phase follows a handoff inside this submission: an earlier
         // phase may write its pages, and that write is not yet in flight when
         // the skip is decided here, so the image is always gathered there.
@@ -259,14 +293,24 @@ impl Batch {
             phases
                 .iter()
                 .enumerate()
-                .map(|(index, part)| record(part, (index == 0).then_some(bindings)))
+                .map(|(index, part)| record(part, (index == 0).then_some(bindings), index == 0))
                 .collect::<Result<Vec<_>>>()?
         } else {
-            vec![record(self, Some(bindings))?]
+            vec![record(self, Some(bindings), true)?]
         });
+        if deferring && ordered {
+            for part in phases {
+                memory.ahead.published(&part.writes);
+            }
+        } else if deferring {
+            memory.ahead.mark(&self.writes, gpu_writes::any_import_overlaps, gpu_hosts);
+        }
         let handoffs = if ordered { super::handoffs::lists(&copies) } else { Vec::new() };
         let worker = Worker::for_queue(access, &memory.queue_images, &memory.failed, device, kind)?;
-        let keys: Vec<usize> = self.reads.iter().map(|texture| texture.native.as_raw().addr()).collect();
+        let mut keys: Vec<usize> =
+            self.reads.iter().chain(&plan.publish).map(|texture| texture.native.as_raw().addr()).collect();
+        keys.sort_unstable();
+        keys.dedup();
         // Take the images for the commands up to the next label wait or the
         // end: the queue signals 1 on arrival and waits for 2, which the
         // worker gives once no other queue holds them; the segment ends at 3,
@@ -277,6 +321,7 @@ impl Batch {
         // alive through the fence.
         let nothing_to_copy =
             !ordered && copies[0].before.is_empty() && copies[0].after.is_empty() && self.writes.is_empty();
+        tally.add(begin, Step::CopiesRecord, self.reads.len() as u64, 0);
         let open = |fence: &ID3D12Fence,
                     hold: bool,
                     regather: Option<Box<dyn FnOnce() -> Result<QueuedCopies> + Send>>|
@@ -351,16 +396,40 @@ impl Batch {
                     // submitted, so the worker records this gather once the
                     // queue has passed it (`regather`).
                     let (device, scratch, bindings) = (device.clone(), access.scratch.clone(), bindings.clone());
-                    let (reads, writes, gates) = (self.reads.clone(), self.writes.clone(), self.gates.clone());
-                    let again =
-                        move || QueuedCopies::record(&device, kind, &scratch, &reads, &writes, &gates, Some(&bindings));
+                    // Only the gather runs: the batch's scatter is the one
+                    // recorded with it. A writer here is one more image to read.
+                    let (reads, gates) = (self.reads.clone(), self.gates.clone());
+                    // A texture ahead of its pages keeps its image, and one
+                    // ahead of pages another image reads lands first.
+                    let ahead = memory.ahead.clone();
+                    let again = move || {
+                        let plan = if deferring {
+                            ahead.plan(&reads, &[], gpu_writes::imports_since, gpu_hosts)
+                        } else {
+                            ahead::Plan::default()
+                        };
+                        let deferral = Deferral { publish: &plan.publish, current: &plan.current, defer: false };
+                        QueuedCopies::record(
+                            &device,
+                            kind,
+                            &scratch,
+                            &reads,
+                            &[],
+                            &gates,
+                            Some(&bindings),
+                            &deferral,
+                            &mut Tally::default(),
+                        )
+                    };
                     open(&next, true, Some(Box::new(again)))?;
                     current = next;
                 }
             }
             Ok(())
         };
+        let begin = tally.begin();
         let result = execute(&handoffs, &mut around);
+        tally.add(begin, Step::CopiesGuest, 1, 0);
         if !ordered && result.is_ok() {
             for list in &copies[0].after {
                 // SAFETY: scatter follows the guest lists and the worker retains the recording.

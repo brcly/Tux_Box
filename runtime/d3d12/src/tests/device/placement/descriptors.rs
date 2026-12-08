@@ -153,3 +153,50 @@ fn reach_only_noting_programs_have_is_narrowed_to_what_they_read() {
     map.set(slot(3), Some(&textures[3]), true);
     assert_eq!(gather_fed(&[], Some(&read_lately)), (vec![2, 3, 7], 0));
 }
+
+#[test]
+fn noted_values_are_visited_without_walking_the_heap_and_follow_every_change() {
+    // Each batch collected the buffer uses of its heaps by walking every
+    // descriptor in them. The map now keeps the handles of the values that
+    // have uses (here: odd values).
+    use crate::device::shader_buffers::BufferUse;
+    let map = DescriptorMap::<u32>::noting(|value, uses| {
+        if value % 2 == 1 {
+            uses.push(BufferUse::new(u64::from(*value) << 12, 4, false));
+        }
+    });
+    let noted = |ranges: &[std::ops::Range<usize>]| {
+        let mut seen = Vec::new();
+        map.visit_noted(ranges, &[], |value| seen.push(*value));
+        seen
+    };
+    let every = |ranges: &[std::ops::Range<usize>]| {
+        let mut seen = Vec::new();
+        map.visit(ranges, |value| seen.push(*value));
+        seen.retain(|value| value % 2 == 1);
+        seen
+    };
+    for index in 0..8 {
+        map.store(slot(index), Some(index as u32));
+    }
+    assert_eq!(noted(&[heap(8)]), [1, 3, 5, 7]);
+    map.store(slot(3), Some(4));
+    map.store(slot(5), None);
+    map.store(slot(0), Some(9));
+    assert_eq!(noted(&[heap(8)]), [9, 1, 7]);
+    // Slots 0..4 copied over 4..8.
+    map.copy(STRIDE, std::iter::once((slot(4), 4)), std::iter::once((slot(0), 4)));
+    assert_eq!(noted(&[heap(8)]), every(&[heap(8)]));
+    assert_eq!(noted(&[heap(8)]), [9, 1, 9, 1]);
+    drop(map.clear_deferred(STRIDE, slot(0), 2));
+    assert_eq!(noted(&[heap(8)]), [9, 1]);
+    assert_eq!(noted(&[slot(6)..slot(8)]), [], "only the ranges asked for");
+    let mut beyond = Vec::new();
+    map.visit_noted(&[heap(8)], &[slot(4)..slot(5)], |value| beyond.push(*value));
+    assert_eq!(beyond, [1], "nor what is covered");
+    let plain = DescriptorMap::<u32>::default();
+    plain.store(slot(0), Some(1));
+    let mut seen = 0;
+    plain.visit_noted(&[heap(1)], &[], |_| seen += 1);
+    assert_eq!(seen, 0, "a map made without a choice notes nothing");
+}
