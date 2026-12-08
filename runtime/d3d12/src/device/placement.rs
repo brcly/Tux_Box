@@ -34,6 +34,7 @@ mod tile_pool;
 mod tracking;
 mod upload;
 mod waits;
+pub(crate) mod worker_report;
 mod writeback;
 pub(crate) use descriptors::{DescriptorMap, DescriptorRange, HeapViews, PlacedView, Views};
 pub(in crate::device) use digest::{Digest, Hasher};
@@ -1097,10 +1098,10 @@ pub(crate) unsafe fn submit(
     if let Some(waits) = &holds {
         held::register(reader, tick, waits);
     }
-    // A first gather may skip an image XMem saw no write to even behind a
-    // title fence wait: a write the wait still orders reaches the next batch.
-    // A queued remap not yet published can change the pages under an image.
-    let may_skip = !device.state.gpu_mappings.bindings_pending();
+    // A gather may skip an image XMem saw no write to: a late write reaches
+    // the next batch. A queued remap can change the pages under an image, so
+    // the skip question is asked again at every label wait (queue_use).
+    let may_skip = || !device.state.gpu_mappings.bindings_pending();
     copies.execute(&device.native, queue, access, &placements.memory, &ordered, may_skip, execute)?;
     if let Some((readback, ..)) = &check {
         // SAFETY: `queue` is live, and the readback list was recorded and closed for it.
@@ -1130,7 +1131,7 @@ pub(crate) unsafe fn submit(
         if let Some((worker, readback, deferred)) = publication {
             // SAFETY: `queue` and `reader` are live, and the call takes a value.
             if unsafe { queue.Signal(reader, tick) }.is_ok() {
-                worker.enqueue(readback, deferred, reader, tick)?;
+                worker.enqueue(readback, deferred, reader, tick, queue.as_raw().addr())?;
             // SAFETY: the native device is live; the call only reads its state.
             } else if unsafe { device.native.GetDeviceRemovedReason() }.is_ok() {
                 std::mem::forget((readback, deferred));
@@ -1150,7 +1151,7 @@ pub(crate) unsafe fn submit(
         });
     }
     if let Some((worker, readback, deferred)) = publication {
-        if let Err(error) = worker.enqueue(readback, deferred, reader, tick) {
+        if let Err(error) = worker.enqueue(readback, deferred, reader, tick, queue.as_raw().addr()) {
             transfer.failed = Some(error.code());
             return Err(error);
         }
@@ -1185,7 +1186,7 @@ pub(crate) unsafe fn submit(
         }
     }
     if let Some((readback, held, worker)) = check {
-        worker.check(readback, held, reader, tick)?;
+        worker.check(readback, held, reader, tick, queue.as_raw().addr())?;
     }
     let begin = tally.begin();
     note_readers(textures, reader, tick);
