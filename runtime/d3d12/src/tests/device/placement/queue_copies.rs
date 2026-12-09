@@ -392,6 +392,152 @@ mod gpu {
         unsafe { VirtualFree(memory, 0, MEM_RELEASE).unwrap() };
     }
 
+    /// A title can unmap pages under a texture its queued work no longer
+    /// reads (a streamed-out mip). The gather still reads the whole texture
+    /// through the page buffer, so a page null-bound behind it must read as
+    /// zeros, as D3D12 promises for a null tile, and not fault the GPU.
+    #[test]
+    #[cfg_attr(miri, ignore = "calls CreateDXGIFactory1, which Miri cannot emulate")]
+    fn a_gather_over_a_null_bound_page_reads_zeros() {
+        let Some(device) = hardware_device() else {
+            eprintln!("skipped: no hardware adapter");
+            return;
+        };
+        let images = Arc::new(Images::default());
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 256,
+            Height: 256,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT(0x105),
+            ..Default::default()
+        };
+        let plane = color_plane(&desc).expect("a supported layout");
+        let memory =
+            unsafe { VirtualAlloc(None, plane.size as usize + (1 << 16), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
+        assert!(!memory.is_null());
+        let address = (memory as u64).next_multiple_of(plane.alignment);
+        let texture = Texture::new(&device, &images, address, &desc, None).expect("placed texture");
+        let mip = &texture.mips[0];
+        let length = mip.source.end - mip.source.start;
+        let mut found = Vec::new();
+        runs(0..length, 0..mip.bytes, |visit| texture.layout_runs(0, visit), |run| found.push(run)).unwrap();
+        let detiled = detile::prepare(&device, &texture, 0, false, || Ok(found.clone())).unwrap().expect("a kernel");
+        let pitch = mip.footprint.Footprint.RowPitch;
+        // As in the game: a six-page buffer, the mip 0x16000 into it, the
+        // first two pages from one imported host window and the rest from
+        // another, at the tiles they held there.
+        let tiles = 6_u32;
+        let base = 0x16000_u64;
+        let bytes = u64::from(tiles) * 65536;
+        let pages = {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: bytes,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            let mut native: Option<ID3D12Resource> = None;
+            unsafe { device.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut native).unwrap() };
+            native.unwrap()
+        };
+        let window = 256_usize << 20;
+        let imported = |fill: u8| {
+            let host = unsafe { VirtualAlloc(None, window, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
+            assert!(!host.is_null());
+            unsafe { std::slice::from_raw_parts_mut(host.cast::<u8>(), window) }.fill(fill);
+            let api: ID3D12Device13 = device.cast().unwrap();
+            let heap: ID3D12Heap = unsafe { api.OpenExistingHeapFromAddress1(host, window) }.unwrap();
+            (host, heap)
+        };
+        let (first_host, first) = imported(0xa5);
+        let (second_host, second) = imported(0xa5);
+        let queue = |kind| -> ID3D12CommandQueue {
+            unsafe { device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: kind, ..Default::default() }) }
+                .unwrap()
+        };
+        let title = queue(D3D12_COMMAND_LIST_TYPE_DIRECT);
+        let init = queue(D3D12_COMMAND_LIST_TYPE_DIRECT);
+        let bind = |queue: &ID3D12CommandQueue, first: u32, count: u32, heap: Option<&ID3D12Heap>, at: u32| unsafe {
+            let flag = if heap.is_some() { D3D12_TILE_RANGE_FLAG_NONE } else { D3D12_TILE_RANGE_FLAG_NULL };
+            queue.UpdateTileMappings(
+                &pages,
+                1,
+                Some(&D3D12_TILED_RESOURCE_COORDINATE { X: first, ..Default::default() }),
+                Some(&D3D12_TILE_REGION_SIZE { NumTiles: count, ..Default::default() }),
+                heap,
+                1,
+                Some(&flag),
+                Some(&at),
+                Some(&count),
+                D3D12_TILE_MAPPING_FLAG_NONE,
+            );
+        };
+        bind(&title, 0, 1, Some(&first), 2661);
+        bind(&title, 1, 1, Some(&first), 2668);
+        bind(&title, 2, 4, Some(&second), 701);
+        let scratch = buffer(&device, D3D12_HEAP_TYPE_DEFAULT, mip.bytes);
+        let read = buffer(&device, D3D12_HEAP_TYPE_READBACK, mip.bytes);
+        let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        let mut keep = Vec::new();
+        let mut submit = |fill: &dyn Fn(&ID3D12GraphicsCommandList)| {
+            let (allocator, list) = writeback::recording(&device, D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            fill(&list);
+            unsafe {
+                list.Close().unwrap();
+                title.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            }
+            keep.push((allocator, list));
+        };
+        // The CPU unmap: the second page goes null on the provider's
+        // initialization queue, which the title's queue then waits for.
+        unsafe {
+            title.Signal(&fence, 1).unwrap();
+            init.Wait(&fence, 1).unwrap();
+        }
+        bind(&init, 1, 1, None, 0);
+        unsafe {
+            init.Signal(&fence, 2).unwrap();
+            title.Wait(&fence, 2).unwrap();
+        }
+        submit(&|list| {
+            detile::record(list, &detiled, (&pages, base, base + mip.source.start), (&scratch, 0, pitch), true, None)
+                .unwrap()
+        });
+        submit(&|list| unsafe { list.CopyBufferRegion(&read, 0, &scratch, 0, mip.bytes) });
+        unsafe {
+            title.Signal(&fence, 10).unwrap();
+            let event = CreateEventW(None, false, false, None).unwrap();
+            fence.SetEventOnCompletion(10, event).unwrap();
+            WaitForSingleObject(event, 10_000);
+            CloseHandle(event).unwrap();
+        }
+        let removed = unsafe { device.GetDeviceRemovedReason() };
+        assert!(removed.is_ok(), "the gather over a null page removed the device: {removed:?}");
+        let linear = mapped(&read, mip.bytes as usize);
+        for r in &found {
+            for i in 0..r.bytes {
+                let at = base + mip.source.start + r.tiled + i;
+                let want = if (65536..131072).contains(&at) { 0 } else { 0xa5 };
+                assert_eq!(linear[(r.linear + i) as usize], want, "byte at {at:#x}");
+            }
+        }
+        drop((pages, first, second, keep));
+        for host in [first_host, second_host] {
+            unsafe { VirtualFree(host, 0, MEM_RELEASE).unwrap() };
+        }
+        drop(texture);
+        unsafe { VirtualFree(memory, 0, MEM_RELEASE).unwrap() };
+    }
+
     fn bytemuck_words(words: &[u32; 16]) -> &[u8] {
         // SAFETY: a u32 array is plain bytes, read for its own length.
         unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), 64) }

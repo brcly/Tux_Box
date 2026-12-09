@@ -177,14 +177,21 @@ impl InitTransition {
         Ok(Self { queue, allocator, list, fence, value: 0 })
     }
 
+    /// Signals the queue's fence behind everything submitted so far, and
+    /// returns the value it reaches when that is done.
+    fn signal(&mut self) -> windows::core::Result<u64> {
+        self.value += 1;
+        crate::device::gpu_order::queue_signal(&self.queue, &self.fence, self.value)?;
+        Ok(self.value)
+    }
+
     fn wait_for_queue(&mut self) -> windows::core::Result<()> {
         use windows::Win32::Foundation::CloseHandle;
         use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
-        // SAFETY: the queue and fence are this object's own and live; the event is created here, waited on
-        // while the fence holds it, and closed once.
+        self.signal()?;
+        // SAFETY: the fence is this object's own and live; the event is created here, waited on while the
+        // fence holds it, and closed once.
         unsafe {
-            self.value += 1;
-            self.queue.Signal(&self.fence, self.value)?;
             if self.fence.GetCompletedValue() < self.value {
                 let event = CreateEventW(None, false, false, None)?;
                 let set = self.fence.SetEventOnCompletion(self.value, event);
@@ -227,34 +234,7 @@ impl InitTransition {
             self.list.ResourceBarrier(&[barrier]);
             self.list.Close()?;
             let command_list: ID3D12CommandList = self.list.clone().into();
-            self.queue.ExecuteCommandLists(&[Some(command_list)]);
-        }
-        self.wait_for_queue()
-    }
-
-    fn map_tiles(&mut self, resource: &ID3D12Resource, runs: &[(ID3D12Heap, u32)]) -> windows::core::Result<()> {
-        let mut tile_offset = 0u32;
-        for (heap, tiles) in runs {
-            let coordinate = D3D12_TILED_RESOURCE_COORDINATE { X: tile_offset, Y: 0, Z: 0, Subresource: 0 };
-            let region = D3D12_TILE_REGION_SIZE { NumTiles: *tiles, ..Default::default() };
-            let range_start = 0u32;
-            // SAFETY: `resource` and `heap` are live, and each array is a one-entry local or the run's own
-            // count.
-            unsafe {
-                self.queue.UpdateTileMappings(
-                    resource,
-                    1,
-                    Some(&coordinate),
-                    Some(&region),
-                    Some(heap),
-                    1,
-                    Some(&D3D12_TILE_RANGE_FLAG_NONE),
-                    Some(&range_start),
-                    Some(tiles),
-                    D3D12_TILE_MAPPING_FLAG_NONE,
-                );
-            }
-            tile_offset = tile_offset.checked_add(*tiles).ok_or(windows::Win32::Foundation::E_INVALIDARG)?;
+            crate::device::gpu_order::execute(&self.queue, || self.queue.ExecuteCommandLists(&[Some(command_list)]))?;
         }
         self.wait_for_queue()
     }
@@ -290,17 +270,97 @@ pub(super) fn transition_initial_state(
         .map_err(|error| error.code())
 }
 
+/// Bind `runs` of heap tiles to `resource` from its first tile on, and wait
+/// for the bindings.
 pub(super) fn map_reserved_tiles(
     device: &ID3D12Device,
-    slot: &std::sync::Mutex<Option<InitTransition>>,
     resource: &ID3D12Resource,
     runs: &[(ID3D12Heap, u32)],
 ) -> windows::core::Result<()> {
-    with_init_transition(device, slot, |runner| runner.map_tiles(resource, runs))
+    let (fence, value) = crate::device::gpu_order::bind(device, |queue| {
+        let mut tile_offset = 0u32;
+        for (heap, tiles) in runs {
+            let coordinate = D3D12_TILED_RESOURCE_COORDINATE { X: tile_offset, Y: 0, Z: 0, Subresource: 0 };
+            let region = D3D12_TILE_REGION_SIZE { NumTiles: *tiles, ..Default::default() };
+            let range_start = 0u32;
+            // SAFETY: `resource` and `heap` are live, and each array is a one-entry local or the run's own
+            // count.
+            unsafe {
+                queue.UpdateTileMappings(
+                    resource,
+                    1,
+                    Some(&coordinate),
+                    Some(&region),
+                    Some(heap),
+                    1,
+                    Some(&D3D12_TILE_RANGE_FLAG_NONE),
+                    Some(&range_start),
+                    Some(tiles),
+                    D3D12_TILE_MAPPING_FLAG_NONE,
+                );
+            }
+            tile_offset = tile_offset.checked_add(*tiles).ok_or(windows::Win32::Foundation::E_INVALIDARG)?;
+        }
+        Ok(())
+    })?;
+    crate::device::gpu_order::finish(&fence, value)
 }
 
-/// Initialize a newly placed buffer before it can be returned or submitted
-/// on another queue. All tiles of a new reserved resource start unmapped.
+/// The newest tile binding made on the initialization queue without a CPU
+/// wait: the queue's fence, and the value it reaches once the binding is
+/// done. A binding is only an order on the GPU, so the queue that will use
+/// the tiles waits for it there (`order`), and the thread that bound them
+/// goes on. Each title render thread used to wait for the queue at every
+/// address view over a new page buffer, and the others queued behind it
+/// for the queue's lock (ProjectScarlett run 207: 14–35% of those threads'
+/// time).
+#[derive(Default)]
+pub(crate) struct TileBinds(std::sync::Mutex<Option<(ID3D12Fence, u64)>>);
+
+impl TileBinds {
+    fn note(&self, fence: &ID3D12Fence, value: u64) {
+        let mut newest = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if newest.as_ref().is_none_or(|(known, at)| known != fence || *at < value) {
+            *newest = Some((fence.clone(), value));
+        }
+    }
+
+    /// Makes `queue` wait on the GPU for every binding noted so far that is
+    /// not done yet, so that what it runs next sees the tiles. True if it
+    /// had to wait.
+    pub(crate) fn order(&self, queue: &ID3D12CommandQueue) -> windows::core::Result<bool> {
+        let Some((fence, value)) = self.0.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+            return Ok(false);
+        };
+        // SAFETY: the fence is live; the call only reads its value.
+        if unsafe { fence.GetCompletedValue() } >= value {
+            return Ok(false);
+        }
+        crate::device::gpu_order::queue_wait(queue, &fence, value)?;
+        crate::commands::queue_trace::waited(queue, "wait for tile bindings", &fence, value);
+        Ok(true)
+    }
+}
+
+/// Bind the tiles of a reserved resource nothing has used yet, without
+/// waiting for the queue: work that uses it waits for `binds` first.
+fn bind_new_tiles(
+    device: &ID3D12Device,
+    binds: &TileBinds,
+    resource: &ID3D12Resource,
+    tiles: &[(u32, Option<&super::GpuTile>)],
+) -> windows::core::Result<()> {
+    let (fence, value) = crate::device::gpu_order::bind(device, |queue| {
+        crate::commands::page_mapping::update_tiles(queue, resource, tiles, D3D12_TILE_MAPPING_FLAG_NONE);
+        Ok(())
+    })?;
+    binds.note(&fence, value);
+    Ok(())
+}
+
+/// Initialize a newly placed buffer before it can be submitted. All tiles of
+/// a new reserved resource start unmapped; every title batch waits for the
+/// bindings on its queue first (`commands::submit`).
 pub(crate) fn initialize_gpu_tiles(
     device: &Device,
     resource: &ID3D12Resource,
@@ -312,37 +372,37 @@ pub(crate) fn initialize_gpu_tiles(
     let count = u32::try_from(tiles.len()).map_err(|_| windows::Win32::Foundation::E_INVALIDARG)?;
     let binds: Vec<_> =
         (0..count).zip(tiles).filter(|(_, tile)| tile.is_some()).map(|(index, tile)| (index, tile.as_ref())).collect();
-    with_init_transition(&device.native, &device.state.init_transition, |runner| {
-        crate::commands::page_mapping::update_tiles(&runner.queue, resource, &binds, D3D12_TILE_MAPPING_FLAG_NONE);
-        runner.wait_for_queue()
-    })
+    bind_new_tiles(&device.native, &device.state.tile_binds, resource, &binds)
+}
+
+/// Makes `queue` wait on the GPU for the tile bindings of new reserved
+/// resources (`initialize_gpu_tiles`), before it runs work that may use them.
+pub(crate) fn order_after_tile_binds(device: &Device, queue: &ID3D12CommandQueue) -> windows::core::Result<bool> {
+    device.state.tile_binds.order(queue)
 }
 
 pub(crate) fn reset_gpu_tiles(device: &Device, resets: &[TileReset<'_>]) -> windows::core::Result<()> {
-    reset_native_gpu_tiles(&device.native, &device.state.init_transition, resets)
+    reset_native_gpu_tiles(&device.native, resets)
 }
 
 /// A reserved resource and the tiles to bind in it.
 pub(crate) type TileReset<'a> = (&'a ID3D12Resource, &'a [(u32, Option<super::GpuTile>)]);
 
-/// Bind the tiles of every resource on the initialization queue, then wait
-/// for them once. A wait per resource stalled the caller for each of the
-/// hundreds of page buffers one guest remap can touch.
-pub(crate) fn reset_native_gpu_tiles(
-    device: &ID3D12Device,
-    slot: &std::sync::Mutex<Option<InitTransition>>,
-    resets: &[TileReset<'_>],
-) -> windows::core::Result<()> {
+/// Bind the tiles of every resource in one go, then wait for them once. A
+/// wait per resource stalled the caller for each of the hundreds of page
+/// buffers one guest remap can touch.
+pub(crate) fn reset_native_gpu_tiles(device: &ID3D12Device, resets: &[TileReset<'_>]) -> windows::core::Result<()> {
     if resets.iter().all(|(_, changes)| changes.is_empty()) {
         return Ok(());
     }
-    with_init_transition(device, slot, |runner| {
+    let (fence, value) = crate::device::gpu_order::bind(device, |queue| {
         for (resource, changes) in resets {
             let binds: Vec<_> = changes.iter().map(|(index, tile)| (*index, tile.as_ref())).collect();
-            crate::commands::page_mapping::update_tiles(&runner.queue, resource, &binds, D3D12_TILE_MAPPING_FLAG_NONE);
+            crate::commands::page_mapping::update_tiles(queue, resource, &binds, D3D12_TILE_MAPPING_FLAG_NONE);
         }
-        runner.wait_for_queue()
-    })
+        Ok(())
+    })?;
+    crate::device::gpu_order::finish(&fence, value)
 }
 
 pub(super) fn packed_requirements(

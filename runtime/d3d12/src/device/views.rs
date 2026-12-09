@@ -16,14 +16,14 @@ use addressed::rebase_view;
 use addressed::{ROOT_VIEW_REACH, committed_region, committed_run, earlier_page, root_view_import, root_view_window};
 use addressed::{buffer_stride, element_stride};
 pub(crate) use addressed::{command_buffer_address, command_buffer_address_flags, root_view_address};
-#[cfg(test)]
-use creation::default_texture_uav_desc;
 pub(super) use creation::dsv;
 pub(super) use creation::rtv;
 pub(super) use creation::sampler;
 pub(super) use creation::sampler_x;
 pub(super) use creation::srv;
 pub(super) use creation::uav;
+#[cfg(test)]
+use creation::{default_texture_uav_desc, xbox_sampler_desc};
 pub(super) use mirrors::cbv;
 pub(crate) use mirrors::snapshot_cbv_mirrors;
 use mirrors::srv_mirror;

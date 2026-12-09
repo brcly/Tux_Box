@@ -185,8 +185,9 @@ impl Cache {
         unsafe {
             list.CopyBufferRegion(&buffer, 0, &staging, 0, bytes);
             list.Close()?;
-            queue.ExecuteCommandLists(&[Some(list.cast()?)]);
-            queue.Signal(&*fence, *value)?;
+            let list = list.cast()?;
+            crate::device::gpu_order::execute(queue, || queue.ExecuteCommandLists(&[Some(list)]))?;
+            crate::device::gpu_order::queue_signal(queue, fence, *value)?;
             if fence.GetCompletedValue() < *value {
                 let event = CreateEventW(None, false, false, None)?;
                 let set = fence.SetEventOnCompletion(*value, event);

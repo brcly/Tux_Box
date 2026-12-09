@@ -45,6 +45,37 @@ fn the_generation_moves_on_with_every_change_that_can_reveal_a_write() {
 }
 
 #[test]
+fn an_image_found_unwritten_at_every_batch_stays_unwritten_however_many_batches_finish() {
+    // Every batch asks about every image it binds. An image nobody writes was
+    // taken as written once more batches had finished since its gather than
+    // are remembered, about two frames in a busy title, and gathered again.
+    reset();
+    let texture = 0x1000..0x2000;
+    let mut seen = begin();
+    for _ in 0..FINISHED * 2 {
+        submitted_for_test(&[0x8000..0x9000], false);
+        finish();
+        let now = begin();
+        assert!(
+            !written_any_since_moving(core::slice::from_ref(&texture), &mut seen, now),
+            "only other pages were written"
+        );
+        assert_eq!(seen, now, "the next check starts here");
+    }
+    // A write is still found: by a batch in flight at the check, which leaves
+    // the starting point where it was, and once that batch has finished.
+    submitted_for_test(&[0x1800..0x1900], false);
+    let now = begin();
+    let before = seen;
+    assert!(written_any_since_moving(core::slice::from_ref(&texture), &mut seen, now));
+    assert_eq!(seen, before);
+    finish();
+    let now = begin();
+    assert!(written_any_since_moving(core::slice::from_ref(&texture), &mut seen, now), "finished after the last check");
+    reset();
+}
+
+#[test]
 fn only_live_imports_noted_since_a_count_are_given_again() {
     // A texture ahead of its pages is published when an import overlaps it.
     // Every batch asked that of every such texture against every import, so

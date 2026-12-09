@@ -143,8 +143,9 @@ fn read_with_gpu(device: &ID3D12Device, view: *mut c_void, abandoned: &mut bool)
     };
     // SAFETY: the list is closed and its resources are held here.
     let finished = unsafe {
-        queue.ExecuteCommandLists(&[Some(commands)]);
-        queue.Signal(&fence, 1).is_ok() && WaitForSingleObject(event.0, WAIT_MILLISECONDS) == WAIT_OBJECT_0
+        crate::device::gpu_order::execute(&queue, || queue.ExecuteCommandLists(&[Some(commands)])).is_ok()
+            && crate::device::gpu_order::queue_signal(&queue, &fence, 1).is_ok()
+            && WaitForSingleObject(event.0, WAIT_MILLISECONDS) == WAIT_OBJECT_0
     };
     if !finished {
         *abandoned = true;

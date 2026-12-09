@@ -236,7 +236,7 @@ impl Copier {
         // copy queue.
         unsafe {
             self.trace.list(&self.queue, kind, list, self.value);
-            self.queue.Signal(&self.fence, self.value)?;
+            crate::device::gpu_order::queue_signal(&self.queue, &self.fence, self.value)?;
             // A null event blocks until the fence reaches the value.
             self.fence.SetEventOnCompletion(self.value, HANDLE::default())?;
             if self.fence.GetCompletedValue() == u64::MAX {

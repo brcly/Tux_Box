@@ -1,8 +1,8 @@
 //! Finish a queue mapping and release the resources used by its earlier GPU work.
 use super::{BufferMapping, Queue};
-use crate::device::{GpuTile, InitTransition};
+use crate::device::GpuTile;
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, mpsc};
 use windows::Win32::Foundation::{E_FAIL, E_OUTOFMEMORY};
 use windows::Win32::Graphics::Direct3D12::ID3D12Fence;
 use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
@@ -14,7 +14,7 @@ pub(super) struct Holds {
     pub(super) tiles: Vec<GpuTile>,
 }
 
-type Publish = Box<dyn FnOnce(&Mutex<Option<InitTransition>>) -> Result<()> + Send>;
+type Publish = Box<dyn FnOnce() -> Result<()> + Send>;
 pub(super) struct Job {
     fence: ID3D12Fence,
     holds: Holds,
@@ -27,7 +27,7 @@ impl Job {
         fence: &ID3D12Fence,
         holds: Holds,
         error: Arc<AtomicI32>,
-        publish: impl FnOnce(&Mutex<Option<InitTransition>>) -> Result<()> + Send + 'static,
+        publish: impl FnOnce() -> Result<()> + Send + 'static,
     ) -> Self {
         Self { fence: fence.clone(), holds, error, publish: Box::new(publish) }
     }
@@ -45,7 +45,6 @@ impl Retirement {
             .name("TuxBox page mappings".into())
             .spawn(move || {
                 let wait = crate::diagnostics::WorkerFenceWait::new();
-                let init = Mutex::new(None);
                 for job in jobs {
                     let ready = wait.wait("page_mapping", &job.fence, 1);
                     if ready.is_err() {
@@ -57,7 +56,7 @@ impl Retirement {
                         if unsafe { job.fence.GetCompletedValue() } == u64::MAX {
                             return Err(DXGI_ERROR_DEVICE_REMOVED.into());
                         }
-                        (job.publish)(&init)
+                        (job.publish)()
                     });
                     if let Err(error) = result {
                         job.error.store(error.code().0, Ordering::Release);
@@ -67,7 +66,7 @@ impl Retirement {
                         ));
                     }
                     // SAFETY: the live fence belongs to this job and releases its native queue.
-                    if let Err(error) = unsafe { job.fence.Signal(2) } {
+                    if let Err(error) = crate::device::gpu_order::cpu_signal(|| unsafe { job.fence.Signal(2) }) {
                         job.error.store(error.code().0, Ordering::Release);
                         crate::diagnostics::recording_error(format_args!(
                             "releasing queue after page mapping failed {:?}",

@@ -371,3 +371,75 @@ fn a_rewritten_root_parameter_keeps_a_pixel_copy_at_its_declared_register() {
         assert_eq!((copy.visibility, format!("{:?}", copy.kind)), (5, declared));
     }
 }
+
+/// With read residency a draw's whole heap is narrowed to the views its
+/// programs note reading, so a mesh stage that indexes the heap must note its
+/// reads too. It does only where the bitmap's root UAV is visible to it.
+/// ProjectScarlett's deferred meshes read their vertex colours from a heap
+/// Texture1D: hidden from the bitmap, the texture was never gathered, read
+/// zero, and the pixel stage wrote zero albedo (black walls).
+#[test]
+#[cfg_attr(miri, ignore = "calls D3D12CreateDevice, which Miri cannot emulate")]
+fn a_mesh_stage_that_indexes_the_heap_sees_the_bitmap_it_notes_reads_in() {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    if !crate::device::placement::read_residency_enabled() {
+        return;
+    }
+    let mut device: Option<ID3D12Device> = None;
+    if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device) }.is_err() {
+        return;
+    }
+    let device = device.unwrap();
+    let range = D3D12_DESCRIPTOR_RANGE1 {
+        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+        NumDescriptors: 1,
+        BaseShaderRegister: 4,
+        RegisterSpace: 1,
+        ..Default::default()
+    };
+    let table = D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 { NumDescriptorRanges: 1, pDescriptorRanges: &range },
+        },
+    };
+    let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+        Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+        Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+            Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                NumParameters: 1,
+                pParameters: &table,
+                Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED,
+                ..Default::default()
+            },
+        },
+    };
+    let mut blob = None;
+    unsafe { D3D12SerializeVersionedRootSignature(&desc, &mut blob, None) }.unwrap();
+    let blob = blob.unwrap();
+    let root =
+        RootSource::new(unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast(), blob.GetBufferSize()) });
+    for gains in [MeshRoot::Mapped, MeshRoot::Strided] {
+        let table =
+            reflected(&device, &root, &console_mesh(), None, 0, &[], gains).unwrap().expect("a reflected table");
+        let slot = table.heap_writes.expect("a root that indexes the heap takes the bitmap");
+        let host = parse_rts0(table.layout.payload()).unwrap();
+        let bitmap = &host.params[slot as usize];
+        assert!(
+            matches!(
+                bitmap.kind,
+                RootParamKind::Descriptor {
+                    kind: 4,
+                    register: tuxbox_dxbc::heap_writes::REGISTER,
+                    space: tuxbox_dxbc::heap_writes::SPACE
+                }
+            ),
+            "{:?}",
+            bitmap.kind
+        );
+        // 0 is every stage, 7 the mesh stage; the amplification stage (6)
+        // indexes the heap through the same root.
+        assert_eq!(bitmap.visibility, 0, "{gains:?}");
+    }
+}

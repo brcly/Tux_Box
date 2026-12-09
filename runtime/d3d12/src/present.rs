@@ -273,7 +273,7 @@ impl SwapChain {
             let submitted = submit(ID3D12CommandList::clone(&frame.list));
             // A later failure in placement tracking can follow a native
             // ExecuteCommandLists. Retire the frame even on that error.
-            if let Err(error) = queue.Signal(&self.fence, self.next) {
+            if let Err(error) = crate::device::gpu_order::queue_signal(queue, &self.fence, self.next) {
                 self.failed_signal = Some((error.code(), queue.clone()));
                 return Err(error);
             }
@@ -294,8 +294,8 @@ impl SwapChain {
     }
     fn drain(&self) -> Result<()> {
         if let Some((_, queue)) = &self.failed_signal {
-            // SAFETY: this marker follows the unfenced copy on its original queue.
-            unsafe { queue.Signal(&self.fence, self.next)? };
+            // This marker follows the unfenced copy on its original queue.
+            crate::device::gpu_order::queue_signal(queue, &self.fence, self.next)?;
             wait_for(&self.fence, self.next)?;
         }
         for frame in &self.frames {

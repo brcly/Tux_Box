@@ -1,5 +1,7 @@
 #[path = "allocation_regressions.rs"]
 mod regressions;
+#[path = "allocation_tile_binds.rs"]
+mod tile_binds;
 
 use super::{
     copy_footprint_desc, initial_barrier_layout, packed_uav_formats, packed_uav_raw_format, supports_typed_uav,
@@ -1106,10 +1108,9 @@ fn tile_resets_across_buffers_wait_for_the_queue_once() {
         .collect();
     let clear = [(0, None), (1, None)];
     let resets: Vec<_> = buffers.iter().map(|buffer| (buffer, &clear[..])).collect();
-    let slot = std::sync::Mutex::new(None);
-    super::reset_native_gpu_tiles(&device, &slot, &resets).unwrap();
+    let before = crate::device::gpu_order::bindings(&device);
+    super::reset_native_gpu_tiles(&device, &resets).unwrap();
     // One remap reached hundreds of page buffers in ProjectScarlett. A wait
     // for each held the submission for each buffer in turn.
-    let waits = slot.lock().unwrap().as_ref().map(|runner: &super::InitTransition| runner.value);
-    assert_eq!(waits, Some(1));
+    assert_eq!(crate::device::gpu_order::bindings(&device) - before, 1);
 }

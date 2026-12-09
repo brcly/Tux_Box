@@ -229,6 +229,15 @@ unsafe fn execute_locked(queue: &Queue, count: u32, lists: *const *mut c_void, f
         unsafe { forget_label_writes(queue, guest) };
         return;
     }
+    // Page buffers made since this queue's last batch had their tiles bound
+    // without a CPU wait. Everything this batch runs here, and every copy
+    // worker that waits for this queue, comes after that.
+    if let Err(error) = device::order_after_tile_binds(device, &queue.native) {
+        reject(queue, error.code());
+        // SAFETY: guest entries satisfy the slot contract and the batch did not execute.
+        unsafe { forget_label_writes(queue, guest) };
+        return;
+    }
     // Mirrors exist only when a constant-buffer or address-SRV import failed.
     // The count is zero for every boot that has not hit that path.
     crate::device::snapshot_cbv_mirrors();
@@ -423,7 +432,11 @@ unsafe fn execute_locked(queue: &Queue, count: u32, lists: *const *mut c_void, f
                             interleaved(host, copies, |lists, handoff| {
                                 memory_wait::run(
                                     queue,
-                                    if handoff { "ordered texture copy" } else { "guest lists" },
+                                    if handoff {
+                                        "ordered texture copy"
+                                    } else {
+                                        crate::diagnostics::queue_time::GUEST_LISTS
+                                    },
                                     lists,
                                 )
                             })
@@ -432,7 +445,7 @@ unsafe fn execute_locked(queue: &Queue, count: u32, lists: *const *mut c_void, f
                         if let Some(rf) = retire {
                             let val = rf.next.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
                             let val = if val == u64::MAX { 1 } else { val };
-                            if let Err(error) = queue.native.Signal(&rf.fence, val) {
+                            if let Err(error) = device::gpu_order::queue_signal(&queue.native, &rf.fence, val) {
                                 // Native work already reached the queue; retain pins rather than
                                 // exposing live GPU reads to immediate reuse.
                                 pending.disarm();
@@ -456,7 +469,7 @@ unsafe fn execute_locked(queue: &Queue, count: u32, lists: *const *mut c_void, f
                             let rf = queue.state.retire_fence(&queue.native)?;
                             let val = rf.next.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
                             let val = if val == u64::MAX { 1 } else { val };
-                            queue.native.Signal(&rf.fence, val)?;
+                            device::gpu_order::queue_signal(&queue.native, &rf.fence, val)?;
                             let pair = (rf.fence.clone(), val);
                             completed_fence = Some(pair.clone());
                             Ok(pair)
@@ -481,7 +494,7 @@ unsafe fn execute_locked(queue: &Queue, count: u32, lists: *const *mut c_void, f
                             queue.native.GetDevice(&mut device)?;
                             let device = device.ok_or(E_INVALIDARG)?;
                             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-                            queue.native.Signal(&fence, 1)?;
+                            device::gpu_order::queue_signal(&queue.native, &fence, 1)?;
                             fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default())?;
                             for (label, sample) in trace_samples.borrow().iter() {
                                 sample.report(label);
@@ -583,7 +596,13 @@ unsafe fn queue_fence_locked<const WAIT: bool>(queue: &Queue, fence: *mut c_void
     }
     let method = if WAIT { queue.native.vtable().Wait } else { queue.native.vtable().Signal };
     // SAFETY: `method` is the queue's own Signal or Wait, called on its live native with a live native fence.
-    let status = unsafe { method(queue.native.as_raw(), fence.as_raw(), value) };
+    let native = || unsafe { method(queue.native.as_raw(), fence.as_raw(), value) }.ok();
+    let ordered = if WAIT {
+        device::gpu_order::wait(&queue.native, fence, value, native)
+    } else {
+        device::gpu_order::signal(&queue.native, fence, value, native)
+    };
+    let status = ordered.map_or_else(|error| error.code(), |()| S_OK);
     if WAIT
         && status.is_ok()
         && let Err(error) = super::page_mapping::note_guest_gate(queue)

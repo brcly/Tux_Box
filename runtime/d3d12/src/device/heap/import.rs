@@ -97,7 +97,6 @@ impl ImportedHeap {
 pub(super) fn import_scattered_buffer(
     native_device: &ID3D12Device,
     page_pools: &super::pages::PagePools,
-    init_transition: &std::sync::Mutex<Option<super::super::allocation::InitTransition>>,
     offset: u64,
     desc: &D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
@@ -170,7 +169,7 @@ pub(super) fn import_scattered_buffer(
     // SAFETY: `reserved_desc` is a local and `resource` a local output.
     unsafe { native_device.CreateReservedResource(&reserved_desc, state, None, &mut resource)? };
     let resource: ID3D12Resource = resource.ok_or(E_POINTER)?;
-    super::super::allocation::map_reserved_tiles(native_device, init_transition, &resource, &heaps)?;
+    super::super::allocation::map_reserved_tiles(native_device, &resource, &heaps)?;
     drop(heaps);
     let primary = piece_heaps[0].native.clone();
     let heap = Arc::new(ImportedHeap::scattered(primary, piece_heaps, pin));
@@ -274,7 +273,6 @@ fn import_buffer(
             return import_scattered_buffer(
                 &device.native,
                 &device.state.page_pools,
-                &device.state.init_transition,
                 offset,
                 desc,
                 state,

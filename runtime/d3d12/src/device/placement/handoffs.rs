@@ -203,9 +203,9 @@ pub(super) fn plan(
     narrow: Option<&dyn Fn(&Texture) -> bool>,
     stable_gate: bool,
 ) -> Result<Vec<queue_use::Batch>> {
-    let mapped = |texture: &Arc<Texture>| texture.queue_mapping().is_some() || texture.mapped_pages().is_some();
+    let mapped = |texture: &Arc<Texture>| texture.has_queue_backing() || texture.mapped_pages().is_some();
     let direct = copies.conflicts(|| reads.iter().any(mapped), || writes.iter().any(mapped));
-    let unbacked = || reads.iter().chain(writes).any(|t| t.queue_backing().is_none());
+    let unbacked = || reads.iter().chain(writes).any(|t| !t.has_queue_backing());
     let overlap = || remapped::conflicts_in_batch(device, reads, writes, buffers, heaps, stable_gate);
     if !order(!phases.is_empty(), direct, copies.untracked, unbacked, overlap)? {
         return Ok(Vec::new());

@@ -184,8 +184,8 @@ impl Builder {
         unsafe {
             self.list.Close()?;
             self.pending = Some(pending);
-            self.queue.ExecuteCommandLists(&[Some(list)]);
-            self.queue.Signal(&self.fence, self.tick)?;
+            crate::device::gpu_order::execute(&self.queue, || self.queue.ExecuteCommandLists(&[Some(list)]))?;
+            crate::device::gpu_order::queue_signal(&self.queue, &self.fence, self.tick)?;
             self.fence.SetEventOnCompletion(self.tick, HANDLE::default())?;
             if self.fence.GetCompletedValue() != self.tick {
                 return Err(E_FAIL.into());
@@ -285,7 +285,9 @@ impl Drop for Builder {
             // SAFETY: the queue and fence are this builder's own and live; a null event makes the call block
             // until the fence is reached.
             unsafe {
-                if self.fence.GetCompletedValue() < self.tick && self.queue.Signal(&self.fence, self.tick).is_ok() {
+                if self.fence.GetCompletedValue() < self.tick
+                    && crate::device::gpu_order::queue_signal(&self.queue, &self.fence, self.tick).is_ok()
+                {
                     let _ = self.fence.SetEventOnCompletion(self.tick, HANDLE::default());
                 }
             }

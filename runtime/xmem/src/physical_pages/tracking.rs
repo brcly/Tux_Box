@@ -211,6 +211,9 @@ pub(super) struct Tracking {
     pub(super) scan_buffer: usize,
     #[cfg(test)]
     pub(super) scan_calls: u64,
+    /// Section pages a scan looked at, for tests.
+    #[cfg(test)]
+    pub(super) section_visits: u64,
 }
 
 impl Tracking {
@@ -755,14 +758,17 @@ impl Pool {
             tracking.buffer.resize(capacity, 0);
         }
         let mut dirty_pages = 0u64;
-        for &host in &tracking.sections {
-            if let Some(&token) = tracking.targets.get(&host)
-                && super::section_watch::take(token)
+        // Only the section pages written since the last scan: each armed
+        // token is a section target's (`rearm` arms it, `drop_target` and
+        // `drop_target_at` disarm it as it leaves the list).
+        super::section_watch::take_written(|token| {
+            #[cfg(test)]
             {
-                tracking.mark(token, WRITTEN);
-                dirty_pages += 1;
+                tracking.section_visits += 1;
             }
-        }
+            tracking.mark(token, WRITTEN);
+            dirty_pages += 1;
+        });
         let mut buffer = std::mem::take(&mut tracking.buffer);
         let gww_begin = trace.then(std::time::Instant::now);
         for run in &tracking.runs {
@@ -991,9 +997,10 @@ pub extern "system" fn note_physical_write(address: u64, bytes: u64) {
 
 /// Makes `address..address + bytes` writable by the kernel. A page that XMem
 /// watches by protection (`section_watch`) is marked written and left
-/// read-write until the next scan, since a kernel write into a protected page
-/// fails instead of faulting. Call it before a `ReadFile` or
-/// `WriteProcessMemory` into title memory; it does nothing when no page is
+/// read-write until `TuxBoxFinishKernelWrite` over the same range, since a
+/// kernel write into a protected page fails instead of faulting. Call it
+/// before a `ReadFile` or `WriteProcessMemory` into title memory, and the
+/// other once the write has landed or failed; it does nothing when no page is
 /// watched that way.
 #[unsafe(export_name = "TuxBoxPrepareKernelWrite")]
 pub extern "system" fn prepare_kernel_write(address: u64, bytes: u64) {
@@ -1009,6 +1016,15 @@ pub extern "system" fn prepare_kernel_write(address: u64, bytes: u64) {
                 }
             }
         }
+    }
+}
+
+/// Ends a kernel write `TuxBoxPrepareKernelWrite` began over the same range.
+/// Its pages are reported written by the next scan, which protects them again.
+#[unsafe(export_name = "TuxBoxFinishKernelWrite")]
+pub extern "system" fn finish_kernel_write(address: u64, bytes: u64) {
+    if let Some((start, end)) = page_range(address, bytes) {
+        super::section_watch::finish(start, end);
     }
 }
 

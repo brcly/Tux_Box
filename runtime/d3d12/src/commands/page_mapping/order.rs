@@ -62,8 +62,8 @@ pub(in crate::commands) fn checkpoint(queue: &Queue) -> Result<u64> {
         })
         .map_err(|_| E_OUTOFMEMORY)?
         + 1;
-    // SAFETY: the queue and its fence are live; the submission lock orders signals.
-    unsafe { queue.native.Signal(&timeline.fence, value)? };
+    // The submission lock orders signals.
+    crate::device::gpu_order::queue_signal(&queue.native, &timeline.fence, value)?;
     Ok(value)
 }
 

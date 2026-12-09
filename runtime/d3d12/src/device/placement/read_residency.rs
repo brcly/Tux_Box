@@ -16,6 +16,14 @@
 //! stay as they are until a program reads one: that read finds the image
 //! unbacked or stale, and the next batch backs and refreshes it.
 //!
+//! A texture placed within the last [`PLACED_MS`] milliseconds counts as read,
+//! unless it lies over remapped pages, which the host can stage only between
+//! batches of an idle queue.
+//! The title places streamed textures by the hundred a frame, shortly before
+//! it draws with them; gathered only after a read, each would be sampled
+//! unbacked, as zeros, by its first draws. In a cutscene, where nearly every
+//! frame is a new shot, that showed black faces and missing walls.
+//!
 //! Every index a heap can hold has its own bit: a D3D12 heap holds at most a
 //! million descriptors. The read half's bit 0 marks an index past them, which
 //! names no view, such as a lane that bound a view it never reads.
@@ -38,6 +46,13 @@ static WINDOW_MS: LazyLock<u64> = LazyLock::new(|| {
     std::env::var("TUXBOX_READ_RESIDENCY_WINDOW_MS").ok().and_then(|text| text.trim().parse().ok()).unwrap_or(10_000)
 });
 
+/// Milliseconds a placement counts as a read, so the batches after it gather
+/// the texture before a program samples it. `TUXBOX_READ_RESIDENCY_PLACED_MS`
+/// overrides it; `0` turns the presumption off.
+static PLACED_MS: LazyLock<u64> = LazyLock::new(|| {
+    std::env::var("TUXBOX_READ_RESIDENCY_PLACED_MS").ok().and_then(|text| text.trim().parse().ok()).unwrap_or(3_000)
+});
+
 /// The process start read stamps measure from. Monotonic, so a clock
 /// correction can neither hold textures gathered nor drop them early.
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
@@ -53,11 +68,42 @@ fn stamp_ms(elapsed: Duration) -> u64 {
 }
 
 /// When a bindless program last read a texture: the frame plus one and
-/// [`millis`]. Zero in either means never.
+/// [`millis`]. Zero in either means never. `placed` is the [`millis`] the
+/// texture was placed at, zero for one stamped otherwise.
 #[derive(Default)]
 pub(super) struct ReadStamp {
     frame: AtomicU64,
     at: AtomicU64,
+    placed: AtomicU64,
+}
+
+impl ReadStamp {
+    /// The stamp of a texture placed now.
+    pub(super) fn placed() -> Self {
+        Self::placed_at(millis())
+    }
+
+    pub(super) fn placed_at(at: u64) -> Self {
+        Self { placed: AtomicU64::new(at), ..Self::default() }
+    }
+
+    /// Counts the texture as placed now, so the next batches gather it.
+    pub(super) fn place_again(&self) {
+        self.placed.store(millis(), Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_placed_for_test(&self, at: u64) {
+        self.placed.store(at, Ordering::Relaxed);
+    }
+}
+
+/// Whether a gather at `frame` and `now_ms` keeps the texture `stamp`
+/// belongs to: read within both windows, or placed within `placed_ms`.
+fn kept(stamp: &ReadStamp, frame: u64, now_ms: u64, window_ms: u64, placed_ms: u64) -> bool {
+    let read = within(stamp.frame.load(Ordering::Relaxed), frame)
+        && within_ms(stamp.at.load(Ordering::Relaxed), now_ms, window_ms);
+    read || (placed_ms != 0 && within_ms(stamp.placed.load(Ordering::Relaxed), now_ms, placed_ms))
 }
 
 /// Whether a read stamped at `stamp` millis is within `window_ms` of `now_ms`.
@@ -107,8 +153,11 @@ pub(super) struct Gather {
 
 impl Gather {
     pub(super) fn keep(&self, texture: &Texture) -> bool {
-        let kept = within(texture.read.frame.load(Ordering::Relaxed), frame())
-            && within_ms(texture.read.at.load(Ordering::Relaxed), millis(), *WINDOW_MS);
+        // A texture over remapped pages is staged by the host only once its
+        // queue has retired (`page_remap::can_stage`); presuming a read would
+        // stage it at batches that cannot, so it waits for a real read.
+        let placed_ms = if texture.mapped_pages().is_some() { 0 } else { *PLACED_MS };
+        let kept = kept(&texture.read, frame(), millis(), *WINDOW_MS, placed_ms);
         if kept {
             self.kept.set(self.kept.get() + 1);
             self.kept_bytes.set(self.kept_bytes.get() + texture.size);

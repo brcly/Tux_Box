@@ -66,6 +66,28 @@ fn is_reserved(resource: &ID3D12Resource) -> Result<bool, HRESULT> {
     }
 }
 
+/// Runs the title's own tile operation `op` in the order of all tile
+/// bindings (`device::gpu_order`), after its queue's earlier work. A queue
+/// held at a wait for a signal not queued yet cannot be waited for; the
+/// operation then runs on the queue itself, unordered against the others.
+fn ordered(queue: &Queue, op: impl Fn(&ID3D12CommandQueue)) -> Result<(), HRESULT> {
+    // SAFETY: the queue retains its controlling guest device (`commands` module docs).
+    let device = unsafe { &*parent(&queue.parent).cast::<device::Device>() };
+    let bound = device::gpu_order::bind_after(&device.native, &queue.native, |bind| {
+        op(bind);
+        Ok(())
+    })
+    .map_err(|error| error.code())?;
+    if bound.is_none() {
+        static HELD: std::sync::Once = std::sync::Once::new();
+        crate::diagnostics::log_once(&HELD, || {
+            "title tile mapping on a queue held at a wait; it runs unordered against other queues".to_owned()
+        });
+        op(&queue.native);
+    }
+    Ok(())
+}
+
 fn poison(queue: &Queue, error: HRESULT, detail: &str) {
     let _ = queue.state.placement.error.compare_exchange(HRESULT(0).0, error.0, Ordering::AcqRel, Ordering::Acquire);
     static FIRST: std::sync::Once = std::sync::Once::new();
@@ -116,8 +138,8 @@ pub(super) unsafe extern "system" fn update(
         };
         // SAFETY: the arrays hold the counts `regions` and `ranges` checked above (the proxy contract), and
         // the resource and heap are live.
-        unsafe {
-            queue.native.UpdateTileMappings(
+        ordered(queue, |on| unsafe {
+            on.UpdateTileMappings(
                 &resource.native,
                 region_count,
                 (!coordinates.is_null()).then_some(coordinates),
@@ -129,8 +151,7 @@ pub(super) unsafe extern "system" fn update(
                 (!counts.is_null()).then_some(counts),
                 flags,
             );
-        }
-        Ok(())
+        })
     })();
     if let Err(error) = outcome {
         poison(queue, error, "UpdateTileMappings");
@@ -172,8 +193,8 @@ pub(super) unsafe extern "system" fn copy(
         }
         // SAFETY: the coordinates and size are non-null (checked above) and valid (the proxy contract), and
         // both resources are live.
-        unsafe {
-            queue.native.CopyTileMappings(
+        ordered(queue, |on| unsafe {
+            on.CopyTileMappings(
                 &destination.native,
                 destination_coordinate,
                 &source.native,
@@ -181,8 +202,7 @@ pub(super) unsafe extern "system" fn copy(
                 size,
                 flags,
             );
-        }
-        Ok(())
+        })
     })();
     if let Err(error) = outcome {
         poison(queue, error, "CopyTileMappings");

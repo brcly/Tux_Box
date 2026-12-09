@@ -177,6 +177,11 @@ pub(crate) fn supports_gpu_tiles(device: &Device) -> bool {
     gpu_tile_tier(device).0 >= D3D12_TILED_RESOURCES_TIER_1.0
 }
 
+/// Whether `texture_page_buffer` can give a buffer on this host.
+pub(crate) fn supports_texture_page_buffers(device: &Device) -> bool {
+    gpu_tile_tier(device).0 >= D3D12_TILED_RESOURCES_TIER_2.0
+}
+
 /// A private view of the same GPU pages as the translated image. A gather
 /// can touch an unbound tile, whose zero reads and discarded stores need tier 2.
 pub(crate) fn texture_page_buffer(device: &Device, bytes: u64) -> windows::core::Result<Option<ID3D12Resource>> {

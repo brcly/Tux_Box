@@ -6,7 +6,8 @@ mod pages;
 pub(crate) use backing::{gpu_reservation, unmapped_gpu_page};
 pub(super) use gpu_tiles::unbacked_reservation_page;
 pub(crate) use gpu_tiles::{
-    GpuTile, gpu_buffer_for_recording, gpu_buffer_for_view, gpu_tile, supports_gpu_tiles, texture_page_buffer,
+    GpuTile, gpu_buffer_for_recording, gpu_buffer_for_view, gpu_tile, supports_gpu_tiles,
+    supports_texture_page_buffers, texture_page_buffer,
 };
 mod shadow;
 mod virtual_place;

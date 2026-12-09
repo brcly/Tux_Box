@@ -4,7 +4,7 @@
 use super::queue_copies::{Deferral, QueuedCopies, gpu_hosts};
 use super::{QueueAccess, Texture, ahead, gpu_writes, lock, remapped};
 use crate::submit_profile::{Step, Tally};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use windows::Win32::Foundation::{E_FAIL, E_OUTOFMEMORY, S_OK};
@@ -12,20 +12,66 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
 use windows::core::{Interface, Result};
 
+/// The images segments hold now: those copied, and how many segments write
+/// each of the others.
+#[derive(Default)]
+struct Busy {
+    copied: HashSet<usize>,
+    written: HashMap<usize, usize>,
+}
+
+impl Busy {
+    fn contains(&self, image: &usize) -> bool {
+        self.copied.contains(image) || self.written.contains_key(image)
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.copied.is_empty() && self.written.is_empty()
+    }
+
+    fn blocks(&self, lease: &Lease) -> bool {
+        lease.copied.iter().any(|image| self.contains(image))
+            || lease.written.iter().any(|image| self.copied.contains(image))
+    }
+
+    fn take(&mut self, lease: &Lease) {
+        self.copied.extend(&lease.copied);
+        for image in &lease.written {
+            *self.written.entry(*image).or_default() += 1;
+        }
+    }
+
+    fn give(&mut self, lease: &Lease) {
+        for image in &lease.copied {
+            self.copied.remove(image);
+        }
+        for image in &lease.written {
+            if let Some(count) = self.written.get_mut(image) {
+                *count -= 1;
+                if *count == 0 {
+                    self.written.remove(image);
+                }
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Images {
-    busy: Mutex<HashSet<usize>>,
+    busy: Mutex<Busy>,
     released: Condvar,
 }
 
 impl Images {
-    /// Take `images` exclusively when `hold` is set. A batch whose copies are
-    /// all fresh (nothing to copy) skips the exclusivity entirely: no one is
-    /// copying the images, so nobody needs to hold them, and two queues never
-    /// wait on each other.
+    /// Take `images` when `hold` is set: a copied image waits until no other
+    /// segment holds it, a written one until no other segment copies it. A
+    /// batch whose copies are all fresh (nothing to copy) skips the
+    /// exclusivity entirely: no one is copying the images, so nobody needs to
+    /// hold them, and two queues never wait on each other.
     fn at_head(
         &self,
-        images: &[usize],
+        images: &Lease,
         hold: bool,
         arrive: impl FnOnce() -> Result<()>,
         run: impl FnOnce() -> Result<()>,
@@ -36,15 +82,12 @@ impl Images {
         }
         let mut busy = self
             .released
-            .wait_while(lock(&self.busy), |busy| images.iter().any(|image| busy.contains(image)))
+            .wait_while(lock(&self.busy), |busy| busy.blocks(images))
             .unwrap_or_else(|error| error.into_inner());
-        busy.extend(images);
+        busy.take(images);
         drop(busy);
         let result = run();
-        let mut busy = lock(&self.busy);
-        for key in images {
-            busy.remove(key);
-        }
+        lock(&self.busy).give(images);
         self.released.notify_all();
         result
     }
@@ -52,7 +95,7 @@ impl Images {
 
 struct Job {
     fence: ID3D12Fence,
-    images: Vec<usize>,
+    images: Lease,
     /// Whether this job copies anything. A batch whose reads are all fresh may
     /// skip the exclusivity, but it still holds the images alive.
     hold: bool,
@@ -76,6 +119,7 @@ fn regather(
     fence: &ID3D12Fence,
     record: impl FnOnce() -> Result<QueuedCopies>,
     queue: impl FnOnce() -> Result<ID3D12CommandQueue>,
+    trace: &crate::diagnostics::copy_trace::QueueTrace,
 ) -> Result<QueuedCopies> {
     let run = || -> Result<QueuedCopies> {
         let copies = record()?;
@@ -84,19 +128,22 @@ fn regather(
         }
         let queue = queue()?;
         let lists: Vec<Option<ID3D12CommandList>> = copies.before.iter().cloned().map(Some).collect();
-        // SAFETY: the lists are closed recordings of the queue's type, kept
-        // alive by `copies`; the fence is the gated queue's private one.
-        unsafe {
-            queue.ExecuteCommandLists(&lists);
-            queue.Signal(fence, 2)?;
-        }
+        let first = copies.before[0].as_raw().addr();
+        let mut executed = Ok(());
+        trace.around(&queue, "texture regather", first, lists.len() as u64, Vec::new, || {
+            // SAFETY: the lists are closed recordings of the queue's type, kept alive by `copies`.
+            executed = crate::device::gpu_order::execute(&queue, || unsafe { queue.ExecuteCommandLists(&lists) });
+        });
+        executed?;
+        // The fence is the gated queue's private one.
+        crate::device::gpu_order::queue_signal(&queue, fence, 2)?;
         Ok(copies)
     };
     let result = run();
     if result.as_ref().is_ok_and(|copies| copies.before.is_empty()) || result.is_err() {
         // A queue held forever stops the title; a failure is reported instead.
         // SAFETY: this private fence releases only the gated queue.
-        unsafe { fence.Signal(2).or_else(|_| fence.Signal(2))? };
+        crate::device::gpu_order::cpu_signal(|| unsafe { fence.Signal(2).or_else(|_| fence.Signal(2)) })?;
     }
     result
 }
@@ -133,6 +180,8 @@ impl Worker {
         let errors = [access.error.clone(), failed.clone()];
         let device = device.clone();
         let mut own: Option<ID3D12CommandQueue> = None;
+        // The regathers' own queue, traced like the guest queues.
+        let trace = crate::diagnostics::copy_trace::QueueTrace::default();
         std::thread::Builder::new()
             .name("TuxBox queued texture copies".into())
             .spawn(move || {
@@ -148,47 +197,103 @@ impl Worker {
                 };
                 for mut job in jobs {
                     let mut _kept = None;
-                    let done = images.at_head(
-                        &job.images,
-                        job.hold,
-                        || wait(&waiter, &job.fence, 1),
-                        || {
-                            if let Some(record) = job.regather.take() {
-                                let queue = || -> Result<ID3D12CommandQueue> {
-                                    if let Some(queue) = &own {
-                                        return Ok(queue.clone());
+                    // A regather is recorded once its queue has passed the
+                    // wait, before taking images: it then holds only those it
+                    // copies, besides the batch's own.
+                    let mut gathered = None;
+                    let mut held = std::borrow::Cow::Borrowed(&job.images);
+                    let arrived = match job.regather.take() {
+                        Some(record) => wait(&waiter, &job.fence, 1).map(|()| {
+                            let copies = record();
+                            held = std::borrow::Cow::Owned(regather_images(&job.images, &copies));
+                            gathered = Some(copies);
+                        }),
+                        None => wait(&waiter, &job.fence, 1),
+                    };
+                    let done = arrived.and_then(|()| {
+                        images.at_head(
+                            &held,
+                            job.hold,
+                            || Ok(()),
+                            || {
+                                if let Some(copies) = gathered.take() {
+                                    let record = move || copies;
+                                    let queue = || -> Result<ID3D12CommandQueue> {
+                                        if let Some(queue) = &own {
+                                            return Ok(queue.clone());
+                                        }
+                                        let desc = D3D12_COMMAND_QUEUE_DESC { Type: kind, ..Default::default() };
+                                        // SAFETY: `device` is live; the description is a local.
+                                        let made: ID3D12CommandQueue = unsafe { device.CreateCommandQueue(&desc)? };
+                                        Ok(own.insert(made).clone())
+                                    };
+                                    match regather(&job.fence, record, queue, &trace) {
+                                        Ok(copies) => _kept = Some(copies),
+                                        Err(error) => {
+                                            let _ = remember(Err(error));
+                                        }
                                     }
-                                    let desc = D3D12_COMMAND_QUEUE_DESC { Type: kind, ..Default::default() };
-                                    // SAFETY: `device` is live; the description is a local.
-                                    let made: ID3D12CommandQueue = unsafe { device.CreateCommandQueue(&desc)? };
-                                    Ok(own.insert(made).clone())
-                                };
-                                match regather(&job.fence, record, queue) {
-                                    Ok(copies) => _kept = Some(copies),
-                                    Err(error) => {
-                                        let _ = remember(Err(error));
-                                    }
+                                } else {
+                                    // SAFETY: this private fence releases only this recording on its native queue.
+                                    let _ = remember(crate::device::gpu_order::cpu_signal(|| unsafe {
+                                        job.fence.Signal(2).or_else(|_| job.fence.Signal(2))
+                                    }));
                                 }
-                            } else {
-                                // SAFETY: this private fence releases only this recording on its native queue.
-                                let _ = remember(unsafe { job.fence.Signal(2).or_else(|_| job.fence.Signal(2)) });
-                            }
-                            wait(&waiter, &job.fence, 3)?;
-                            if job.writes {
-                                remapped::PUBLICATIONS.fetch_add(1, Ordering::Release);
-                            }
-                            Ok(())
-                        },
-                    );
+                                wait(&waiter, &job.fence, 3)?;
+                                if job.writes {
+                                    remapped::PUBLICATIONS.fetch_add(1, Ordering::Release);
+                                }
+                                Ok(())
+                            },
+                        )
+                    });
                     if remember(done).is_ok() {
                         // SAFETY: later title signals must observe the CPU cache invalidation above.
-                        let _ = remember(unsafe { job.fence.Signal(4).or_else(|_| job.fence.Signal(4)) });
+                        let _ = remember(crate::device::gpu_order::cpu_signal(|| unsafe {
+                            job.fence.Signal(4).or_else(|_| job.fence.Signal(4))
+                        }));
                     }
                 }
             })
             .map_err(|_| E_OUTOFMEMORY)?;
         Ok(access.copies.get_or_init(|| Self(sender)))
     }
+}
+
+/// The images a segment takes (`Images::at_head`), sorted and distinct.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Lease {
+    /// Images its copies gather, scatter or publish: no other segment may
+    /// use them meanwhile.
+    pub(super) copied: Vec<usize>,
+    /// Images it may write and does not copy. Other such segments may write
+    /// them too, as the title ordered; only a copy must wait.
+    pub(super) written: Vec<usize>,
+}
+
+/// What a batch's first segment takes. An image it only reads stays free, as
+/// for a batch with nothing to copy (`Images::at_head`): a copy elsewhere into
+/// an image this batch reads was never held off when this batch copied
+/// nothing, and holding every image a bindless batch reaches made each queue
+/// wait for the others' whole segments (run 210: thousands of images a take,
+/// 5–11 s of waiting per 10 s). Two queues that both may write an image
+/// without copying it waited for each other too (run 212: 2–4 s per 10 s).
+pub(super) fn held_images(moved: impl IntoIterator<Item = usize>, writes: impl IntoIterator<Item = usize>) -> Lease {
+    let mut copied: Vec<usize> = moved.into_iter().collect();
+    copied.sort_unstable();
+    copied.dedup();
+    let mut written: Vec<usize> = writes.into_iter().filter(|key| copied.binary_search(key).is_err()).collect();
+    written.sort_unstable();
+    written.dedup();
+    Lease { copied, written }
+}
+
+/// What a segment after a label wait takes: its batch's own (`held_images`)
+/// and the images its regather copies. A regather that failed to record copies
+/// nothing; the gate opens with the failure reported.
+pub(super) fn regather_images(batch: &Lease, copies: &Result<QueuedCopies>) -> Lease {
+    let moved = copies.as_ref().map_or(&[][..], |copies| &copies.moved[..]);
+    held_images(batch.copied.iter().chain(moved).copied(), batch.written.iter().copied())
 }
 
 pub(super) struct Batch {
@@ -307,10 +412,12 @@ impl Batch {
         }
         let handoffs = if ordered { super::handoffs::lists(&copies) } else { Vec::new() };
         let worker = Worker::for_queue(access, &memory.queue_images, &memory.failed, device, kind)?;
-        let mut keys: Vec<usize> =
-            self.reads.iter().chain(&plan.publish).map(|texture| texture.native.as_raw().addr()).collect();
-        keys.sort_unstable();
-        keys.dedup();
+        // After a label wait the worker records the regather and adds what it
+        // copies (`regather_images`).
+        let first_keys = held_images(
+            copies.iter().flat_map(|copies| copies.moved.iter().copied()),
+            self.writes.iter().map(|texture| texture.native.as_raw().addr()),
+        );
         // Take the images for the commands up to the next label wait or the
         // end: the queue signals 1 on arrival and waits for 2, which the
         // worker gives once no other queue holds them; the segment ends at 3,
@@ -328,30 +435,28 @@ impl Batch {
          -> Result<()> {
             let job = Job {
                 fence: fence.clone(),
-                images: keys.clone(),
+                images: first_keys.clone(),
                 hold,
                 writes: !self.writes.is_empty(),
                 _copies: copies.clone(),
                 regather,
             };
-            // SAFETY: the queue signals arrival behind prior GPU work, then waits for exclusive image access.
-            unsafe {
-                queue.Signal(fence, 1)?;
-                queue.Wait(fence, 2)?;
-            }
+            // The queue signals arrival behind prior GPU work, then waits for exclusive image access.
+            crate::device::gpu_order::queue_signal(queue, fence, 1)?;
+            crate::device::gpu_order::queue_wait(queue, fence, 2)?;
+            crate::commands::queue_trace::waited(queue, "image lease", fence, 2);
             if worker.0.send(job).is_err() {
                 // SAFETY: no native list was issued; release the gate already added to the queue.
-                unsafe { fence.Signal(2)? };
+                crate::device::gpu_order::cpu_signal(|| unsafe { fence.Signal(2) })?;
                 return Err(E_FAIL.into());
             }
             Ok(())
         };
         let close = |fence: &ID3D12Fence| -> Result<()> {
-            // SAFETY: fence 3 releases native resources even if a guest list failed to submit.
-            unsafe {
-                queue.Signal(fence, 3).or_else(|_| queue.Signal(fence, 3))?;
-                queue.Wait(fence, 4)
-            }
+            // Fence 3 releases native resources even if a guest list failed to submit.
+            crate::device::gpu_order::queue_signal(queue, fence, 3)
+                .or_else(|_| crate::device::gpu_order::queue_signal(queue, fence, 3))?;
+            crate::device::gpu_order::queue_wait(queue, fence, 4)
         };
         open(&fence, !nothing_to_copy, None)?;
         if !ordered {

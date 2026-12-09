@@ -22,7 +22,7 @@ pub(super) static PUBLICATIONS: AtomicU64 = AtomicU64::new(0);
 
 impl Texture {
     pub(crate) fn has_page_table(&self) -> bool {
-        self.queue_backing().is_some() || self.gpu_pages.get().is_some()
+        self.has_queue_backing() || self.gpu_pages.get().is_some()
     }
 
     pub(super) fn observe_publications(&self, publications: u64) {
@@ -287,7 +287,7 @@ fn conflicts_with(
     guest_gate_open: bool,
     cache: bool,
 ) -> Result<Overlap> {
-    let is_mapped = |texture: &Texture| texture.queue_mapping().is_some() || texture.mapped_pages().is_some();
+    let is_mapped = |texture: &Texture| texture.has_queue_backing() || texture.mapped_pages().is_some();
     if !reads.iter().chain(writes).any(|texture| is_mapped(texture)) {
         return Ok(Overlap::Independent);
     }
@@ -312,7 +312,7 @@ fn conflicts_with(
         let mut span = |from, to| spans.push(Span { from, to, mapped, write });
         let range = texture.range();
         let has_null = if stable {
-            let key = key.map(|key| SpanKey { queue_mapped: texture.queue_mapping().is_some(), ..key });
+            let key = key.map(|key| SpanKey { queue_mapped: texture.has_queue_backing(), ..key });
             texture.spans.spans(key, |span| host_spans(texture, range.clone(), &mut holds, span), span)?
         } else {
             possible_pages(range.clone(), |r| span(r.start, r.end));

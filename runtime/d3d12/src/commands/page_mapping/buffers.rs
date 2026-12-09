@@ -1,4 +1,5 @@
 //! Per-device GPU overrides and live desktop reserved buffers that cover each guest VA.
+use super::companion::Companion;
 use super::pending::{Pending, PendingPages};
 use super::reset::Changes;
 use super::retirement::{Holds, Job, Retirement};
@@ -24,10 +25,41 @@ pub(crate) struct BufferMapping {
 /// Format views of one desktop image use the same GPU pages and transfer path.
 pub(crate) struct TextureBacking {
     reservation: u64,
-    pub(crate) buffer: Option<Arc<BufferMapping>>,
+    pub(crate) buffer: Companion<BufferMapping>,
     /// Where the texture's first page lies in `buffer`, which a window
     /// shares with other textures (`windows`).
     pub(crate) offset: u64,
+}
+
+/// `TUXBOX_DEFER_PAGE_BUFFERS=0` makes a placed texture's page buffer with the
+/// texture, as before (`companion`).
+fn defer_page_buffers() -> bool {
+    static DEFER: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("TUXBOX_DEFER_PAGE_BUFFERS").as_deref() != Ok("0"));
+    *DEFER
+}
+
+/// Makes the page buffer over `count` pages from `base` when first asked for.
+fn deferred_page_buffer(device: &Device, base: u64, count: u32) -> super::companion::Make<BufferMapping> {
+    struct Owner(*const Device);
+    // SAFETY: a guest device is free-threaded and outlives the textures it places.
+    unsafe impl Send for Owner {}
+    // SAFETY: as above.
+    unsafe impl Sync for Owner {}
+    impl Owner {
+        fn device(&self) -> &Device {
+            // SAFETY: the device outlives the textures it places.
+            unsafe { &*self.0 }
+        }
+    }
+    let owner = Owner(device);
+    Box::new(move || {
+        let device = owner.device();
+        let Some(native) = device::texture_page_buffer(device, u64::from(count) * PAGE)? else {
+            return Ok(None);
+        };
+        device.state.gpu_mappings.register_buffer(device, base, count, &native).map(Some)
+    })
 }
 
 /// A native image placed in a GPU reservation. Its texels live in device memory
@@ -246,7 +278,7 @@ impl State {
         }
         for mapping in self.textures.values().filter(|m| m.reset) {
             if let Some(texture) = mapping.texture.upgrade()
-                && texture.queue_backing().is_none()
+                && !texture.has_queue_backing()
             {
                 guard.can_remap(&texture)?;
             }
@@ -284,7 +316,7 @@ impl State {
         }
         for mapping in self.textures.values().filter(|m| m.reset) {
             if let Some(texture) = mapping.texture.upgrade()
-                && texture.queue_backing().is_none()
+                && !texture.has_queue_backing()
             {
                 texture.install_pages(self.snapshot(mapping.reservation, mapping.range.clone()));
             }
@@ -354,8 +386,19 @@ impl State {
         Ok(())
     }
 
-    fn bind_live(&self, queue: &Queue, changes: &BTreeMap<u64, Update>, flags: D3D12_TILE_MAPPING_FLAGS) -> Holds {
+    /// Binds `changes` in the buffers that exist, after all earlier work on
+    /// `queue`. False, binding nothing, while the queue is held at a wait
+    /// for a signal not queued yet: the publication then binds them all once
+    /// the queue gets there.
+    fn bind_live(
+        &self,
+        device: &Device,
+        queue: &Queue,
+        changes: &BTreeMap<u64, Update>,
+        flags: D3D12_TILE_MAPPING_FLAGS,
+    ) -> (Holds, Result<bool>) {
         let mut holds = Holds::default();
+        let mut live = Vec::new();
         for buffer in self.buffers.iter().filter_map(Weak::upgrade) {
             let mut touched = false;
             let tiles = buffer.tiles.lock().unwrap_or_else(|e| e.into_inner());
@@ -374,7 +417,9 @@ impl State {
                 touched = true;
             }
             drop(tiles);
-            update_tiles(&queue.native, &buffer.native, &binds, flags);
+            if !binds.is_empty() {
+                live.push((buffer.native.clone(), binds));
+            }
             if touched {
                 holds.resources.push(buffer);
             }
@@ -385,7 +430,16 @@ impl State {
                 changes.values().filter(|change| change.source.is_none()).filter_map(|change| change.tile.clone()),
             );
         }
-        holds
+        if live.is_empty() {
+            return (holds, Ok(true));
+        }
+        let bound = crate::device::gpu_order::bind_after(&device.native, &queue.native, |bind| {
+            for (buffer, binds) in &live {
+                update_tiles(bind, buffer, binds, flags);
+            }
+            Ok(())
+        });
+        (holds, bound.map(|bound| bound.is_some()))
     }
 
     fn store(table: &mut HashMap<u64, Overrides>, changes: &BTreeMap<u64, Update>) {
@@ -412,18 +466,25 @@ impl State {
             // Allocate the fence before the first irreversible native bind.
             // SAFETY: the queue retains its live device.
             let fence: ID3D12Fence = unsafe { device.native.CreateFence(0, D3D12_FENCE_FLAG_NONE)? };
-            let holds = self.bind_live(queue, changes, flags);
+            let (holds, bound) = self.bind_live(device, queue, changes, flags);
+            let bound = match bound {
+                Ok(bound) => bound,
+                Err(error) => {
+                    std::mem::forget(holds);
+                    super::super::submit::reject(queue, error.code());
+                    return Err(error);
+                }
+            };
             if !holds.resources.is_empty() {
                 // Only this call's own binds precede the signal; a title wait
                 // cannot intervene while its queue's submission lock is held.
-                // SAFETY: this private fence belongs to the queue's device.
-                let result = unsafe { queue.native.Signal(&fence, 1) }.and_then(|()| {
+                let result = crate::device::gpu_order::queue_signal(&queue.native, &fence, 1).and_then(|()| {
                     crate::diagnostics::WorkerFenceWait::new().wait("texture page mapping", &fence, 1)?;
                     // SAFETY: the live fence reports removal as UINT64_MAX.
                     if unsafe { fence.GetCompletedValue() } == u64::MAX {
                         return Err(windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED.into());
                     }
-                    self.bind_published(&device.native, &Mutex::new(None), self.last_buffer, changes)
+                    self.bind_published(&device.native, self.last_buffer, !bound, changes)
                 });
                 if let Err(error) = result {
                     std::mem::forget(holds);
@@ -440,11 +501,13 @@ impl State {
         Ok(())
     }
 
+    /// Binds what `bind_live` left: buffers made after it was `issued`,
+    /// pages from a deferred source, and with `all` every change.
     fn bind_published(
         &self,
         native: &ID3D12Device,
-        slot: &Mutex<Option<device::InitTransition>>,
         issued: u64,
+        all: bool,
         changes: &mut BTreeMap<u64, Update>,
     ) -> Result<()> {
         for update in changes.values_mut() {
@@ -463,7 +526,7 @@ impl State {
                 changes.range(buffer.range.clone()).filter(|(_, u)| u.reservation == buffer.reservation)
             {
                 let index = buffer.index(va);
-                if buffer.serial > issued || update.source.is_some() {
+                if all || buffer.serial > issued || update.source.is_some() {
                     binds.push((index, update.tile.clone()));
                 } else {
                     held[index as usize] = update.tile.clone();
@@ -475,7 +538,7 @@ impl State {
             }
         }
         let resets: Vec<_> = locked.iter().map(|(buffer, _, binds)| (&buffer.native, binds.as_slice())).collect();
-        if let Err(error) = device::reset_native_gpu_tiles(native, slot, &resets) {
+        if let Err(error) = device::reset_native_gpu_tiles(native, &resets) {
             // A failed wait can follow a native bind. Keep both the
             // resources with their old heap markers and the new heaps.
             for (buffer, _, binds) in locked {
@@ -496,12 +559,12 @@ impl State {
     fn publish(
         &mut self,
         native: &ID3D12Device,
-        slot: &Mutex<Option<device::InitTransition>>,
         issued: u64,
+        all: bool,
         submission: u64,
         changes: &mut BTreeMap<u64, Update>,
     ) -> Result<()> {
-        let result = self.bind_published(native, slot, issued, changes);
+        let result = self.bind_published(native, issued, all, changes);
         if result.is_ok() {
             Self::store(&mut self.published, changes);
         }
@@ -584,20 +647,17 @@ struct Publication {
     state: Arc<Mutex<State>>,
     submission: u64,
     changes: Option<BTreeMap<u64, Update>>,
+    /// The queue's own binding did not happen (`bind_live`).
+    all: bool,
 }
 
 impl Publication {
-    fn publish(
-        mut self,
-        native: &ID3D12Device,
-        slot: &Mutex<Option<device::InitTransition>>,
-        issued: u64,
-    ) -> Result<()> {
+    fn publish(mut self, native: &ID3D12Device, issued: u64) -> Result<()> {
         let mut changes = self.changes.take().expect("one publication per job");
         self.state.lock().unwrap_or_else(|e| e.into_inner()).publish(
             native,
-            slot,
             issued,
+            self.all,
             self.submission,
             &mut changes,
         )
@@ -739,12 +799,10 @@ impl Buffers {
         self.tracks_textures() || self.has_updates.load(Ordering::Acquire)
     }
 
-    pub(crate) fn register_texture(
-        &self,
-        device: &Device,
-        texture: &Arc<Texture>,
-        _guard: &TextureRemapGuard<'_>,
-    ) -> Result<()> {
+    /// Registers a placed texture's backing. A new texture is registered before
+    /// it is put in the image map (`Placements::place`), so a cache flush never
+    /// finds one whose backing is not yet known.
+    pub(crate) fn register_texture(&self, device: &Device, texture: &Arc<Texture>) -> Result<()> {
         let span = texture.range();
         let reservation = device::gpu_reservation(span.start, span.end - span.start);
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -774,37 +832,45 @@ impl Buffers {
                 return Err(E_NOTIMPL.into());
             }
             offset = backing.offset;
-            backing.buffer.clone()
+            None
         } else if reservation != 0 && super::page_windows::enabled() {
             let end = span.end.checked_next_multiple_of(PAGE).ok_or(E_INVALIDARG)?;
-            match state.texture_window(device, reservation, pages.start..end) {
+            Some(Companion::Made(match state.texture_window(device, reservation, pages.start..end) {
                 Err(error) if error.code() == E_NOTIMPL => None,
                 result => result?.map(|(window, at)| {
                     offset = at;
                     window
                 }),
-            }
+            }))
+        } else if reservation != 0 && defer_page_buffers() && device::supports_texture_page_buffers(device) {
+            let end = span.end.checked_next_multiple_of(PAGE).ok_or(E_INVALIDARG)?;
+            let count = u32::try_from((end - pages.start) / PAGE).map_err(|_| E_INVALIDARG)?;
+            Some(Companion::deferred(deferred_page_buffer(device, pages.start, count)))
         } else if reservation != 0 {
             let end = span.end.checked_next_multiple_of(PAGE).ok_or(E_INVALIDARG)?;
             let bytes = end - pages.start;
             let count = u32::try_from(bytes / PAGE).map_err(|_| E_INVALIDARG)?;
-            match device::texture_page_buffer(device, bytes)?
-                .map(|native| state.register_buffer(device, pages.start, end, count, reservation, &native))
-                .transpose()
-            {
-                // The host may substitute memory on import. The CPU-backed
-                // translated image still works for already retired queue uses.
-                Err(error) if error.code() == E_NOTIMPL => None,
-                result => result?,
-            }
+            Some(Companion::Made(
+                match device::texture_page_buffer(device, bytes)?
+                    .map(|native| state.register_buffer(device, pages.start, end, count, reservation, &native))
+                    .transpose()
+                {
+                    // The host may substitute memory on import. The CPU-backed
+                    // translated image still works for already retired queue uses.
+                    Err(error) if error.code() == E_NOTIMPL => None,
+                    result => result?,
+                },
+            ))
         } else {
-            None
+            Some(Companion::Made(None))
         };
-        state.check_pending_placement(reservation, pages, mapping.is_some()).inspect_err(|_| {
+        // A format view shares the first view's backing (`Texture::shared`).
+        let planned = mapping.as_ref().map_or_else(|| texture.has_queue_backing(), Companion::planned);
+        state.check_pending_placement(reservation, pages, planned).inspect_err(|_| {
             texture_rejection(texture, &span, None, "mapping awaiting queue publication");
         })?;
         if reservation != 0 {
-            if mapping.is_none() {
+            if !planned {
                 texture.install_pages(state.snapshot(reservation, span.clone()));
             }
             self.tracks_textures.store(true, Ordering::Release);
@@ -815,7 +881,9 @@ impl Buffers {
                 self.tracks_textures.store(true, Ordering::Release);
             }
         }
-        texture.queue_mapping.get_or_init(|| TextureBacking { reservation, buffer: mapping, offset });
+        if let Some(buffer) = mapping {
+            let _ = texture.queue_mapping.set(TextureBacking { reservation, buffer, offset });
+        }
         state
             .textures
             .insert(key, TextureMapping { texture: Arc::downgrade(texture), reservation, range: span, reset: false });
@@ -895,7 +963,7 @@ impl Buffers {
             let Some(overlap) = mapping.overlap(&changes) else { continue };
             // The companion is a live BufferMapping. The native queue changes
             // its tiles between old and new readers, including behind a wait.
-            if texture.queue_backing().is_some() {
+            if texture.has_queue_backing() {
                 continue;
             }
             if !state.pending.is_empty() || !activity.retired(queue)? {
@@ -928,10 +996,17 @@ impl Buffers {
         let fence: ID3D12Fence = unsafe { device.native.CreateFence(0, D3D12_FENCE_FLAG_NONE)? };
         let submission = state.last_submission.checked_add(1).ok_or(E_OUTOFMEMORY)?;
         state.last_submission = submission;
-        let holds = state.bind_live(queue, &changes, flags);
+        let (holds, bound) = state.bind_live(device, queue, &changes, flags);
+        let bound = match bound {
+            Ok(bound) => bound,
+            Err(error) => {
+                std::mem::forget(holds);
+                super::super::submit::reject(queue, error.code());
+                return Err(error);
+            }
+        };
         *activity = QueueActivity::Work;
-        // SAFETY: fence and queue belong to the same live device.
-        if let Err(error) = unsafe { queue.native.Signal(&fence, 1) } {
+        if let Err(error) = crate::device::gpu_order::queue_signal(&queue.native, &fence, 1) {
             std::mem::forget(holds);
             super::super::submit::reject(queue, error.code());
             return Err(error);
@@ -945,22 +1020,22 @@ impl Buffers {
         if unsafe { fence.GetCompletedValue() } == 1 {
             let issued = state.last_buffer;
             return state
-                .publish(&device.native, &Mutex::new(None), issued, submission, &mut changes)
+                .publish(&device.native, issued, !bound, submission, &mut changes)
                 .inspect_err(|error| super::super::submit::reject(queue, error.code()));
         }
-        let publication = Publication { state: self.state.clone(), submission, changes: Some(changes) };
+        let publication = Publication { state: self.state.clone(), submission, changes: Some(changes), all: !bound };
         let issued = state.last_buffer;
         let native = device.native.clone();
-        let job = Job::new(&fence, holds, queue.state.placement.error.clone(), move |slot| {
-            publication.publish(&native, slot, issued)
-        });
+        let job =
+            Job::new(&fence, holds, queue.state.placement.error.clone(), move || publication.publish(&native, issued));
         drop(state);
         worker.send(job).inspect_err(|error| super::super::submit::reject(queue, error.code()))?;
         // Work submitted after the mapping, including a title fence signal, must see
         // it in every buffer created while earlier queue work was still in flight.
-        // SAFETY: the worker signals this fence after publishing the new bindings.
-        unsafe { queue.native.Wait(&fence, 2) }
+        // The worker signals this fence after publishing the new bindings.
+        crate::device::gpu_order::queue_wait(&queue.native, &fence, 2)
             .inspect_err(|error| super::super::submit::reject(queue, error.code()))?;
+        super::super::queue_trace::waited(&queue.native, "page mapping publication", &fence, 2);
         Ok(())
     }
 }

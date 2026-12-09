@@ -30,14 +30,31 @@ pub(super) fn check_staging(
     if host_read { host_check() } else { Ok(()) }
 }
 
+/// What `Placements::prepare_texture` found or made.
+pub(super) enum Prepared {
+    /// Already placed, so already registered.
+    Found(Arc<Texture>),
+    /// A new native image, to register and place.
+    New(Arc<Texture>),
+    /// A view sharing a placed texture's native image, to register and place.
+    Shared(Arc<Texture>),
+}
+
 pub(crate) struct TextureRemapGuard<'a> {
     submissions: MutexGuard<'a, Option<Submissions>>,
     failed: &'a AtomicI32,
 }
 
 impl Texture {
+    /// The texture's page buffer, made now if it was deferred to first use.
     pub(crate) fn queue_mapping(&self) -> Option<&Arc<crate::commands::page_mapping::BufferMapping>> {
-        self.queue_mapping.get()?.buffer.as_ref()
+        self.queue_mapping.get()?.buffer.get()
+    }
+
+    /// Whether the texture has a page buffer or gets one on first use,
+    /// without making it: for callers holding the page-mapping state lock.
+    pub(crate) fn has_queue_backing(&self) -> bool {
+        self.queue_mapping.get().is_some_and(|backing| backing.buffer.planned())
     }
 
     /// Where the texture's first page lies in its queue backing, which a
@@ -99,6 +116,47 @@ impl TextureRemapGuard<'_> {
 }
 
 impl Placements {
+    /// The texture at `address` with `desc`, or a new one to register and
+    /// place, made with no lock held. ProjectScarlett makes hundreds of
+    /// textures a second on several descriptor threads; making each native
+    /// image under the submissions lock queued them behind one another and
+    /// behind submission preparation.
+    pub(super) fn prepare_texture(
+        &self,
+        device: &ID3D12Device,
+        address: u64,
+        desc: &D3D12_RESOURCE_DESC,
+        initial: D3D12_RESOURCE_STATES,
+        clear: Option<&D3D12_CLEAR_VALUE>,
+    ) -> Result<Prepared> {
+        super::admissible(desc, initial, clear)?;
+        if let Some(found) = Self::find_texture(&lock(&self.memory.images.map), address, desc) {
+            return Ok(Prepared::Found(found));
+        }
+        // Views of the same subresources at the same address share one native
+        // image. The first view owns it; a later one points at it, keeping its
+        // own description (which names its own format).
+        let plan = Texture::plan(device, desc)?;
+        let existing = lock(&self.memory.images.map).get(&address).and_then(|aliases| {
+            aliases
+                .iter()
+                .filter_map(|alias| alias.texture.upgrade())
+                .find(|alias| alias.size == plan.size && super::same_mips(&alias.mips, &plan.mips))
+        });
+        let Some(existing) = existing else {
+            return Texture::from_plan(device, &self.memory.images, address, desc, clear, plan).map(Prepared::New);
+        };
+        match Texture::shared(&self.memory.images, address, desc, plan, &existing) {
+            Ok(texture) => Ok(Prepared::Shared(texture)),
+            // A view that shares nothing with the existing image degrades to
+            // its own memory rather than failing the title.
+            Err(error) => {
+                crate::diagnostics::log(&format!("placed texture view not shared: {error}"));
+                Texture::new(device, &self.memory.images, address, desc, clear).map(Prepared::New)
+            }
+        }
+    }
+
     pub(crate) fn lock_texture_remaps(&self) -> TextureRemapGuard<'_> {
         TextureRemapGuard { submissions: lock(&self.memory.submissions), failed: &self.memory.failed }
     }
@@ -111,11 +169,19 @@ impl Placements {
         initial: D3D12_RESOURCE_STATES,
         clear: Option<&D3D12_CLEAR_VALUE>,
     ) -> Result<Arc<Texture>> {
-        // Cache flushes can discover the image as soon as texture() inserts it.
-        // Hold off submission preparation until its GPU backing is registered.
-        let guard = self.lock_texture_remaps();
-        let texture = self.texture(&device.native, address, desc, initial, clear)?;
-        device.state.gpu_mappings.register_texture(device, &texture, &guard)?;
+        let (texture, shared) = match self.prepare_texture(&device.native, address, desc, initial, clear)? {
+            // Registering a found texture checks its reservation is unchanged.
+            Prepared::Found(texture) => {
+                device.state.gpu_mappings.register_texture(device, &texture)?;
+                return Ok(texture);
+            }
+            Prepared::New(texture) => (texture, false),
+            Prepared::Shared(texture) => (texture, true),
+        };
+        // A cache flush finds textures in the image map, so the backing is
+        // registered first.
+        device.state.gpu_mappings.register_texture(device, &texture)?;
+        let texture = self.place(&device.native, texture, shared);
         Ok(texture)
     }
 }

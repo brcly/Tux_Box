@@ -1,4 +1,4 @@
-use super::{WINDOW, stamp_ms, within, within_ms};
+use super::{ReadStamp, WINDOW, kept, stamp_ms, within, within_ms};
 use std::time::Duration;
 
 #[test]
@@ -51,4 +51,20 @@ fn a_read_in_the_first_millisecond_still_counts() {
     let first = stamp_ms(Duration::ZERO);
     assert!(within_ms(first, first, 10_000));
     assert!(within_ms(first, stamp_ms(Duration::from_millis(10_000)), 10_000));
+}
+
+#[test]
+fn a_texture_just_placed_is_kept_before_any_program_reads_it() {
+    // The title places a streamed texture shortly before it draws with it. A
+    // texture gathered only after its first read would be sampled unbacked,
+    // as zeros, by that first draw, so a placement counts as a read for a
+    // short while.
+    let placed = ReadStamp::placed_at(1_000_000);
+    assert!(kept(&placed, 50, 1_000_000, 10_000, 3_000));
+    assert!(kept(&placed, 50, 1_003_000, 10_000, 3_000));
+    assert!(!kept(&placed, 50, 1_003_001, 10_000, 3_000));
+    // A zero placement window turns the presumption off.
+    assert!(!kept(&placed, 50, 1_000_000, 10_000, 0));
+    // A texture never placed by this rule nor read is left out.
+    assert!(!kept(&ReadStamp::default(), 50, 1_000_000, 10_000, 3_000));
 }

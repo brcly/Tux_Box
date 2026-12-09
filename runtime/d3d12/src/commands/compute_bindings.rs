@@ -149,10 +149,11 @@ impl ViewSets<'_> {
         written: Option<Vec<std::ops::Range<usize>>>,
         tables: impl Iterator<Item = Option<std::ops::Range<usize>>>,
     ) -> Result<()> {
-        // A program with the bitmap notes the views it reads, so its reach of
-        // the whole heap can be narrowed to those. Its stores, when it has
+        // A program with the bitmap notes the views it reads from the heap by
+        // index, so its reach of the whole heap can be narrowed to those. Its stores, when it has
         // any, are noted too and published from the writable views.
-        let whole_heap = if bitmap && crate::device::placement::read_residency_enabled() {
+        let narrowed = bitmap && crate::device::placement::read_residency_enabled();
+        let whole_heap = if narrowed {
             &mut *self.fed
         } else if written.is_some() || bitmap {
             &mut *self.heap_reads
@@ -173,6 +174,13 @@ impl ViewSets<'_> {
             // the program's own table views still count as written.
             for range in tables {
                 super::descriptors::include_range(self.reads, range.unwrap_or_else(|| heap.clone()));
+            }
+        } else if narrowed {
+            // The bitmap notes only the views picked from the heap by index.
+            // The program reads its own table views with no note, so they are
+            // read whichever views it noted.
+            for range in tables {
+                super::descriptors::include_range(self.heap_reads, range.unwrap_or_else(|| heap.clone()));
             }
         }
         for range in written.into_iter().flatten() {

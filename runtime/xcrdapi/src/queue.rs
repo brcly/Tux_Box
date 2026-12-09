@@ -370,7 +370,7 @@ impl Read {
                     stats.total_reads = stats.total_reads.saturating_add(1);
                 }
                 let mut got = 0usize;
-                prepare_kernel_write(target as usize, self.size);
+                let kernel_write = KernelWrite::new(target as usize, self.size);
                 // SAFETY: `target` is valid for `self.size` writable bytes: reserved spare capacity, a
                 // resized buffer, the single backing run that covers the destination, or the title's
                 // destination, valid until completion.
@@ -381,6 +381,7 @@ impl Read {
                     }
                     Err(hr) => Err(hr),
                 };
+                drop(kernel_write);
                 let mut stats = storage_stats();
                 stats.pending_reads -= 1;
                 stats.read_errors = stats.read_errors.saturating_add(u32::from(result.is_err()));
@@ -1029,25 +1030,53 @@ fn unwritable(address: usize, bytes: usize) -> Option<(bool, String)> {
     None
 }
 
-/// Tells XMem that a kernel write is about to land at `address`, so that a
-/// page it watches by protection is made writable first (`TuxBoxPrepareKernelWrite`).
-/// An older XMem lacks the export and protects nothing.
-fn prepare_kernel_write(address: usize, bytes: usize) {
-    type Prepare = unsafe extern "system" fn(u64, u64);
-    static PREPARE: std::sync::OnceLock<Option<Prepare>> = std::sync::OnceLock::new();
-    // SAFETY: a module lookup and an export lookup by NUL-terminated literal names; xmem exports the function
-    // with the signature `Prepare` declares.
-    let prepare = PREPARE.get_or_init(|| unsafe {
+/// A kernel write XMem was told about. A page it watches by protection is
+/// writable from `TuxBoxPrepareKernelWrite` until this is dropped
+/// (`TuxBoxFinishKernelWrite`), so a scan meanwhile cannot fail the write.
+/// An older XMem lacks the exports and protects nothing.
+struct KernelWrite {
+    address: usize,
+    bytes: usize,
+}
+
+type KernelWriteFn = unsafe extern "system" fn(u64, u64);
+
+fn kernel_write_exports() -> Option<(KernelWriteFn, KernelWriteFn)> {
+    static EXPORTS: std::sync::OnceLock<Option<(KernelWriteFn, KernelWriteFn)>> = std::sync::OnceLock::new();
+    // SAFETY: a module lookup and export lookups by NUL-terminated literal names; xmem exports both functions
+    // with the signature `KernelWriteFn` declares.
+    *EXPORTS.get_or_init(|| unsafe {
         use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
         let module = GetModuleHandleW(windows::core::w!("xmem.dll")).ok()?;
-        let proc = GetProcAddress(module, windows::core::s!("TuxBoxPrepareKernelWrite"))?;
-        Some(core::mem::transmute::<unsafe extern "system" fn() -> isize, Prepare>(proc))
-    });
-    if let Some(prepare) = prepare
-        && bytes != 0
-    {
-        // SAFETY: xmem's export, with plain integer arguments.
-        unsafe { prepare(address as u64, bytes as u64) };
+        let prepare = GetProcAddress(module, windows::core::s!("TuxBoxPrepareKernelWrite"))?;
+        let finish = GetProcAddress(module, windows::core::s!("TuxBoxFinishKernelWrite"))?;
+        Some((
+            core::mem::transmute::<unsafe extern "system" fn() -> isize, KernelWriteFn>(prepare),
+            core::mem::transmute::<unsafe extern "system" fn() -> isize, KernelWriteFn>(finish),
+        ))
+    })
+}
+
+impl KernelWrite {
+    fn new(address: usize, bytes: usize) -> Self {
+        if let Some((prepare, _)) = kernel_write_exports()
+            && bytes != 0
+        {
+            // SAFETY: xmem's export, with plain integer arguments.
+            unsafe { prepare(address as u64, bytes as u64) };
+        }
+        Self { address, bytes }
+    }
+}
+
+impl Drop for KernelWrite {
+    fn drop(&mut self) {
+        if let Some((_, finish)) = kernel_write_exports()
+            && self.bytes != 0
+        {
+            // SAFETY: xmem's export, with plain integer arguments.
+            unsafe { finish(self.address as u64, self.bytes as u64) };
+        }
     }
 }
 

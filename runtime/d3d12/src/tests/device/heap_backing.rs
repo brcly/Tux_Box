@@ -449,7 +449,6 @@ fn scattered_alias_imports_through_reserved_buffer_and_aliases_cpu_and_gpu() {
         ),
     ]);
     let pools = PagePools::default();
-    let init_transition = Mutex::new(None);
     let import = |guest: &Region, offset: u64, width: u64| {
         let size = (offset + width).next_multiple_of(PAGE);
         let AcquiredBacking::Scattered { runs, hold } = acquire_backing(guest.address(), size).unwrap() else {
@@ -460,7 +459,6 @@ fn scattered_alias_imports_through_reserved_buffer_and_aliases_cpu_and_gpu() {
         super::super::import::import_scattered_buffer(
             &native,
             &pools,
-            &init_transition,
             offset,
             &desc,
             D3D12_RESOURCE_STATE_COMMON,
@@ -701,7 +699,6 @@ fn scattered_imports_reuse_cached_piece_heaps() {
     ]);
 
     let pools = PagePools::default();
-    let init_transition = Mutex::new(None);
     let import = |guest: &Region| {
         let AcquiredBacking::Scattered { runs, hold } = acquire_backing(guest.address(), 2 * PAGE).unwrap() else {
             panic!("expected scattered backing");
@@ -710,7 +707,6 @@ fn scattered_imports_reuse_cached_piece_heaps() {
         super::super::import::import_scattered_buffer(
             &native,
             &pools,
-            &init_transition,
             0,
             &buffer_desc(2 * PAGE),
             D3D12_RESOURCE_STATE_COMMON,
@@ -832,6 +828,7 @@ fn write_watch_import_probe() {
 }
 
 static PREPARED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+static FINISHED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
 /// Opens the page as XMem's section watch does: every view back to read-write.
 unsafe extern "system" fn opening_prepare(address: u64, bytes: u64) {
@@ -842,6 +839,11 @@ unsafe extern "system" fn opening_prepare(address: u64, bytes: u64) {
         windows::Win32::System::Memory::VirtualProtect(start as *const _, PAGE as usize, PAGE_READWRITE, &mut old)
     }
     .unwrap();
+}
+
+/// Notes the end of the kernel write; the next scan would protect the page again.
+unsafe extern "system" fn noting_finish(address: u64, bytes: u64) {
+    FINISHED.lock().unwrap().push((address, bytes));
 }
 
 #[test]
@@ -863,14 +865,16 @@ fn a_write_through_a_watched_section_view_opens_the_page_first() {
 
     let guest = Region::reserved(PAGE as usize);
     let xmem = FakeXmem::install(&[(guest.address(), view.Value as u64)]);
-    TEST_EXPORTS.set(Some(Exports::new(fake_acquire, fake_release).with_prepare(opening_prepare)));
+    TEST_EXPORTS.set(Some(Exports::new(fake_acquire, fake_release).with_kernel_write(opening_prepare, noting_finish)));
     PREPARED.lock().unwrap().clear();
+    FINISHED.lock().unwrap().clear();
 
     let payload = [0x5au8; 256];
     assert!(matches!(try_write_xmem_bytes(guest.address() + 0x100, &payload), Some(Ok(()))));
     let written = unsafe { core::slice::from_raw_parts(view.Value.cast::<u8>().add(0x100), payload.len()) };
     assert_eq!(written, payload);
     assert_eq!(*PREPARED.lock().unwrap(), [(view.Value as u64 + 0x100, payload.len() as u64)]);
+    assert_eq!(*FINISHED.lock().unwrap(), *PREPARED.lock().unwrap(), "the write is finished once it has landed");
     assert_eq!(RELEASED.load(Ordering::Acquire), ACQUIRED.load(Ordering::Acquire));
     drop(xmem);
     unsafe {

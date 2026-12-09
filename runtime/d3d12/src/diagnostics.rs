@@ -480,6 +480,7 @@ pub(crate) mod copy_trace;
 pub(crate) mod frame_breakdown;
 pub(crate) mod gpu_trace;
 pub(crate) mod null_usage;
+pub(crate) mod queue_time;
 
 pub(crate) mod display {
     use std::collections::{HashMap, HashSet};

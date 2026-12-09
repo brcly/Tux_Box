@@ -8,6 +8,8 @@ use windows::core::Interface;
 
 const KEEP: usize = 4096;
 static ENABLED: LazyLock<bool> = LazyLock::new(|| std::env::var("TUXBOX_TRACE_COPY_QUEUE").as_deref() == Ok("1"));
+/// The fences also serve `queue_time`, which needs no progress reports.
+static FENCED: LazyLock<bool> = LazyLock::new(|| *ENABLED || super::queue_time::enabled());
 static TRACKS: Mutex<Vec<Weak<Track>>> = Mutex::new(Vec::new());
 
 pub(crate) fn enabled() -> bool {
@@ -83,6 +85,8 @@ struct Track {
     submit: Mutex<()>,
     history: Mutex<History>,
     failed: AtomicBool,
+    /// When the GPU reaches each signal (`queue_time`).
+    timeline: Mutex<super::queue_time::Timeline>,
 }
 
 impl Track {
@@ -101,13 +105,24 @@ impl Track {
             submit: Mutex::default(),
             history: Mutex::default(),
             failed: AtomicBool::new(false),
+            timeline: Mutex::default(),
         });
         static WATCH: std::sync::Once = std::sync::Once::new();
         WATCH.call_once(|| {
-            if std::thread::Builder::new().name("TuxBox copy queue trace".into()).spawn(watch).is_err() {
+            if *ENABLED && std::thread::Builder::new().name("TuxBox copy queue trace".into()).spawn(watch).is_err() {
                 super::log("copy trace: could not start progress reporting");
             }
         });
+        if let Some(lane) = super::queue_time::Lane::of(kind).filter(|_| super::queue_time::enabled()) {
+            let followed = Arc::downgrade(&track);
+            if std::thread::Builder::new()
+                .name("TuxBox queue time".into())
+                .spawn(move || follow(&followed, lane))
+                .is_err()
+            {
+                super::log("queue time: could not follow a queue");
+            }
+        }
         TRACKS.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&track));
         Ok(track)
     }
@@ -187,6 +202,42 @@ impl Track {
     }
 }
 
+/// Note when the GPU reaches each of the track's signals, until the queue goes.
+fn follow(track: &Weak<Track>, lane: super::queue_time::Lane) {
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+    // SAFETY: no security attributes or name; the event is new. It is never
+    // closed: the fence may still hold a registration for it.
+    let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
+        return super::log("queue time: no event to follow a queue");
+    };
+    let (mut reached, mut armed) = (0, 0);
+    while let Some(track) = track.upgrade() {
+        // SAFETY: the track owns this fence through the read.
+        let done = unsafe { track.fence.GetCompletedValue() };
+        if done == u64::MAX {
+            return;
+        }
+        if done > reached {
+            let now = std::time::Instant::now();
+            let mut timeline = track.timeline.lock().unwrap_or_else(|e| e.into_inner());
+            timeline.reached_through(done, now, &mut |part, ns, kind| super::queue_time::add(lane, part, ns, kind));
+            reached = done;
+            continue;
+        }
+        // One registration per value, however long the queue stays idle.
+        if armed != reached + 1 {
+            // SAFETY: the fence is live and the event is this thread's, never closed.
+            if unsafe { track.fence.SetEventOnCompletion(reached + 1, event) }.is_err() {
+                return;
+            }
+            armed = reached + 1;
+        }
+        drop(track);
+        // SAFETY: the event is this thread's live event. A timeout looks again.
+        unsafe { WaitForSingleObject(event, 100) };
+    }
+}
+
 fn watch() {
     loop {
         std::thread::sleep(Duration::from_secs(1));
@@ -211,7 +262,7 @@ impl QueueTrace {
         members: impl FnOnce() -> Vec<super::gpu_trace::Submitted>,
         execute: impl FnOnce(),
     ) {
-        if !*ENABLED {
+        if !*FENCED {
             return execute();
         }
         let Some(track) = self.0.get_or_init(|| {
@@ -242,9 +293,14 @@ impl QueueTrace {
             }
             id
         };
+        if super::queue_time::enabled() {
+            let waits = super::queue_time::take_waits(track.queue);
+            let mut timeline = track.timeline.lock().unwrap_or_else(|e| e.into_inner());
+            timeline.submitted(id, kind, std::time::Instant::now(), waits);
+        }
         let signal = |value| {
-            // SAFETY: this queue and its private fence are live. Signals from this trace are serialized.
-            if let Err(error) = unsafe { queue.Signal(&track.fence, value) }
+            // Signals from this trace are serialized.
+            if let Err(error) = crate::device::gpu_order::queue_signal(queue, &track.fence, value)
                 && !track.failed.swap(true, Ordering::Relaxed)
             {
                 super::log(&format!("copy trace: queue={:#x} signal {value} failed: {error}", track.queue));
@@ -267,7 +323,12 @@ impl QueueTrace {
     ) {
         self.around(queue, kind, list.as_raw().addr(), batch, Vec::new, || {
             // SAFETY: required by the caller.
-            unsafe { queue.ExecuteCommandLists(&[Some(list.clone())]) };
+            let executed = crate::device::gpu_order::execute(queue, || unsafe {
+                queue.ExecuteCommandLists(&[Some(list.clone())])
+            });
+            if let Err(error) = executed {
+                super::log(&format!("copy trace: {kind} not ordered after tile bindings: {error}"));
+            }
         });
     }
 }

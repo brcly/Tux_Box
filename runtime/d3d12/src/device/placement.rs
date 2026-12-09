@@ -19,6 +19,7 @@ mod heap_writes;
 pub(crate) mod held;
 pub(super) mod lazy;
 mod read_residency;
+mod recycle;
 pub(crate) use read_residency::enabled as read_residency_enabled;
 mod mips;
 mod narrowed;
@@ -168,6 +169,8 @@ struct Alias {
 struct Images {
     map: Mutex<BTreeMap<u64, Vec<Alias>>>,
     generation: AtomicU64,
+    /// Images of dropped textures, for the next texture of their description.
+    recycled: recycle::Pool,
 }
 
 pub(crate) struct Texture {
@@ -248,6 +251,10 @@ impl Drop for Texture {
             if entry.get().is_empty() {
                 entry.remove();
             }
+        }
+        drop(map);
+        if let Some((key, tiles, backing)) = self.residency.reusable() {
+            images.recycled.put(key, self.native.clone(), tiles, backing);
         }
     }
 }
@@ -347,7 +354,17 @@ impl Texture {
         desc: &D3D12_RESOURCE_DESC,
         clear: Option<&D3D12_CLEAR_VALUE>,
     ) -> Result<Arc<Self>> {
-        let plan = Self::plan(device, desc)?;
+        Self::from_plan(device, images, address, desc, clear, Self::plan(device, desc)?)
+    }
+
+    fn from_plan(
+        device: &ID3D12Device,
+        images: &Arc<Images>,
+        address: u64,
+        desc: &D3D12_RESOURCE_DESC,
+        clear: Option<&D3D12_CLEAR_VALUE>,
+        plan: Planned,
+    ) -> Result<Arc<Self>> {
         Self::validate(address, &plan, desc)?;
         crate::diagnostics::watch("placed texture", address, plan.size, || {
             format!(
@@ -365,7 +382,7 @@ impl Texture {
         let reserved = if plan.pitch.is_none()
             && !super::allocation::needs_packed_uav_cast(device, plan.host.Format, plan.host.Flags)
         {
-            residency::reserve(device, &plan.host, clear)
+            residency::reserve(device, &plan.host, clear, &images.recycled)
         } else {
             None
         };
@@ -484,7 +501,7 @@ impl Texture {
             stable: AtomicU32::new(0),
             checked_frame: AtomicU64::new(0),
             deferred: AtomicBool::new(false),
-            read: read_residency::ReadStamp::default(),
+            read: read_residency::ReadStamp::placed(),
             cached_not_xmem: AtomicBool::new(false),
             cached_not_xmem_state: AtomicU64::new(0),
         }
@@ -590,13 +607,22 @@ impl PlacementMemory {
     }
 
     fn flush_textures(&self, textures: Vec<Arc<Texture>>, arrival: tracking::Arrival) -> Result<()> {
+        self.flush_with(lock(&self.submissions), textures, arrival)
+    }
+
+    fn flush_with(
+        &self,
+        mut slot: MutexGuard<'_, Option<Submissions>>,
+        textures: Vec<Arc<Texture>>,
+        arrival: tracking::Arrival,
+    ) -> Result<()> {
         let Some(device) = self.device.get() else {
             return Ok(());
         };
         let mut tally = Tally::new();
         let begin = tally.begin();
         let count = textures.len() as u64;
-        let result = self.flush_locked(device, textures, arrival, &mut tally);
+        let result = self.flush_locked(device, &mut slot, textures, arrival, &mut tally);
         tally.add(begin, Step::Flush, count, 0);
         tally.finish();
         result
@@ -605,17 +631,17 @@ impl PlacementMemory {
     fn flush_locked(
         &self,
         device: &ID3D12Device,
+        slot: &mut Option<Submissions>,
         mut textures: Vec<Arc<Texture>>,
         arrival: tracking::Arrival,
         tally: &mut Tally,
     ) -> Result<()> {
-        let mut slot = lock(&self.submissions);
         HRESULT(self.failed.load(Ordering::Acquire)).ok()?;
         // A CPU flush or Unmap can precede a GPU write through a different VA.
         // Stage remapped images at their next ordered submission. A reserved image
         // no GPU work used has no copy to update; its first use fills it.
         textures.retain(|texture| {
-            texture.queue_backing().is_none() && texture.mapped_pages().is_none() && texture.residency.backed()
+            !texture.has_queue_backing() && texture.mapped_pages().is_none() && texture.residency.backed()
         });
         let submissions = match slot.as_mut() {
             Some(submissions) => submissions,
@@ -646,7 +672,19 @@ impl Placements {
         // the same memory hear of it too.
         texture.note_written();
         // The note alone has the texture checked: no scan is needed for it.
-        self.memory.flush_textures(vec![texture.clone()], tracking::Arrival::Noted)
+        // A batch holds the submissions lock through its placement and host
+        // submit, so waiting for it can hold the title's thread for a second.
+        // Then the batch after it refreshes the texture: counted as placed, it
+        // is gathered, and the note has it checked.
+        let slot = match self.memory.submissions.try_lock() {
+            Ok(slot) => slot,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                texture.read.place_again();
+                return Ok(());
+            }
+        };
+        self.memory.flush_with(slot, vec![texture.clone()], tracking::Arrival::Noted)
     }
 
     fn find_texture(
@@ -669,72 +707,52 @@ impl Placements {
             .min_by_key(|texture| texture.size)
     }
 
-    pub(super) fn texture(
-        &self,
-        device: &ID3D12Device,
-        address: u64,
-        desc: &D3D12_RESOURCE_DESC,
-        initial: D3D12_RESOURCE_STATES,
-        clear: Option<&D3D12_CLEAR_VALUE>,
-    ) -> Result<Arc<Texture>> {
-        if !supported_state(initial, desc.Flags) {
-            return Err(E_NOTIMPL.into());
-        }
-        if let Some(value) = clear {
-            if !desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) {
-                return Err(E_INVALIDARG.into());
-            }
-            if value.Format != desc.Format {
-                return Err(E_NOTIMPL.into());
-            }
-        }
+    /// Puts a prepared texture in the image map, unless another thread put one
+    /// with its address and description there first: that one is returned
+    /// then, and the prepared one dropped once the map is unlocked. The
+    /// caller registers a texture's backing before placing it.
+    pub(super) fn place(&self, device: &ID3D12Device, prepared: Arc<Texture>, shared: bool) -> Arc<Texture> {
         let mut images = lock(&self.memory.images.map);
         // An optimized clear value is a creation hint. Reopening a placed
         // texture with another hint must preserve its GPU and CPU contents.
-        if let Some(texture) = Self::find_texture(&images, address, desc) {
-            return Ok(texture);
+        if let Some(texture) = Self::find_texture(&images, prepared.address, &prepared.desc) {
+            drop(images);
+            return texture;
         }
-        // Views of the same subresources at the same address share one native
-        // image. The first view owns it; a later one points at it, keeping its
-        // own description (which names its own format).
-        let plan = Texture::plan(device, desc)?;
-        let existing = images.get(&address).and_then(|aliases| {
-            aliases
-                .iter()
-                .filter_map(|alias| alias.texture.upgrade())
-                .find(|alias| alias.size == plan.size && same_mips(&alias.mips, &plan.mips))
-        });
-        if let Some(existing) = existing {
-            // A view that shares nothing with the existing image degrades to its
-            // own memory rather than failing the title.
-            let shared_texture = Texture::shared(&self.memory.images, address, desc, plan, &existing);
-            match shared_texture {
-                Ok(texture) => {
-                    self.memory.device.get_or_init(|| {
-                        let mut registry = lock(&FLUSH_DEVICES);
-                        registry.retain(|device| device.strong_count() != 0);
-                        registry.push(Arc::downgrade(&self.memory));
-                        device.clone()
-                    });
-                    images.entry(address).or_default().push(Alias { desc: *desc, texture: Arc::downgrade(&texture) });
-                    return Ok(texture);
-                }
-                Err(error) => {
-                    crate::diagnostics::log(&format!("placed texture view not shared: {error}"));
-                }
-            }
-        }
-        let texture = Texture::new(device, &self.memory.images, address, desc, clear)?;
         self.memory.device.get_or_init(|| {
             let mut registry = lock(&FLUSH_DEVICES);
             registry.retain(|device| device.strong_count() != 0);
             registry.push(Arc::downgrade(&self.memory));
             device.clone()
         });
-        images.entry(address).or_default().push(Alias { desc: *desc, texture: Arc::downgrade(&texture) });
-        self.memory.images.generation.fetch_add(1, Ordering::Release);
-        Ok(texture)
+        images
+            .entry(prepared.address)
+            .or_default()
+            .push(Alias { desc: prepared.desc, texture: Arc::downgrade(&prepared) });
+        if !shared {
+            self.memory.images.generation.fetch_add(1, Ordering::Release);
+        }
+        prepared
     }
+}
+
+fn admissible(
+    desc: &D3D12_RESOURCE_DESC,
+    initial: D3D12_RESOURCE_STATES,
+    clear: Option<&D3D12_CLEAR_VALUE>,
+) -> Result<()> {
+    if !supported_state(initial, desc.Flags) {
+        return Err(E_NOTIMPL.into());
+    }
+    if let Some(value) = clear {
+        if !desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) {
+            return Err(E_INVALIDARG.into());
+        }
+        if value.Format != desc.Format {
+            return Err(E_NOTIMPL.into());
+        }
+    }
+    Ok(())
 }
 
 struct PendingWrite {
@@ -872,7 +890,7 @@ pub(crate) unsafe fn submit(
     let arrival = tracking::arrival();
     let mut slot = lock(&placements.memory.submissions);
     HRESULT(placements.memory.failed.load(Ordering::Acquire)).ok()?;
-    let remapped = |texture: &Arc<Texture>| texture.queue_mapping().is_some() || texture.mapped_pages().is_some();
+    let remapped = |texture: &Arc<Texture>| texture.has_queue_backing() || texture.mapped_pages().is_some();
     let queue_open = textures.iter().chain(&may_write).any(remapped) && holds.is_none() && guest_gate_open()?;
     let begin = tally.begin();
     let ordered = handoffs::logged(handoffs::plan(
@@ -898,11 +916,11 @@ pub(crate) unsafe fn submit(
     if !copies.reads.is_empty() {
         textures.extend(copies.writes.iter().cloned());
         unique(textures);
-        writes.retain(|texture| texture.queue_backing().is_none());
-        may_write.retain(|texture| texture.queue_backing().is_none());
-        candidates.retain(|(_, texture)| texture.queue_backing().is_none());
+        writes.retain(|texture| !texture.has_queue_backing());
+        may_write.retain(|texture| !texture.has_queue_backing());
+        candidates.retain(|(_, texture)| !texture.has_queue_backing());
     }
-    let host_read = |texture: &&Arc<Texture>| texture.queue_backing().is_none();
+    let host_read = |texture: &&Arc<Texture>| !texture.has_queue_backing();
     let mut host_reads = textures.iter().filter(host_read);
     page_remap::check_staging(!copies.reads.is_empty(), host_reads.clone().next().is_some(), holds.is_some(), || {
         // Without mapped pages a staged image reads only its own range, and an
@@ -956,8 +974,7 @@ pub(crate) unsafe fn submit(
     let begin = tally.begin();
     for (fence, value) in publication_waits {
         waits_issued += 1;
-        // SAFETY: `queue` and the fence are live, and the wait takes a value.
-        unsafe { queue.Wait(&fence, value)? };
+        crate::device::gpu_order::queue_wait(queue, &fence, value)?;
         crate::commands::queue_trace::waited(queue, "wait for an earlier texture publication", &fence, value);
     }
     tally.add(begin, Step::Waits, 0, 0);
@@ -973,14 +990,12 @@ pub(crate) unsafe fn submit(
     // SAFETY: the fence is live; the call only reads its value.
     if unsafe { transfer.fence.GetCompletedValue() } < required {
         waits_issued += 1;
-        // SAFETY: `queue` and the fence are live, and the wait takes a value.
-        unsafe { queue.Wait(&transfer.fence, required)? };
+        crate::device::gpu_order::queue_wait(queue, &transfer.fence, required)?;
         crate::commands::queue_trace::waited(queue, "wait for texture uploads", &transfer.fence, required);
     }
     for (fence, value) in other_readers(&may_write, reader) {
         waits_issued += 1;
-        // SAFETY: `queue` and the fence are live, and the wait takes a value.
-        unsafe { queue.Wait(&fence, value)? };
+        crate::device::gpu_order::queue_wait(queue, &fence, value)?;
         crate::commands::queue_trace::waited(queue, "wait for another queue's texture reads", &fence, value);
     }
     tally.add(begin, Step::Waits, waits_issued, 0);
@@ -1063,8 +1078,7 @@ pub(crate) unsafe fn submit(
             unsafe { access.trace.list(queue, "bitmap readback", &deferred.list, tick) };
         }
     }
-    // SAFETY: `queue` and `reader` are live, and the call takes a value.
-    if let Err(error) = unsafe { queue.Signal(reader, tick) } {
+    if let Err(error) = crate::device::gpu_order::queue_signal(queue, reader, tick) {
         transfer.failed = Some(error.code());
         // A failed signal supplies no proof that the GPU released the recording.
         // Retry once to retire it, or retain it for the lifetime of a live driver.
@@ -1073,8 +1087,7 @@ pub(crate) unsafe fn submit(
             std::mem::forget(readback);
         }
         if let Some((worker, readback, deferred)) = publication {
-            // SAFETY: `queue` and `reader` are live, and the call takes a value.
-            if unsafe { queue.Signal(reader, tick) }.is_ok() {
+            if crate::device::gpu_order::queue_signal(queue, reader, tick).is_ok() {
                 worker.enqueue(readback, deferred, reader, tick)?;
             // SAFETY: the native device is live; the call only reads its state.
             } else if unsafe { device.native.GetDeviceRemovedReason() }.is_ok() {
@@ -1107,8 +1120,7 @@ pub(crate) unsafe fn submit(
         // publication. The submitting CPU thread remains free to signal fences.
         // The next readback of this queue may copy into the same buffer, which
         // this wait keeps until the worker has published from it.
-        // SAFETY: `queue` and the worker's fence are live, and the wait takes a value.
-        if let Err(error) = unsafe { queue.Wait(&worker.published, tick) } {
+        if let Err(error) = crate::device::gpu_order::queue_wait(queue, &worker.published, tick) {
             transfer.failed = Some(error.code());
             return Err(error);
         }

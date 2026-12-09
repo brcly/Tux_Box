@@ -204,8 +204,11 @@ mod stalls {
 /// The proxy contract (`proxy` module docs).
 unsafe extern "system" fn signal(this: &Fence, value: u64) -> HRESULT {
     let host = &this.native;
+    // A CPU signal can start queue work held at a wait for it, which must not
+    // run beside a tile binding.
     // SAFETY: the native fence is live, and the call takes a value.
-    let hr = unsafe { (host.vtable().Signal)(host.as_raw(), value) };
+    let signalled = super::gpu_order::cpu_signal(|| unsafe { (host.vtable().Signal)(host.as_raw(), value) }.ok());
+    let hr = signalled.map_or_else(|error| error.code(), |()| windows::Win32::Foundation::S_OK);
     if hr.is_ok() {
         if let Some(word) = this.state.get() {
             let _guard = MONITOR.lock().unwrap_or_else(|e| e.into_inner());

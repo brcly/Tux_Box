@@ -80,9 +80,10 @@ pub(in super::super) struct Exports {
     /// take for a host import, for the provider's own short reads and writes.
     access: Option<AcquireRuns>,
     mapping_state: Option<MappingStateFn>,
-    /// `TuxBoxPrepareKernelWrite`: makes a section page XMem watches by
-    /// protection writable before a write that does not fault into XMem.
-    prepare_write: Option<PrepareWrite>,
+    /// `TuxBoxPrepareKernelWrite` and `TuxBoxFinishKernelWrite`: keep a
+    /// section page XMem watches by protection writable while a write that
+    /// does not fault into XMem lands.
+    kernel_write: Option<(PrepareWrite, PrepareWrite)>,
 }
 
 impl Exports {
@@ -98,7 +99,7 @@ impl Exports {
             classify: None,
             access: None,
             mapping_state: None,
-            prepare_write: None,
+            kernel_write: None,
         }
     }
 
@@ -129,10 +130,10 @@ impl Exports {
         }
     }
 
-    /// With `TuxBoxPrepareKernelWrite` too.
+    /// With `TuxBoxPrepareKernelWrite` and `TuxBoxFinishKernelWrite` too.
     #[cfg(test)]
-    pub(in super::super) fn with_prepare(self, prepare_write: PrepareWrite) -> Self {
-        Self { prepare_write: Some(prepare_write), ..self }
+    pub(in super::super) fn with_kernel_write(self, prepare: PrepareWrite, finish: PrepareWrite) -> Self {
+        Self { kernel_write: Some((prepare, finish)), ..self }
     }
 
     #[cfg(test)]
@@ -147,7 +148,7 @@ impl Exports {
             classify: None,
             access: None,
             mapping_state: None,
-            prepare_write: None,
+            kernel_write: None,
         }
     }
 }
@@ -189,8 +190,14 @@ fn lookup() -> Option<Exports> {
                 .map(|symbol| core::mem::transmute::<unsafe extern "system" fn() -> isize, AcquireRuns>(symbol)),
             mapping_state: GetProcAddress(module, s!("TuxBoxPhysicalMappingState"))
                 .map(|symbol| core::mem::transmute::<unsafe extern "system" fn() -> isize, MappingStateFn>(symbol)),
-            prepare_write: GetProcAddress(module, s!("TuxBoxPrepareKernelWrite"))
-                .map(|symbol| core::mem::transmute::<unsafe extern "system" fn() -> isize, PrepareWrite>(symbol)),
+            kernel_write: GetProcAddress(module, s!("TuxBoxPrepareKernelWrite"))
+                .zip(GetProcAddress(module, s!("TuxBoxFinishKernelWrite")))
+                .map(|(prepare, finish)| {
+                    (
+                        core::mem::transmute::<unsafe extern "system" fn() -> isize, PrepareWrite>(prepare),
+                        core::mem::transmute::<unsafe extern "system" fn() -> isize, PrepareWrite>(finish),
+                    )
+                }),
         })
     }
 }
@@ -684,17 +691,17 @@ pub(in super::super) fn write_host_slice(host_addr: u64, slice: &[u8]) -> Result
     NATIVE_WRITES.set(NATIVE_WRITES.get() + 1);
     // WriteProcessMemory does not fault, so XMem's handler never sees this
     // write: a section page it watches by protection stays read-only, and the
-    // write fails with ERROR_NOACCESS. Open the page first, as a kernel write.
-    if let Some(prepare) = exports().and_then(|exports| exports.prepare_write)
-        && !slice.is_empty()
-    {
+    // write fails with ERROR_NOACCESS. Open the page first, as a kernel write,
+    // and keep it open until the write is done.
+    let kernel_write = exports().and_then(|exports| exports.kernel_write).filter(|_| !slice.is_empty());
+    if let Some((prepare, _)) = kernel_write {
         // SAFETY: XMem's export, with plain integer arguments.
         unsafe { prepare(host_addr, slice.len() as u64) };
     }
     let mut written = 0usize;
     // SAFETY: WriteProcessMemory fails instead of faulting, and `host_addr` is title memory backing a guest
     // page, where no Rust value lives; `slice` is readable and `written` a local.
-    unsafe {
+    let result = unsafe {
         WriteProcessMemory(
             GetCurrentProcess(),
             host_addr as *const _,
@@ -702,7 +709,12 @@ pub(in super::super) fn write_host_slice(host_addr: u64, slice: &[u8]) -> Result
             slice.len(),
             Some(&mut written),
         )
-    }?;
+    };
+    if let Some((_, finish)) = kernel_write {
+        // SAFETY: XMem's export, with plain integer arguments.
+        unsafe { finish(host_addr, slice.len() as u64) };
+    }
+    result?;
     if written != slice.len() {
         return Err(E_FAIL.into());
     }

@@ -275,7 +275,7 @@ fn sample_loop() {
             for (id, keys) in busiest {
                 let mut keys: Vec<_> = keys.into_iter().collect();
                 keys.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
-                for (key, n) in keys.iter().take(4) {
+                for (key, n) in keys.iter().take(6) {
                     crate::diagnostics::log(&format!(
                         "stack sample tid {id:04x} {:5.1}% {key}",
                         f64::from(*n) * 100.0 / f64::from(rounds)

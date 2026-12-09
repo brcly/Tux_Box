@@ -1,6 +1,7 @@
 use super::{
     CommandImports, DescriptorBacking, HeldPages, ROOT_VIEW_REACH, committed_region, committed_run,
     default_texture_uav_desc, desktop_cbv_bytes, earlier_page, root_view_import, root_view_window, view_backing,
+    xbox_sampler_desc,
 };
 use std::sync::Arc;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -243,4 +244,37 @@ fn a_read_only_page_does_not_end_a_committed_run() {
     assert_eq!(committed_run(at + 0x80, at + PAGE), Some((at, at + PAGE)));
     assert_eq!(committed_run(at + 2 * PAGE, u64::MAX), Some((at, at + 4 * PAGE)));
     unsafe { VirtualFree(base, 0, MEM_RELEASE) }.unwrap();
+}
+
+/// The words of a `D3D12XBOX_SAMPLER_DESC` with the given magnification,
+/// minification and mip filters, wrapping, LOD 0 to 15 and no comparison.
+fn xbox_sampler(mag: u32, min: u32, mip: u32) -> [u32; 21] {
+    let mut words = [0; 21];
+    (words[1], words[2], words[3]) = (mag, min, mip);
+    (words[6], words[7], words[8]) = (1, 1, 1);
+    words[10] = 15.0f32.to_bits();
+    words[13] = 1;
+    words
+}
+
+#[test]
+fn an_xbox_sampler_keeps_its_bilinear_filters_and_which_is_which() {
+    // XY filters: 0 point, 1 bilinear, 2 anisotropic point, 3 anisotropic
+    // bilinear. Mip filters: 0 none, 1 point, 2 linear.
+    let filter = |mag, min, mip| xbox_sampler_desc(&xbox_sampler(mag, min, mip)).unwrap().Filter;
+    assert_eq!(filter(1, 1, 2), D3D12_FILTER_MIN_MAG_MIP_LINEAR);
+    assert_eq!(filter(0, 0, 1), D3D12_FILTER_MIN_MAG_MIP_POINT);
+    assert_eq!(filter(1, 0, 1), D3D12_FILTER_MIN_POINT_MAG_LINEAR_MIP_POINT);
+    assert_eq!(filter(0, 1, 2), D3D12_FILTER_MIN_LINEAR_MAG_POINT_MIP_LINEAR);
+    assert_eq!(filter(1, 3, 2), D3D12_FILTER_ANISOTROPIC);
+    assert_eq!(filter(3, 3, 2), D3D12_FILTER_ANISOTROPIC);
+}
+
+#[test]
+fn an_xbox_sampler_without_a_mip_filter_reads_only_its_first_level() {
+    let mut words = xbox_sampler(1, 1, 0);
+    words[9] = 2.0f32.to_bits();
+    let desc = xbox_sampler_desc(&words).unwrap();
+    assert_eq!(desc.Filter, D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT);
+    assert_eq!((desc.MinLOD, desc.MaxLOD), (2.0, 2.0));
 }

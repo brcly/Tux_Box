@@ -810,9 +810,7 @@ impl Worker {
                             });
                         }
                         // SAFETY: the job's fence is the worker's live fence, and the call takes a value.
-                        unsafe {
-                            job.fence.Signal(job.release_val)?;
-                        }
+                        crate::device::gpu_order::cpu_signal(|| unsafe { job.fence.Signal(job.release_val) })?;
                         notify_waiters();
                         job.release_wait();
                         static FIRST: Once = Once::new();
@@ -956,12 +954,19 @@ pub(super) unsafe fn run(queue: &Queue, kind: &'static str, lists: &[*mut c_void
                     })
                     .collect()
             },
-            || unsafe {
-                (queue.native.vtable().ExecuteCommandLists)(
-                    queue.native.as_raw(),
-                    u32::try_from(lists.len()).expect("a batch of command lists"),
-                    lists.as_ptr(),
-                )
+            || {
+                // SAFETY: `lists` holds live, closed native lists of this queue's type (`# Safety`), and the
+                // queue is live.
+                let executed = crate::device::gpu_order::execute(&queue.native, || unsafe {
+                    (queue.native.vtable().ExecuteCommandLists)(
+                        queue.native.as_raw(),
+                        u32::try_from(lists.len()).expect("a batch of command lists"),
+                        lists.as_ptr(),
+                    )
+                });
+                if let Err(error) = executed {
+                    super::submit::reject(queue, error.code());
+                }
             },
         );
     }
@@ -978,7 +983,7 @@ pub(super) unsafe fn submit(
     around: crate::device::placement::AroundWait<'_>,
 ) -> Result<()> {
     // SAFETY: host and segment lists are live and closed on this queue's device.
-    let run = |lists: &[*mut c_void]| unsafe { run(queue, "guest lists", lists) };
+    let run = |lists: &[*mut c_void]| unsafe { run(queue, crate::diagnostics::queue_time::GUEST_LISTS, lists) };
     if splits.is_empty() {
         run(host);
         return Ok(());
@@ -1009,10 +1014,7 @@ pub(super) unsafe fn submit(
         WAITS_SUBMITTED.fetch_add(1, Ordering::Relaxed);
         // `signal_val` retires the prefix before the CPU reads the guest word.
         // `release_val` holds the suffix on the GPU without blocking the submission thread.
-        // SAFETY: the queue and the worker's fence are live, and the call takes a value.
-        unsafe {
-            queue.native.Signal(&worker.fence, signal_val)?;
-        }
+        crate::device::gpu_order::queue_signal(&queue.native, &worker.fence, signal_val)?;
         let job = Job {
             kind: queue.state.kind.0,
             fence: worker.fence.clone(),
@@ -1024,11 +1026,8 @@ pub(super) unsafe fn submit(
             waits: pending.take_one(),
         };
         worker.sender.send(job).map_err(|_| E_FAIL)?;
-        // SAFETY: the queue and the worker's fence are live, and the wait takes a value.
-        unsafe {
-            queue.native.Wait(&worker.fence, release_val)?;
-            super::queue_trace::waited(&queue.native, "hold for a title fence label", &worker.fence, release_val);
-        }
+        crate::device::gpu_order::queue_wait(&queue.native, &worker.fence, release_val)?;
+        super::queue_trace::waited(&queue.native, "hold for a title fence label", &worker.fence, release_val);
         around(crate::device::placement::WaitPoint::After)?;
     }
     run(&host[start..]);

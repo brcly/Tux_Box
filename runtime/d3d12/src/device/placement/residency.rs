@@ -56,6 +56,8 @@ pub(super) enum Residency {
         mapped_first: Arc<AtomicU32>,
         /// `Images::generation` when `first_needed` last showed no growth needed.
         checked_gen: Arc<AtomicU64>,
+        /// The image's description, where the next texture of it may take it.
+        recycle: Option<super::recycle::Key>,
     },
 }
 
@@ -138,16 +140,22 @@ fn report(event: &str, count: u64) {
 
 /// A reserved image for `host`, or `None` where the driver can't reserve one
 /// (1D and multi-planar images, 3D below tiled tier 3, some formats). The
-/// caller then creates it committed.
+/// caller then creates it committed. A dropped texture's image of the same
+/// description is taken from `pool` before a new one is made.
 pub(super) fn reserve(
     device: &ID3D12Device,
     host: &D3D12_RESOURCE_DESC,
     clear: Option<&D3D12_CLEAR_VALUE>,
+    pool: &super::recycle::Pool,
 ) -> Option<(ID3D12Resource, Residency)> {
     if !enabled() || host.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D {
         return None;
     }
     let desc = D3D12_RESOURCE_DESC { Layout: D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, ..*host };
+    let recycle = super::recycle::Key::of(&desc, clear);
+    if let Some((native, tiles)) = recycle.and_then(|key| pool.take(key)) {
+        return Some((native, Residency::reserved(tiles, recycle)));
+    }
     let mut native: Option<ID3D12Resource> = None;
     // SAFETY: D3D12 only borrows the input structures during creation.
     let created = unsafe {
@@ -183,16 +191,7 @@ pub(super) fn reserve(
     }
     CREATED_BYTES.fetch_add(u64::from(tiles) * TILE, Ordering::Relaxed);
     report("reservation", CREATED.fetch_add(1, Ordering::Relaxed) + 1);
-    Some((
-        native,
-        Residency::Reserved {
-            tiles,
-            backing: Arc::new(Mutex::default()),
-            whole: Arc::new(AtomicBool::new(false)),
-            mapped_first: Arc::new(AtomicU32::new(u32::MAX)),
-            checked_gen: Arc::new(AtomicU64::new(u64::MAX)),
-        },
-    ))
+    Some((native, Residency::reserved(tiles, recycle)))
 }
 
 /// A heap of `bytes` for a reserved image, on the card or in system memory.
@@ -242,6 +241,31 @@ fn tiling(device: &ID3D12Device, native: &ID3D12Resource) -> (Vec<(u32, u16, u16
 }
 
 impl Residency {
+    /// A reserved image of `tiles` tiles with no memory yet.
+    fn reserved(tiles: u32, recycle: Option<super::recycle::Key>) -> Self {
+        Self::Reserved {
+            tiles,
+            backing: Arc::new(Mutex::default()),
+            whole: Arc::new(AtomicBool::new(false)),
+            mapped_first: Arc::new(AtomicU32::new(u32::MAX)),
+            checked_gen: Arc::new(AtomicU64::new(u64::MAX)),
+            recycle,
+        }
+    }
+
+    /// For the last texture holding a reserved image that can be handed on:
+    /// its key and tile count, and the memory under it, taken out.
+    pub(super) fn reusable(&self) -> Option<(super::recycle::Key, u32, Option<Backing>)> {
+        let Self::Reserved { tiles, backing, recycle: Some(key), .. } = self else {
+            return None;
+        };
+        // Textures that share an image share its residency (`Texture::shared`).
+        if Arc::strong_count(backing) != 1 {
+            return None;
+        }
+        Some((*key, *tiles, lock(backing).take()))
+    }
+
     pub(super) fn place(&self) -> Place {
         match self {
             Self::Committed => Place::Committed,
@@ -333,19 +357,19 @@ impl Residency {
         }
     }
 
-    /// Give a reserved image's mips from `first` onwards memory through
-    /// `queue`, in system memory if `room` has no space for them. Returns
-    /// whether it mapped anything.
+    /// Give a reserved image's mips from `first` onwards memory, in system
+    /// memory if `room` has no space for them. Work queued after it, on any
+    /// queue, waits for the binding (`gpu_order`). Returns whether it mapped
+    /// anything.
     pub(super) fn map(
         &self,
         device: &ID3D12Device,
-        queue: &ID3D12CommandQueue,
         native: &ID3D12Resource,
         flags: D3D12_RESOURCE_FLAGS,
         first: u32,
         room: &mut budget::Room,
     ) -> Result<bool> {
-        let Self::Reserved { tiles: total, backing, whole, mapped_first, checked_gen } = self else {
+        let Self::Reserved { tiles: total, backing, whole, mapped_first, checked_gen, .. } = self else {
             return Ok(false);
         };
         let first = if whole.load(Ordering::Relaxed) { 0 } else { first };
@@ -419,22 +443,25 @@ impl Residency {
         let range_flags = vec![D3D12_TILE_RANGE_FLAG_NONE; runs.len()];
         let offsets: Vec<u32> = runs.iter().map(|run| run.0).collect();
         let counts: Vec<u32> = runs.iter().map(|run| run.1).collect();
-        // SAFETY: `list` matching coordinates and sizes, and ranges of the
-        // piece's heap that hold exactly their tiles between them.
-        unsafe {
-            queue.UpdateTileMappings(
-                native,
-                u32::try_from(list.len()).expect("a batch of regions"),
-                Some(starts.as_ptr()),
-                Some(sizes.as_ptr()),
-                piece.heap(),
-                u32::try_from(runs.len()).expect("a heap's runs"),
-                Some(range_flags.as_ptr()),
-                Some(offsets.as_ptr()),
-                Some(counts.as_ptr()),
-                D3D12_TILE_MAPPING_FLAG_NONE,
-            );
-        }
+        let bound = crate::device::gpu_order::bind(device, |queue| {
+            // SAFETY: `list` matching coordinates and sizes, and ranges of the
+            // piece's heap that hold exactly their tiles between them.
+            unsafe {
+                queue.UpdateTileMappings(
+                    native,
+                    u32::try_from(list.len()).expect("a batch of regions"),
+                    Some(starts.as_ptr()),
+                    Some(sizes.as_ptr()),
+                    piece.heap(),
+                    u32::try_from(runs.len()).expect("a heap's runs"),
+                    Some(range_flags.as_ptr()),
+                    Some(offsets.as_ptr()),
+                    Some(counts.as_ptr()),
+                    D3D12_TILE_MAPPING_FLAG_NONE,
+                );
+            }
+            Ok(())
+        });
         match backing.as_mut() {
             Some(backing) => {
                 backing.heaps.push(piece);
@@ -453,6 +480,7 @@ impl Residency {
             budget::spilled(bytes);
         }
         BACKED_BYTES.fetch_add(bytes, Ordering::Relaxed);
+        bound?;
         Ok(true)
     }
 }
@@ -513,7 +541,7 @@ impl super::upload::Transfer {
         // A failure still has to cover the mappings queued before it.
         let result = wanted.into_iter().try_for_each(|(texture, first)| {
             let flags = texture.desc.Flags;
-            if texture.residency.map(device, &self.queue, &texture.native, flags, first, &mut room)? {
+            if texture.residency.map(device, &texture.native, flags, first, &mut room)? {
                 // Newly mapped mips hold nothing yet, whatever the write watch says.
                 texture.noted.store(true, Ordering::Release);
                 mapped.push(texture);
@@ -526,8 +554,7 @@ impl super::upload::Transfer {
         let tick = self.tick()?;
         // The title can release an image before the queue has mapped it.
         self.keep(tick, super::upload::Pending::Mapping(mapped.iter().map(|texture| texture.hold()).collect()))?;
-        // SAFETY: the queue and fence are this object's own and live, and the call takes a value.
-        if let Err(error) = unsafe { self.queue.Signal(&self.fence, tick) } {
+        if let Err(error) = crate::device::gpu_order::queue_signal(&self.queue, &self.fence, tick) {
             self.failed = Some(error.code());
             return Err(error);
         }

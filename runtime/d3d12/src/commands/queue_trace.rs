@@ -66,6 +66,10 @@ pub(super) fn arm_progress_wake(event: windows::Win32::Foundation::HANDLE) {
 
 /// Note a wait TuxBox itself just put on `queue`.
 pub(crate) fn waited(queue: &ID3D12CommandQueue, what: &str, fence: &ID3D12Fence, value: u64) {
+    {
+        use windows::core::Interface;
+        crate::diagnostics::queue_time::waited(queue.as_raw().addr(), what);
+    }
     // SAFETY: the queue is live for this call.
     let kind = unsafe { queue.GetDesc() }.Type.0;
     let _ = note(queue, kind, what.into(), Some((fence.clone(), value)));
@@ -101,8 +105,7 @@ pub(crate) fn note(
     };
     let track = &mut tracks[at];
     track.mark += 1;
-    // SAFETY: the queue and its private fence are live.
-    if unsafe { queue.Signal(&track.progress, track.mark) }.is_err() {
+    if crate::device::gpu_order::queue_signal(queue, &track.progress, track.mark).is_err() {
         return None;
     }
     let marker = (track.progress.clone(), track.mark);

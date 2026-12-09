@@ -303,8 +303,7 @@ impl Transfer {
             }
         }
         for (fence, value) in reader_waits.drain(..) {
-            // SAFETY: this transfer's queue and the reader's fence are live, and the wait takes a value.
-            unsafe { self.queue.Wait(&fence, value)? };
+            crate::device::gpu_order::queue_wait(&self.queue, &fence, value)?;
             crate::commands::queue_trace::waited(&self.queue, "upload waits for texture reads", &fence, value);
         }
         self.reader_waits = reader_waits;
@@ -315,8 +314,7 @@ impl Transfer {
             self.trace.list(&self.queue, "texture upload", &upload.executable, tick);
         }
         self.pending.push_back((tick, Pending::Upload(upload)));
-        // SAFETY: the queue and fence are this transfer's own and live, and the call takes a value.
-        if let Err(error) = unsafe { self.queue.Signal(&self.fence, tick) } {
+        if let Err(error) = crate::device::gpu_order::queue_signal(&self.queue, &self.fence, tick) {
             self.failed = Some(error.code());
             return Err(error);
         }
@@ -409,7 +407,9 @@ impl Drop for Transfer {
             // SAFETY: the queue and fence are this transfer's own and live; the calls read a value and take
             // one.
             unsafe {
-                if self.fence.GetCompletedValue() < *tick && self.queue.Signal(&self.fence, *tick).is_ok() {
+                if self.fence.GetCompletedValue() < *tick
+                    && crate::device::gpu_order::queue_signal(&self.queue, &self.fence, *tick).is_ok()
+                {
                     let _ = self.fence.SetEventOnCompletion(*tick, HANDLE::default());
                 }
             }

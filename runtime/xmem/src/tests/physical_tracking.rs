@@ -1053,6 +1053,7 @@ fn section_views_are_watched_by_protection() {
         0
     );
     assert_eq!(unsafe { pages.cpu.add(9).read_volatile() }, 7);
+    finish_kernel_write(pages.address() + 9, data.len() as u64);
     assert!(watch.check(), "a prepared kernel write");
     assert!(!watch.check());
     // A second view is protected with the first, and a store through either
@@ -1084,8 +1085,44 @@ fn section_views_are_watched_by_protection() {
     pages.free(true);
 }
 
+#[test]
+#[cfg_attr(miri, ignore = "calls GlobalMemoryStatusEx and VirtualProtect, which Miri cannot emulate")]
+fn a_scan_looks_only_at_the_section_pages_written_since_the_last() {
+    // A batch scans before it looks at its textures, so a scan runs many
+    // times a frame. In ProjectScarlett's world about 90,000 section pages
+    // are watched, and looking at each one every time took most of a scan.
+    let _serial = crate::physical_pages::backing_mode(true);
+    let _on = SectionWatchOn::new();
+    let pages = Pages::new(8);
+    let watch = Watch::new(pages.address(), 8 * PAGE as u64);
+    assert_eq!(watch.rearm(), 0, "a section page with CPU views only is tracked");
+    let visits = || {
+        let before = POOL.lock().unwrap().tracking.section_visits;
+        let written = watch.check();
+        (POOL.lock().unwrap().tracking.section_visits - before, written)
+    };
+    assert_eq!(visits(), (0, false), "nothing written, nothing to look at");
+    pages.write(3 * PAGE + 1);
+    assert_eq!(visits(), (1, true), "only the written page");
+    assert_eq!(visits(), (0, false));
+    pages.write(PAGE);
+    pages.write(6 * PAGE);
+    pages.write(PAGE + 8);
+    assert_eq!(visits(), (2, true));
+    // A kernel write XMem is told about counts as written too.
+    prepare_kernel_write(pages.address() + 5 * PAGE as u64, 8);
+    finish_kernel_write(pages.address() + 5 * PAGE as u64, 8);
+    assert_eq!(visits(), (1, true));
+    assert_eq!(visits(), (0, false));
+    drop(watch);
+    pages.free(true);
+}
+
 #[path = "section_tile_watch.rs"]
 mod section_tile_watch;
+
+#[path = "section_kernel_writes.rs"]
+mod section_kernel_writes;
 
 /// A GPU tile's bytes, as `TuxBoxAcquireGpuTileBacking` returns them, and its hold.
 fn gpu_tile(address: u64) -> (u64, u64) {

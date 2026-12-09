@@ -22,12 +22,14 @@
 //!
 //! Only CPU stores fault. A kernel write into a protected view (`ReadFile`,
 //! `WriteProcessMemory`) fails instead of faulting, so XMem's own kernel
-//! writers call [`release`] over their destination first, and the watch is
+//! writers call [`release`] over their destination first and [`finish`] once
+//! the write has landed. Pages between the two stay open through every scan
+//! and arm, and are reported written until the write is finished; the watch is
 //! opt-in (`TUXBOX_XMEM_SECTION_WATCH=1`) until runs show the title makes no
 //! such writes of its own.
 use super::PAGE;
 use core::ffi::c_void;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, Once};
 use windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
@@ -49,6 +51,30 @@ struct Registry {
     pages: HashMap<u64, Armed>,
     /// Each armed view to its token.
     views: HashMap<usize, u64>,
+    /// Tokens marked written since the last scan, each once, so that a scan
+    /// looks at those and not at every armed page.
+    written: Vec<u64>,
+    /// Tokens the OS would not protect, written at every scan until disarmed.
+    refused: HashSet<u64>,
+    /// Views a kernel write may be landing in, with how many such writes.
+    kernel: HashMap<usize, u32>,
+}
+
+/// Whether a kernel write may be landing in any of `views`.
+fn in_kernel_write(kernel: &HashMap<usize, u32>, views: &[usize]) -> bool {
+    !kernel.is_empty() && views.iter().any(|view| kernel.contains_key(view))
+}
+
+impl Registry {
+    /// Marks the armed page of `token` written, listing it for the next scan.
+    fn note(&mut self, token: u64) -> Option<&mut Armed> {
+        let entry = self.pages.get_mut(&token)?;
+        if !entry.written {
+            entry.written = true;
+            self.written.push(token);
+        }
+        Some(entry)
+    }
 }
 
 static ARMED: Mutex<Option<Registry>> = Mutex::new(None);
@@ -123,13 +149,22 @@ pub(super) fn arm(token: u64, views: &[usize]) -> bool {
     let mut armed = ARMED.lock().unwrap_or_else(|e| e.into_inner());
     let registry = armed.get_or_insert_with(Registry::default);
     if registry.pages.try_reserve(1).is_err() || registry.views.try_reserve(views.len()).is_err() {
+        registry.refused.insert(token);
         return false;
     }
     for &view in views {
         registry.views.insert(view, token);
     }
+    if in_kernel_write(&registry.kernel, views) {
+        // Protecting it would fail the write; it is written once that lands.
+        registry.pages.insert(token, Armed { views: views.to_vec(), protected: false, written: false });
+        registry.note(token);
+        registry.refused.remove(&token);
+        return true;
+    }
     registry.pages.insert(token, Armed { views: views.to_vec(), protected: true, written: false });
     if protect_all(views, PAGE_READONLY) {
+        registry.refused.remove(&token);
         return true;
     }
     if let Some(entry) = registry.pages.remove(&token) {
@@ -138,6 +173,7 @@ pub(super) fn arm(token: u64, views: &[usize]) -> bool {
             registry.views.remove(&view);
         }
     }
+    registry.refused.insert(token);
     false
 }
 
@@ -145,6 +181,7 @@ pub(super) fn arm(token: u64, views: &[usize]) -> bool {
 pub(super) fn disarm(token: u64) {
     let mut armed = ARMED.lock().unwrap_or_else(|e| e.into_inner());
     let Some(registry) = armed.as_mut() else { return };
+    registry.refused.remove(&token);
     if let Some(entry) = registry.pages.remove(&token) {
         if entry.protected {
             protect_all(&entry.views, PAGE_READWRITE);
@@ -155,40 +192,79 @@ pub(super) fn disarm(token: u64) {
     }
 }
 
-/// Whether `token` was written since it was armed or last taken, and arms it
-/// again. A page the OS will not protect again reports written every time.
-pub(super) fn take(token: u64) -> bool {
+/// Visits each token written since it was armed or last taken, and arms it
+/// again: the pages marked since the last call, not every armed page. A page
+/// the OS will not protect, now or when it was armed, is visited every time,
+/// and a page a kernel write may be landing in is visited and left open.
+pub(super) fn take_written(mut visit: impl FnMut(u64)) {
     let mut armed = ARMED.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(entry) = armed.as_mut().and_then(|registry| registry.pages.get_mut(&token)) else { return true };
-    if !entry.written {
-        return false;
+    let Some(registry) = armed.as_mut() else { return };
+    let mut again = Vec::new();
+    for token in std::mem::take(&mut registry.written) {
+        let Some(entry) = registry.pages.get_mut(&token) else { continue };
+        if !entry.written {
+            continue;
+        }
+        if in_kernel_write(&registry.kernel, &entry.views) {
+            again.push(token);
+            visit(token);
+            continue;
+        }
+        entry.written = false;
+        entry.protected = protect_all(&entry.views, PAGE_READONLY);
+        if !entry.protected {
+            protect_all(&entry.views, PAGE_READWRITE);
+            entry.written = true;
+            again.push(token);
+        }
+        visit(token);
     }
-    entry.written = false;
-    entry.protected = protect_all(&entry.views, PAGE_READONLY);
-    if !entry.protected {
-        protect_all(&entry.views, PAGE_READWRITE);
-        entry.written = true;
+    registry.written = again;
+    for &token in &registry.refused {
+        visit(token);
     }
-    true
 }
 
 /// Marks every armed page with a view in `[start, end)` written and leaves
-/// all its views read-write until the next scan, so a kernel write can land.
+/// all its views read-write until [`finish`] over the same range, so a kernel
+/// write can land.
 pub(crate) fn release(start: usize, end: usize) {
     if MODE.load(Ordering::Relaxed) != ON {
         return;
     }
     let mut armed = ARMED.lock().unwrap_or_else(|e| e.into_inner());
+    let registry = armed.get_or_insert_with(Registry::default);
+    let mut host = start & !(PAGE - 1);
+    while host < end {
+        let writes = registry.kernel.entry(host).or_default();
+        *writes = writes.saturating_add(1);
+        if let Some(&token) = registry.views.get(&host)
+            && let Some(entry) = registry.note(token)
+            && entry.protected
+        {
+            protect_all(&entry.views, PAGE_READWRITE);
+            entry.protected = false;
+        }
+        host += PAGE;
+    }
+}
+
+/// Ends a kernel write [`release`] began over `[start, end)`. Each page it
+/// opened stays written until the next scan, which reports it and protects it
+/// again once no other kernel write may be landing in it.
+pub(crate) fn finish(start: usize, end: usize) {
+    let mut armed = ARMED.lock().unwrap_or_else(|e| e.into_inner());
     let Some(registry) = armed.as_mut() else { return };
     let mut host = start & !(PAGE - 1);
     while host < end {
-        if let Some(token) = registry.views.get(&host)
-            && let Some(entry) = registry.pages.get_mut(token)
-        {
-            entry.written = true;
-            if entry.protected {
-                protect_all(&entry.views, PAGE_READWRITE);
-                entry.protected = false;
+        if let Some(writes) = registry.kernel.get_mut(&host) {
+            *writes -= 1;
+            if *writes == 0 {
+                registry.kernel.remove(&host);
+            }
+            // The write may have landed after a scan reported the page.
+            if let Some(&token) = registry.views.get(&host) {
+                registry.note(token);
             }
         }
         host += PAGE;
@@ -199,8 +275,8 @@ pub(crate) fn release(start: usize, end: usize) {
 /// a view XMem does not protect (a GPU tile's).
 pub(super) fn mark(token: u64) {
     let mut armed = ARMED.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(entry) = armed.as_mut().and_then(|registry| registry.pages.get_mut(&token)) {
-        entry.written = true;
+    if let Some(registry) = armed.as_mut() {
+        registry.note(token);
     }
 }
 
@@ -230,9 +306,10 @@ unsafe extern "system" fn fault(info: *mut EXCEPTION_POINTERS) -> i32 {
     }
     let host = record.ExceptionInformation[1] & !(PAGE - 1);
     let mut armed = ARMED.lock().unwrap_or_else(|e| e.into_inner());
+    // Marked before unprotecting: a store that gets through is already reported.
     let entry = armed.as_mut().and_then(|registry| {
         let token = *registry.views.get(&host)?;
-        registry.pages.get_mut(&token)
+        registry.note(token)
     });
     let Some(entry) = entry else {
         drop(armed);
@@ -240,8 +317,6 @@ unsafe extern "system" fn fault(info: *mut EXCEPTION_POINTERS) -> i32 {
         // and the store succeeds when it runs again.
         return if writable(host) { CONTINUE_EXECUTION } else { CONTINUE_SEARCH };
     };
-    // Mark before unprotecting: a store that gets through is already reported.
-    entry.written = true;
     if entry.protected {
         // Open every view: the page is written, so no later store matters
         // until the next scan protects them again.

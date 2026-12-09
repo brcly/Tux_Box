@@ -924,25 +924,53 @@ fn mapped_region(info: &MEMORY_BASIC_INFORMATION) -> bool {
     info.State == MEM_COMMIT && info.Protect.0 & 0xff != PAGE_NOACCESS.0
 }
 
-/// Tells XMem that a kernel write is about to land at `address`, so that a
-/// page it watches by protection is made writable first (`TuxBoxPrepareKernelWrite`).
-/// An older XMem lacks the export and protects nothing.
-fn prepare_kernel_write(address: usize, bytes: usize) {
-    type Prepare = unsafe extern "system" fn(u64, u64);
-    static PREPARE: std::sync::OnceLock<Option<Prepare>> = std::sync::OnceLock::new();
-    // SAFETY: a module lookup and an export lookup by NUL-terminated literal names; xmem exports the function
-    // with the signature `Prepare` declares.
-    let prepare = PREPARE.get_or_init(|| unsafe {
+/// A kernel write XMem was told about. A page it watches by protection is
+/// writable from `TuxBoxPrepareKernelWrite` until this is dropped
+/// (`TuxBoxFinishKernelWrite`), so a scan meanwhile cannot fail the write.
+/// An older XMem lacks the exports and protects nothing.
+struct KernelWrite {
+    address: usize,
+    bytes: usize,
+}
+
+type KernelWriteFn = unsafe extern "system" fn(u64, u64);
+
+fn kernel_write_exports() -> Option<(KernelWriteFn, KernelWriteFn)> {
+    static EXPORTS: std::sync::OnceLock<Option<(KernelWriteFn, KernelWriteFn)>> = std::sync::OnceLock::new();
+    // SAFETY: a module lookup and export lookups by NUL-terminated literal names; xmem exports both functions
+    // with the signature `KernelWriteFn` declares.
+    *EXPORTS.get_or_init(|| unsafe {
         use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
         let module = GetModuleHandleW(windows::core::w!("xmem.dll")).ok()?;
-        let proc = GetProcAddress(module, windows::core::s!("TuxBoxPrepareKernelWrite"))?;
-        Some(core::mem::transmute::<unsafe extern "system" fn() -> isize, Prepare>(proc))
-    });
-    if let Some(prepare) = prepare
-        && bytes != 0
-    {
-        // SAFETY: xmem's export, with plain integer arguments.
-        unsafe { prepare(address as u64, bytes as u64) };
+        let prepare = GetProcAddress(module, windows::core::s!("TuxBoxPrepareKernelWrite"))?;
+        let finish = GetProcAddress(module, windows::core::s!("TuxBoxFinishKernelWrite"))?;
+        Some((
+            core::mem::transmute::<unsafe extern "system" fn() -> isize, KernelWriteFn>(prepare),
+            core::mem::transmute::<unsafe extern "system" fn() -> isize, KernelWriteFn>(finish),
+        ))
+    })
+}
+
+impl KernelWrite {
+    fn new(address: usize, bytes: usize) -> Self {
+        if let Some((prepare, _)) = kernel_write_exports()
+            && bytes != 0
+        {
+            // SAFETY: xmem's export, with plain integer arguments.
+            unsafe { prepare(address as u64, bytes as u64) };
+        }
+        Self { address, bytes }
+    }
+}
+
+impl Drop for KernelWrite {
+    fn drop(&mut self) {
+        if let Some((_, finish)) = kernel_write_exports()
+            && self.bytes != 0
+        {
+            // SAFETY: xmem's export, with plain integer arguments.
+            unsafe { finish(self.address as u64, self.bytes as u64) };
+        }
     }
 }
 
@@ -955,9 +983,7 @@ fn write_mapped(base: usize, bytes: &[u8], range: Range<usize>, region: &mut Reg
     {
         return result;
     }
-    if let Some(start) = base.checked_add(range.start) {
-        prepare_kernel_write(start, range.end - range.start);
-    }
+    let _kernel_write = base.checked_add(range.start).map(|start| KernelWrite::new(start, range.end - range.start));
     let mut at = range.start;
     while at < range.end {
         let addr = base.checked_add(at).ok_or(E_INVALIDARG)?;

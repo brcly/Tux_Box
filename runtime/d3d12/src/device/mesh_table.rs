@@ -408,14 +408,17 @@ pub(super) fn reflected(
         // the heap slots it stores through, if the root has room for the bitmap.
         // Its translation reads the pixel root, so that root carries it too.
         let untraced = pixel.is_some_and(|pixel| tuxbox_dxbc::image_writes::table_image_writes(pixel).is_none());
-        // With read residency, a pixel program that indexes the heap takes the
-        // bitmap too, so it notes the views it reads.
+        // With read residency, a pipeline that indexes the heap takes the
+        // bitmap too, so it notes the views it reads. The draw's heap is then
+        // narrowed to the noted views, so the mesh and amplification stages
+        // must see the bitmap as well: a texture only they read, such as a
+        // vertex colour table, would otherwise never be gathered.
         let reads = super::placement::read_residency_enabled() && index_map.is_some();
         let heap_writes = ((untraced || reads)
             && super::compute_table::native_dword_cost(&params).saturating_add(2) <= 64)
             .then_some(u32::try_from(params.len()).expect("a short list"));
         if heap_writes.is_some() {
-            params.push(super::compute_table::heap_writes_parameter(D3D12_SHADER_VISIBILITY_PIXEL));
+            params.push(super::compute_table::heap_writes_parameter(D3D12_SHADER_VISIBILITY_ALL));
         }
         // The heap's buffer stride table, for a mesh or amplification stage
         // that reads a heap buffer by element: a root SRV beside the map, as

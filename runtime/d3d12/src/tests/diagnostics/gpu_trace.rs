@@ -1,4 +1,4 @@
-use super::unfinished;
+use super::{lists_of, unfinished};
 
 #[test]
 fn only_commands_started_and_not_finished_are_named_oldest_first() {
@@ -12,6 +12,26 @@ fn only_commands_started_and_not_finished_are_named_oldest_first() {
         _ => (0, 0),
     };
     assert_eq!(unfinished([5, 4, 3, 2, 1, 0].into_iter(), slot), [2, 5]);
+}
+
+#[test]
+fn every_unfinished_command_is_counted_by_list() {
+    // Run 249 had 140 unfinished commands, and the report named only the
+    // oldest 48, all of one list: the rest, on any queue, went unnamed.
+    let found = [
+        (10, 0xa, "draw", Some("PS 1 MS 2")),
+        (11, 0xa, "draw", Some("PS 3 MS 4")),
+        (12, 0xb, "dispatch", Some("CS 5")),
+        (13, 0xa, "draw", Some("PS 3 MS 4")),
+        (14, 0xb, "dispatch", None),
+    ];
+    assert_eq!(
+        lists_of(found),
+        [
+            "list 0xa: 3 unfinished, #10..#13: draw PS 3 MS 4 x2, draw PS 1 MS 2 x1",
+            "list 0xb: 2 unfinished, #12..#14: dispatch CS 5 x1, dispatch unnamed pipeline x1",
+        ]
+    );
 }
 
 #[test]

@@ -86,7 +86,9 @@ fn view_sets(
         written,
         std::iter::once(table),
     )?;
-    heap_reads.extend(fed);
+    for range in fed {
+        crate::commands::descriptors::include_range(&mut heap_reads, range);
+    }
     Ok((reads, heap_reads))
 }
 
@@ -106,6 +108,19 @@ fn known_written_views_are_the_only_ones_written() {
         assert_eq!(view_sets(true, true, bitmap, written(), Some(40..48)).unwrap(), (vec![42..44], vec![0..100]));
     }
     assert_eq!(view_sets(true, true, false, Some(Vec::new()), Some(40..48)).unwrap(), (Vec::new(), vec![0..100]));
+}
+
+#[test]
+fn a_bitmap_program_reads_its_table_views_without_noting_them() {
+    // The bitmap notes the views a program picks from the heap by index. A
+    // texture bound through its own table, such as a pixel shader's colour
+    // lookup volume, is read with no note, so narrowing the heap to the noted
+    // views must not drop the table's views.
+    let (mut reads, mut heap_reads, mut fed) = (Vec::new(), Vec::new(), Vec::new());
+    ViewSets { reads: &mut reads, heap_reads: &mut heap_reads, fed: &mut fed }
+        .include(0..100, true, true, true, Some(Vec::new()), std::iter::once(Some(40..48)))
+        .unwrap();
+    assert_eq!((reads, heap_reads), (Vec::new(), vec![40..48]));
 }
 
 #[test]

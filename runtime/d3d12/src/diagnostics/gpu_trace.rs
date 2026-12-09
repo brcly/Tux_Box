@@ -517,6 +517,61 @@ pub(crate) fn unfinished(ids: impl Iterator<Item = u32>, slot: impl Fn(u32) -> (
     found
 }
 
+/// Pipelines named per list in `lists_of`, most frequent first.
+const LIST_PIPELINES: usize = 6;
+
+/// One line per list holding unfinished commands, in the order the lists'
+/// oldest commands come: how many, their ids, and each pipeline with how
+/// often it ran. `found` is (id, list, kind, pipeline), oldest first. Unlike
+/// the named commands, this covers all of them.
+pub(crate) fn lists_of<'a>(found: impl IntoIterator<Item = (u32, usize, &'a str, Option<&'a str>)>) -> Vec<String> {
+    struct List {
+        list: usize,
+        first: u32,
+        last: u32,
+        count: usize,
+        pipelines: Vec<(String, usize)>,
+    }
+    let mut lists: Vec<List> = Vec::new();
+    for (id, list, kind, pipeline) in found {
+        let name = format!("{kind} {}", pipeline.unwrap_or("unnamed pipeline"));
+        let at = match lists.iter().position(|entry| entry.list == list) {
+            Some(at) => at,
+            None => {
+                lists.push(List { list, first: id, last: id, count: 0, pipelines: Vec::new() });
+                lists.len() - 1
+            }
+        };
+        let entry = &mut lists[at];
+        entry.last = id;
+        entry.count += 1;
+        match entry.pipelines.iter_mut().find(|(seen, _)| *seen == name) {
+            Some((_, count)) => *count += 1,
+            None => entry.pipelines.push((name, 1)),
+        }
+    }
+    lists
+        .into_iter()
+        .map(|mut entry| {
+            // Stable, so equal counts keep the order they first ran in.
+            entry.pipelines.sort_by_key(|entry| std::cmp::Reverse(entry.1));
+            let mut named: Vec<String> =
+                entry.pipelines.iter().take(LIST_PIPELINES).map(|(name, count)| format!("{name} x{count}")).collect();
+            if entry.pipelines.len() > LIST_PIPELINES {
+                named.push(format!("{} more pipelines", entry.pipelines.len() - LIST_PIPELINES));
+            }
+            format!(
+                "list {:#x}: {} unfinished, #{}..#{}: {}",
+                entry.list,
+                entry.count,
+                entry.first,
+                entry.last,
+                named.join(", ")
+            )
+        })
+        .collect()
+}
+
 /// Name the unfinished commands. Returns whether there were any.
 fn report(why: &str, always_log: bool) -> bool {
     let Some(Some(ring)) = RING.get() else { return false };
@@ -545,6 +600,13 @@ fn report(why: &str, always_log: bool) -> bool {
             command.kind,
             command.pipeline.as_deref().unwrap_or("unnamed pipeline")
         ));
+    }
+    let all = found.iter().map(|id| {
+        let command = &commands[*id as usize % SLOTS];
+        (*id, command.list, command.kind, command.pipeline.as_deref())
+    });
+    for line in lists_of(all) {
+        crate::diagnostics::log(&format!("GPU fault trace: {line}"));
     }
     true
 }

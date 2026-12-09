@@ -52,6 +52,7 @@ fn a_section_page_under_a_gpu_tile_is_watched_for_cpu_stores() {
         0
     );
     assert_eq!(unsafe { pages.cpu.add(9).read_volatile() }, 7, "the tile shows the page");
+    finish_kernel_write(host + 9, data.len() as u64);
     scan_physical_writes();
     assert!(written(&at_title) && written(&at_tile), "a prepared kernel write at the tile");
     rearm();

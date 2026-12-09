@@ -680,7 +680,18 @@ pub(in super::super) unsafe extern "system" fn sampler_x(
         fail_call(format_args!("null extended sampler"));
     }
     // SAFETY: `words` was checked non-null, and an extended sampler is 21 dwords (`# Safety`).
-    let w = unsafe { core::slice::from_raw_parts(words, 21) };
+    let w = unsafe { &*words.cast::<[u32; 21]>() };
+    let host = xbox_sampler_desc(w).unwrap_or_else(|unsupported| fail_call(format_args!("{unsupported}")));
+    // SAFETY: `host` is a local sampler description and `handle` the title's CPU descriptor handle, as
+    // `sampler` requires.
+    unsafe { sampler(device, &host, handle) };
+}
+
+/// The D3D12 sampler for the words of a `D3D12XBOX_SAMPLER_DESC`: flags,
+/// then the magnification, minification and mip filters, the Z filter and
+/// the filter mode (reduction), the three address modes, the LOD range and
+/// biases, anisotropy, comparison and border colour.
+pub(super) fn xbox_sampler_desc(w: &[u32; 21]) -> Result<D3D12_SAMPLER_DESC, String> {
     let comparison = w[16] != D3D12_COMPARISON_FUNC_NEVER.0 as u32 && w[16] != 0;
     let reduction = if comparison {
         1
@@ -689,28 +700,37 @@ pub(in super::super) unsafe extern "system" fn sampler_x(
             0 => 0,
             1 => 2,
             2 => 3,
-            other => fail_call(format_args!("unsupported sampler reduction {other}")),
+            other => return Err(format!("unsupported sampler reduction {other}")),
         }
     };
-    let linear = |filter: u32| match filter {
-        0 | 1 => 0,
-        2 => 1,
-        other => fail_call(format_args!("unsupported sampler filter {other}")),
+    // XY filters: point, bilinear, then the anisotropic point and bilinear
+    // ones. D3D12 has no anisotropic point filter; its taps are points.
+    let xy = |filter: u32| match filter {
+        0 | 2 => Ok(0),
+        1 | 3 => Ok(1),
+        other => Err(format!("unsupported sampler filter {other}")),
     };
-    let bits = if w[1] == 3 && w[2] == 3 { 0x55 } else { linear(w[1]) << 4 | linear(w[2]) << 2 | linear(w[3]) };
-    let host = D3D12_SAMPLER_DESC {
+    // Mip filters: none, point, linear. With none only the first level of
+    // the LOD range is read.
+    let (mip, single_level) = match w[3] {
+        0 => (0, true),
+        1 => (0, false),
+        2 => (1, false),
+        other => return Err(format!("unsupported sampler mip filter {other}")),
+    };
+    let (mag, min) = (w[1], w[2]);
+    let bits = if min == 3 { 0x55 } else { xy(min)? << 4 | xy(mag)? << 2 | mip };
+    let min_lod = f32::from_bits(w[9]);
+    Ok(D3D12_SAMPLER_DESC {
         Filter: D3D12_FILTER(bits | reduction << 7),
         AddressU: D3D12_TEXTURE_ADDRESS_MODE(w[6].cast_signed()),
         AddressV: D3D12_TEXTURE_ADDRESS_MODE(w[7].cast_signed()),
         AddressW: D3D12_TEXTURE_ADDRESS_MODE(w[8].cast_signed()),
-        MinLOD: f32::from_bits(w[9]),
-        MaxLOD: f32::from_bits(w[10]),
+        MinLOD: min_lod,
+        MaxLOD: if single_level { min_lod } else { f32::from_bits(w[10]) },
         MipLODBias: f32::from_bits(w[11]) + f32::from_bits(w[12]),
         MaxAnisotropy: w[13].clamp(1, 16),
         ComparisonFunc: D3D12_COMPARISON_FUNC(w[16].cast_signed()),
         BorderColor: [w[17], w[18], w[19], w[20]].map(f32::from_bits),
-    };
-    // SAFETY: `host` is a local sampler description and `handle` the title's CPU descriptor handle, as
-    // `sampler` requires.
-    unsafe { sampler(device, &host, handle) };
+    })
 }

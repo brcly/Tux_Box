@@ -48,6 +48,7 @@ EXPORTS
     TuxBoxIsPhysicalBacked PRIVATE
     TuxBoxNotePhysicalWrite PRIVATE
     TuxBoxPrepareKernelWrite PRIVATE
+    TuxBoxFinishKernelWrite PRIVATE
     TuxBoxPhysicalMappingState PRIVATE
     TuxBoxPhysicalPageBytes PRIVATE
     TuxBoxPreferPrivateBacking PRIVATE

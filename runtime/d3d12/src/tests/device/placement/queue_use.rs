@@ -1,5 +1,9 @@
 use super::*;
 use std::cell::Cell;
+
+fn copying(images: &[usize]) -> Lease {
+    Lease { copied: images.to_vec(), written: Vec::new() }
+}
 use windows::Win32::Foundation::E_NOTIMPL;
 
 #[test]
@@ -11,11 +15,11 @@ fn a_batch_behind_a_wait_leaves_its_images_available_to_the_signaling_queue() {
         Ok(())
     };
     let waiting = || if backing.get() == 7 { Ok(()) } else { Err(windows::core::Error::from_hresult(E_NOTIMPL)) };
-    assert_eq!(images.at_head(&[1], true, waiting, read).unwrap_err().code(), E_NOTIMPL);
+    assert_eq!(images.at_head(&copying(&[1]), true, waiting, read).unwrap_err().code(), E_NOTIMPL);
     assert!(lock(&images.busy).is_empty());
     images
         .at_head(
-            &[1],
+            &copying(&[1]),
             true,
             || Ok(()),
             || {
@@ -25,7 +29,7 @@ fn a_batch_behind_a_wait_leaves_its_images_available_to_the_signaling_queue() {
             },
         )
         .unwrap();
-    assert!(images.at_head(&[1], true, waiting, read).is_ok());
+    assert!(images.at_head(&copying(&[1]), true, waiting, read).is_ok());
 }
 
 #[test]
@@ -34,12 +38,12 @@ fn disjoint_queues_can_gather_concurrently_and_a_failed_batch_releases_its_image
     assert!(
         images
             .at_head(
-                &[1, 2],
+                &copying(&[1, 2]),
                 true,
                 || Ok(()),
                 || {
                     images.at_head(
-                        &[3],
+                        &copying(&[3]),
                         true,
                         || Ok(()),
                         || {
@@ -53,6 +57,100 @@ fn disjoint_queues_can_gather_concurrently_and_a_failed_batch_releases_its_image
             )
             .is_err()
     );
+    assert!(lock(&images.busy).is_empty());
+}
+
+#[test]
+fn a_batch_holds_the_images_it_copies_or_writes_not_every_image_it_reads() {
+    // Two queues' batches both read images 1 to 4 through one bindless heap.
+    // One gathers image 2, the other writes image 3: neither waits for the
+    // other. Holding every image read made each wait for the other's segment.
+    let first = held_images([2], []);
+    let second = held_images([], [3, 3]);
+    assert_eq!((first.copied.as_slice(), first.written.as_slice()), (&[2][..], &[][..]));
+    assert_eq!((second.copied.as_slice(), second.written.as_slice()), (&[][..], &[3][..]));
+    let images = Images::default();
+    images
+        .at_head(
+            &first,
+            true,
+            || Ok(()),
+            || {
+                images.at_head(
+                    &second,
+                    true,
+                    || Ok(()),
+                    || {
+                        assert!(lock(&images.busy).contains(&2), "the gather still holds its image");
+                        Ok(())
+                    },
+                )
+            },
+        )
+        .unwrap();
+    // An image both copied and written is copied.
+    assert_eq!(held_images([4, 2], [2, 5]), Lease { copied: vec![2, 4], written: vec![5] });
+    assert!(lock(&images.busy).is_empty());
+}
+
+#[test]
+fn segments_that_only_write_an_image_share_it_and_a_copy_of_it_waits() {
+    // The direct and compute queues both bind image 5 writable and neither
+    // copies it: the title orders their writes, so neither waits (run 212:
+    // 2–4 s of waiting per 10 s). A gather into 5 would overwrite what they
+    // write, so it waits for both, and they wait for it.
+    let writing = held_images([], [5]);
+    let images = Images::default();
+    images
+        .at_head(
+            &writing,
+            true,
+            || Ok(()),
+            || {
+                images.at_head(
+                    &writing,
+                    true,
+                    || Ok(()),
+                    || {
+                        let busy = lock(&images.busy);
+                        assert!(busy.blocks(&copying(&[5])), "a copy waits for the writers");
+                        assert!(!busy.blocks(&writing), "another writer does not");
+                        Ok(())
+                    },
+                )?;
+                assert!(lock(&images.busy).blocks(&copying(&[5])), "one writer still holds it");
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert!(lock(&images.busy).is_empty());
+    images
+        .at_head(
+            &copying(&[5]),
+            true,
+            || Ok(()),
+            || {
+                assert!(lock(&images.busy).blocks(&writing), "a writer waits for the copy");
+                Ok(())
+            },
+        )
+        .unwrap();
+}
+
+#[test]
+fn a_segment_after_a_wait_holds_what_its_regather_copies_not_every_image_read() {
+    // The batch reads images 1 to 4 and writes 2; after its label wait the
+    // regather copies only 4. Another queue gathering 3 meanwhile does not
+    // wait for it.
+    let mut copies = QueuedCopies::default();
+    copies.moved.push(4);
+    let held = regather_images(&held_images([], [2]), &Ok(copies));
+    assert_eq!(held, Lease { copied: vec![4], written: vec![2] });
+    let images = Images::default();
+    images.at_head(&held, true, || Ok(()), || images.at_head(&copying(&[3]), true, || Ok(()), || Ok(()))).unwrap();
+    // A regather that failed to record copies nothing.
+    let failed = regather_images(&held_images([], [2]), &Err(E_FAIL.into()));
+    assert_eq!(failed, held_images([], [2]));
     assert!(lock(&images.busy).is_empty());
 }
 
@@ -88,13 +186,13 @@ fn known_writes_scatter_after_images_the_batch_only_may_write() {
 fn no_copy_batches_share_images_and_release_nothing_held() {
     let images = Images::default();
     let nested = images.at_head(
-        &[1],
+        &copying(&[1]),
         false,
         || Ok(()),
         || {
             // A second call with hold=false does not wait for the first
             // call's images.
-            images.at_head(&[1], false, || Ok(()), || Ok(())).unwrap();
+            images.at_head(&copying(&[1]), false, || Ok(()), || Ok(())).unwrap();
             Ok(())
         },
     );
@@ -108,7 +206,7 @@ fn no_copy_batches_share_images_and_release_nothing_held() {
 fn a_holding_batch_waits_for_a_non_holding_batch_and_releases_its_images() {
     let images = Images::default();
     let waiting = images.at_head(
-        &[1],
+        &copying(&[1]),
         true,
         || Ok(()),
         || {
@@ -228,7 +326,9 @@ mod regathers {
         let gate: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
         behind(&gate, 1);
         reach(&gate, 1);
-        let copies = regather(&gate, || Ok(QueuedCopies::default()), || panic!("a queue for no copies")).unwrap();
+        let copies =
+            regather(&gate, || Ok(QueuedCopies::default()), || panic!("a queue for no copies"), &Default::default())
+                .unwrap();
         assert!(copies.before.is_empty());
         reach(&done, 1);
         // The title wrote the pages while the queue waited: the commands
@@ -240,7 +340,7 @@ mod regathers {
         let (_gather_allocator, gather) = copy(&device, &image, &pages);
         let mut copies = QueuedCopies::default();
         copies.before.push(gather);
-        let kept = regather(&gate, move || Ok(copies), || Ok(queue(&device))).unwrap();
+        let kept = regather(&gate, move || Ok(copies), || Ok(queue(&device)), &Default::default()).unwrap();
         reach(&done, 2);
         assert!(mapped(&seen).iter().all(|&byte| byte == 7), "the image holds what the pages held after the wait");
         drop(kept);

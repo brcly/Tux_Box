@@ -164,7 +164,7 @@ impl QueueAccess {
                     // Release this queue's GPU gate even after failed mapping or
                     // publication, so guest fence waiters can observe its error.
                     // SAFETY: the gate is this worker's live fence, and the call takes a value.
-                    remember(unsafe { gate.Signal(job.tick) });
+                    remember(crate::device::gpu_order::cpu_signal(|| unsafe { gate.Signal(job.tick) }));
                 }
             })
             .map_err(|_| E_OUTOFMEMORY)?;

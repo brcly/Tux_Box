@@ -78,7 +78,8 @@ fn copy(
 fn wait(device: &ID3D12Device, queue: &ID3D12CommandQueue) {
     unsafe {
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
-        queue.Signal(&fence, 1).unwrap();
+        // As every queue does, this one waits for the bindings made before.
+        crate::device::gpu_order::queue_signal(queue, &fence, 1).unwrap();
         // A null event makes the call block until the value is reached.
         fence.SetEventOnCompletion(1, Default::default()).unwrap();
     }
@@ -100,7 +101,7 @@ fn gpu_images_without_room_use_system_memory_and_keep_their_contents() {
         ..Default::default()
     };
     let queue: ID3D12CommandQueue = unsafe { device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()) }.unwrap();
-    let images: Vec<_> = (0..IMAGES).filter_map(|_| reserve(&device, &desc, None)).collect();
+    let images: Vec<_> = (0..IMAGES).filter_map(|_| reserve(&device, &desc, None, &Default::default())).collect();
     if images.len() != IMAGES {
         return; // No reserved images on this adapter.
     }
@@ -109,7 +110,7 @@ fn gpu_images_without_room_use_system_memory_and_keep_their_contents() {
     let before = (usage(DXGI_MEMORY_SEGMENT_GROUP_LOCAL), usage(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL));
     let mut room = Room(Some(0));
     for (native, residency) in &images {
-        assert!(residency.map(&device, &queue, native, desc.Flags, 0, &mut room).unwrap());
+        assert!(residency.map(&device, native, desc.Flags, 0, &mut room).unwrap());
         assert!(matches!(residency.place(), Place::System(bytes) if bytes >= BYTES));
     }
     wait(&device, &queue);
@@ -180,15 +181,15 @@ fn gpu_an_image_holds_its_small_mips_and_grows_to_the_whole_chain() {
         ..Default::default()
     };
     let queue: ID3D12CommandQueue = unsafe { device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()) }.unwrap();
-    let Some((native, residency)) = reserve(&device, &desc, None) else { return };
+    let Some((native, residency)) = reserve(&device, &desc, None, &Default::default()) else { return };
     let Place::Unbacked(total) = residency.place() else { panic!("not reserved") };
     let mut room = Room(None);
-    assert!(residency.map(&device, &queue, &native, desc.Flags, 2, &mut room).unwrap());
+    assert!(residency.map(&device, &native, desc.Flags, 2, &mut room).unwrap());
     wait(&device, &queue);
     assert_eq!(residency.first(), 2);
     // The two largest mips are all but a sixteenth of the chain.
     assert!(residency.left_out() > total / 2, "{} of {total}", residency.left_out());
-    assert!(!residency.map(&device, &queue, &native, desc.Flags, 2, &mut room).unwrap());
+    assert!(!residency.map(&device, &native, desc.Flags, 2, &mut room).unwrap());
 
     let upload = buffer(&device, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
     let mut mapped = core::ptr::null_mut();
@@ -229,7 +230,7 @@ fn gpu_an_image_holds_its_small_mips_and_grows_to_the_whole_chain() {
     assert!(matches(2));
 
     residency.need_whole();
-    assert!(residency.map(&device, &queue, &native, desc.Flags, 2, &mut room).unwrap());
+    assert!(residency.map(&device, &native, desc.Flags, 2, &mut room).unwrap());
     wait(&device, &queue);
     assert_eq!((residency.first(), residency.left_out()), (0, 0));
     write(0);
@@ -253,11 +254,11 @@ fn gpu_residency_generation_check_skips_unchanged_and_rechecks_after_advance_or_
         ..Default::default()
     };
     let queue: ID3D12CommandQueue = unsafe { device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()) }.unwrap();
-    let Some((native, residency)) = reserve(&device, &desc, None) else { return };
+    let Some((native, residency)) = reserve(&device, &desc, None, &Default::default()) else { return };
     assert!(residency.needs_check(0), "unbacked reserved image needs check");
 
     let mut room = Room(None);
-    assert!(residency.map(&device, &queue, &native, desc.Flags, 2, &mut room).unwrap());
+    assert!(residency.map(&device, &native, desc.Flags, 2, &mut room).unwrap());
     wait(&device, &queue);
     assert!(residency.needs_check(0), "partially mapped image checks until generation marked");
     residency.mark_checked(0);

@@ -9,6 +9,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{HRESULT, Result};
 
 mod buffers;
+mod companion;
 mod order;
 mod pending;
 pub(super) use order::{QueueActivity, checkpoint, guest_gate_open, note_guest_gate};

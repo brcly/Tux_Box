@@ -65,6 +65,8 @@ pub(super) struct QueuedCopies {
     scratch: Option<ID3D12Resource>,
     staging: Option<ID3D12Resource>,
     tables: Vec<(detile::Kernel, Arc<detile::Table>)>,
+    /// The images these copies write or read (`queue_use::held_images`).
+    pub(super) moved: Vec<usize>,
 }
 
 /// Each queue keeps one scratch buffer for every batch it runs. A batch's
@@ -268,7 +270,9 @@ fn watch_pages(pages: &[Option<u64>]) -> Option<Vec<tracking::Watch>> {
 /// ProjectScarlett's world, so the answers about pages, remaps and GPU
 /// writes are kept with the generations they were found at. The watches and
 /// the tiles are asked every time.
-fn unchanged(texture: &Texture, pending: &PendingBindings) -> bool {
+/// `counter` is this batch's `gpu_writes::begin()`: once no GPU write is found
+/// up to it, the next check looks no further back.
+fn unchanged(texture: &Texture, pending: &PendingBindings, counter: u64) -> bool {
     let mut gathered = lock(&texture.gathered);
     let Some(last) = gathered.as_mut().filter(|last| !last.stale) else { return false };
     if !last.watches.iter().all(|watch| matches!(watch.state(), tracking::State::Clean | tracking::State::Held))
@@ -283,7 +287,7 @@ fn unchanged(texture: &Texture, pending: &PendingBindings) -> bool {
     }
     let same = !pending.touches(&texture.range())
         && gpu_hosts(texture).is_some_and(|pages| pages == last.pages)
-        && !gpu_writes::written_since(&texture.range(), last.seen);
+        && !gpu_writes::written_any_since_moving(core::slice::from_ref(&texture.range()), &mut last.seen, counter);
     if same {
         last.checked = Some(now);
     }
@@ -403,7 +407,7 @@ impl QueuedCopies {
         // A queued remap changes only the images over its pages.
         // A queued remap changes only the images over its pages.
         let fresh: Vec<bool> =
-            reads.iter().map(|texture| may_skip.is_some_and(|pending| unchanged(texture, pending))).collect();
+            reads.iter().map(|texture| may_skip.is_some_and(|pending| unchanged(texture, pending, seen))).collect();
         tally.add(begin, crate::submit_profile::Step::RecordFresh, reads.len() as u64, 0);
         let begin = tally.begin();
         // A publication lands on pages other images may have gathered.
@@ -487,6 +491,7 @@ impl QueuedCopies {
             if !moves.gather && !moves.after && !moves.before {
                 continue;
             }
+            holds.moved.push(texture.native.as_raw().addr());
             let mut mips = Vec::with_capacity(texture.mips.len());
             let mut end = 0;
             for (level, mip) in texture.mips.iter().enumerate() {

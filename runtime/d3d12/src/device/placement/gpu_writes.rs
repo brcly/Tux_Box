@@ -310,6 +310,18 @@ pub(super) fn written_since(range: &Range<u64>, seen: u64) -> bool {
     })
 }
 
+/// [`written_since`] for a check made at every batch. When nothing wrote
+/// `ranges` up to `now`, this check's [`begin`], `seen` moves on to `now`: the
+/// next check need not look further back. Without that, an image nobody writes
+/// is taken as written once `FINISHED` batches have finished since its gather.
+pub(super) fn written_any_since_moving(ranges: &[Range<u64>], seen: &mut u64, now: u64) -> bool {
+    if ranges.iter().any(|range| written_since(range, *seen)) {
+        return true;
+    }
+    *seen = (*seen).max(now);
+    false
+}
+
 /// Pending buffer stores can reach a remapped texture through another VA.
 pub(super) fn completed() -> bool {
     begin();
