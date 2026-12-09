@@ -433,7 +433,7 @@ impl<'a> Emitter<'a> {
                         _ => None,
                     };
                     // Judged again on each visit: the last one sees the block's final state.
-                    if matches!(word, Some(Sym::HeapDescriptor(..) | Sym::HeapSamplerIndex(_))) {
+                    if heap.is_some() || matches!(word, Some(Sym::HeapDescriptor(..) | Sym::HeapSamplerIndex(_))) {
                         self.heap_index_reads.insert(idx);
                     } else {
                         self.heap_index_reads.remove(&idx);

@@ -113,3 +113,31 @@ v1__[0] = 2u * (((tb_first + tb_pair + 0u) / 4u) / 4u) + (((tb_first + tb_pair +
         assert!(translate_paired_wave64(&sampling(group)).is_err(), "{group:?}");
     }
 }
+
+/// Each lane's own heap offset, served one value at a time:
+///
+/// ```text
+///         v_lshlrev_b32 v3, 5, v0
+///         s_mov_b64 s[2:3], exec
+///   loop: v_readfirstlane_b32 s24, v3
+///         v_cmp_eq_u32 vcc, s24, v3
+///         s_and_saveexec_b64 s[0:1], vcc
+///         s_load_dwordx8 s[32:39], s[10:11], s24
+///         image_load v10, v[4:5], s[32:39] dmask:0x1 dim:SQ_RSRC_IMG_2D
+///         s_xor_b64 exec, exec, s[0:1]
+///         s_cbranch_execnz loop
+///         s_mov_b64 exec, s[2:3]
+///         s_endpgm
+/// ```
+const OFFSET_WATERFALL: [u32; 13] = [
+    0x34060085, 0xbe82047e, 0x7e300503, 0x7d840618, 0xbe80246a, 0xf40c0805, 0x30000000, 0xf0000108, 0x00080a04,
+    0x89fe007e, 0xbf89fff7, 0xbefe0402, 0xbf810000,
+];
+
+#[test]
+fn a_heap_offset_read_with_no_active_lane_is_zero() {
+    let single = translate(&heap_extract(&bytes(&OFFSET_WATERFALL))).unwrap().hlsl;
+    assert_eq!(single.matches(" == 0xffffffffu, 0u, WaveReadLaneAt(v3, ").count(), 1, "{single}");
+    let paired = translate_paired_wave64(&heap_extract(&bytes(&OFFSET_WATERFALL))).unwrap().hlsl;
+    assert_eq!(paired.matches("if ((exec_lo | exec_hi) == 0u) s24 = 0u;").count(), 1, "{paired}");
+}
