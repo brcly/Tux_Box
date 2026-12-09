@@ -1031,6 +1031,10 @@ mod reduction_execz_regression;
 mod divergent_reduction;
 
 #[cfg(test)]
+#[path = "tests/hlsl/pixel_light_loop.rs"]
+mod pixel_light_loop;
+
+#[cfg(test)]
 #[path = "tests/hlsl/host_profiles.rs"]
 mod host_profile_tests;
 

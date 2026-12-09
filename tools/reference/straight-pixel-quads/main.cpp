@@ -788,7 +788,7 @@ int main() {
             if (GetFileAttributesA((name + ".cso").c_str()) != INVALID_FILE_ATTRIBUTES)
                 full_and_clipped(name.c_str());
         }
-        for (const char* shader : {"wave_replay_full", "wave_replay_edge", "wave_replay_split", "copy", "inplace", "half_delta", "half_rtz", "half_reset", "half_consumers", "smooth", "flat", "half", "position"}) {
+        for (const char* shader : {"wave_replay_full", "wave_replay_edge", "wave_replay_split", "copy", "inplace", "half_delta", "half_rtz", "half_reset", "half_consumers", "smooth", "flat", "half", "position", "light_loop"}) {
             if (GetFileAttributesA((std::string(shader) + ".cso").c_str()) != INVALID_FILE_ATTRIBUTES)
                 full_and_clipped(shader);
         }

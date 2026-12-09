@@ -106,6 +106,7 @@ CHECKS = {
     "heap-lod": Check("check_heap_lod_gpu", emitter="heap_lod", dxc=True),
     "straight-pixel-quads": Check("check_straight_pixel_quads", emitter="straight_pixel_quads", dxc=True),
     "quad-guard": Check("check_quad_guard_gpu", emitter="quad_guard", dxc=True),
+    "pixel-light-loop": Check("check_pixel_light_loop", emitter="pixel_light_loop", dxc=True),
     "pixel-interp": Check("check_pixel_interp", emitter="pixel_interp", dxc=True),
     "translated-mesh": Check("check_translated_mesh_gpu", emitter="xshader", llvm=True, dxc=True,
                              direct_extra=("--direct",)),

@@ -8,6 +8,14 @@
 //!
 //! OR, AND, MIN and MAX over the wave let one scalar loop cover every lane's lights or
 //! bins; each lane still tests its own. One lane needs only its own.
+//!
+//! A pixel or vertex light loop is the same walk. A lane whose own word holds a light
+//! outside its own index range meets that light only when a wave-mate's range
+//! reaches it, so the console's result already depends on how pixels fall into
+//! waves, which the host can't reproduce (`tools/check_pixel_range_election.py`).
+//! A one-lane wave is one of those packings. Its lanes leave the loop apart, so a
+//! quad's derivatives inside it would read lanes that are gone: a pixel program
+//! that needs them is refused.
 use super::{Enc, Insn, Opnd, may_touch_sgpr};
 use std::cell::Cell;
 
@@ -45,10 +53,21 @@ fn joins_idempotent(insns: &[Insn], at: usize, o: &Opnd) -> bool {
     insns[at + 1..].iter().find(|ins| ins.src.contains(o)).is_some_and(|ins| idempotent(&ins.mnemonic))
 }
 
-pub(super) fn prepare(insns: &mut [Insn]) -> Result<(), String> {
+/// Whether an image instruction takes its level of detail from the quad.
+fn implicit_lod(m: &str) -> bool {
+    match m.strip_prefix("image_sample").or_else(|| m.strip_prefix("image_gather4")) {
+        Some(rest) => !rest.split('_').any(|part| matches!(part, "l" | "lz" | "d" | "cd")),
+        None => m == "image_get_lod",
+    }
+}
+
+pub(super) fn prepare(insns: &mut [Insn], pixel: bool) -> Result<(), String> {
     // DXC needs minutes for the HLSL of larger programs.
     if insns.len() > 6000 {
         return Err("lone lane: program too large".into());
+    }
+    if let Some(ins) = insns.iter().find(|ins| pixel && implicit_lod(&ins.mnemonic)) {
+        return Err(format!("lone lane: {} at {:#x} needs its quad's derivatives", ins.mnemonic, ins.offset));
     }
     let mut elections = 0;
     for i in 0..insns.len() {

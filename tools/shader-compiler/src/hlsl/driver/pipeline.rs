@@ -219,6 +219,21 @@ pub(in crate::hlsl) fn translate_outputs_before_lockstep(
             first
         });
     }
+    // A raster light loop the console runs once per wave: each pixel or vertex
+    // walks its own lights (see `lone_lane`).
+    if matches!(ex.stage, Stage::Pixel | Stage::Vertex)
+        && stencil_target.is_none()
+        && first.as_ref().is_err_and(|reason| reason.ends_with(" may execute in divergent control flow"))
+    {
+        return lone_lane::retry(|| translate_outputs_once(ex, feeds_ps, output_order, stencil_target))
+            .and_then(|t| lone_lane::check(&t.hlsl).map(|()| t))
+            .or_else(|e| {
+                if std::env::var_os("TB_DFDEBUG").is_some() {
+                    eprintln!("{e}");
+                }
+                first
+            });
+    }
     if first.is_ok() || lane_read_failed || ex.stage != Stage::Compute || stencil_target.is_some() {
         return first;
     }
@@ -342,7 +357,7 @@ pub(super) fn prepare_stage<'a>(
         scarlett_rays::prepare(walk, &mut insns);
     }
     if lone_lane::on() {
-        lone_lane::prepare(&mut insns)?;
+        lone_lane::prepare(&mut insns, is_ps)?;
     }
     if is_ps {
         pixel_quad::prepare_quad_reductions(&mut insns);
