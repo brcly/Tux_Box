@@ -245,7 +245,10 @@ fn gpu_tile_hold_keeps_the_whole_private_span_mapped() {
     release_physical_backing(hold);
     assert_eq!(query(p1.addr()).State, M_RESERVE);
 
-    assert_eq!(unsafe { map(aperture, 4, ptr::null()) }, aperture);
+    // Unmap only the pages still mapped: a range over the unmapped p1 is refused.
+    assert_eq!(unsafe { map(aperture, 1, ptr::null()) }, aperture);
+    let p2 = unsafe { aperture.add(2 * PAGE) };
+    assert_eq!(unsafe { map(p2, 2, ptr::null()) }, p2);
     assert_eq!(unsafe { free(4, tokens.as_ptr()) }, 1);
     assert_ne!(unsafe { VirtualFree(aperture, 0, MEM_RELEASE) }, 0);
 }
