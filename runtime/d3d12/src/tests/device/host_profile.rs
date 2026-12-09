@@ -54,6 +54,18 @@ fn only_a_failed_import_probe_selects_the_copy() {
 }
 
 #[test]
+fn each_adapter_is_probed_for_xmem_until_it_backs_pages_privately() {
+    let (default, selected) = ((0, 0x3f3), (0, 0x3f4));
+    let mut steering = Steering::new();
+    assert!(steering.first_device(default));
+    assert!(!steering.first_device(default));
+    // The device that maps the title's pages can be on another adapter.
+    assert!(steering.first_device(selected));
+    steering.asked = true;
+    assert!(!steering.first_device((0, 0x3f5)));
+}
+
+#[test]
 fn the_profile_line_marks_what_was_set() {
     let host = describe(
         Some((0x10de, 0x2705)),
