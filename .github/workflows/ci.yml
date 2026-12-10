@@ -136,9 +136,21 @@ jobs:
           workspaces: ". -> build/cargo"
       - name: Install the assembler for synthetic RDNA2 mesh tests
         run: |
-          sudo apt-get update
-          sudo apt-get install -y llvm
-          llvm-mc --version
+          # Runner images ship LLVM toolchains; image 20261207 had no Ubuntu
+          # archive in its apt sources, so `apt-get install llvm` found nothing.
+          mc=$(command -v llvm-mc || ls /usr/lib/llvm-*/bin/llvm-mc 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -z "$mc" ]; then
+            sudo apt-get update
+            if ! apt-cache show llvm >/dev/null 2>&1; then
+              . /etc/os-release
+              echo "deb http://archive.ubuntu.com/ubuntu $VERSION_CODENAME main universe" | sudo tee /etc/apt/sources.list.d/ubuntu-archive.list
+              sudo apt-get update
+            fi
+            sudo apt-get install -y llvm
+            mc=$(command -v llvm-mc || ls /usr/lib/llvm-*/bin/llvm-mc | sort -V | tail -n 1)
+          fi
+          dirname "$mc" >> "$GITHUB_PATH"
+          "$mc" --version
       - name: Microsoft DXC for Linux
         env:
           GH_TOKEN: ${{ github.token }}

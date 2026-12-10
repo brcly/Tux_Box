@@ -22,6 +22,7 @@ fn a_deferred_page_buffer_is_made_only_when_first_asked_for_and_only_once() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "calls GetErrorInfo, which Miri cannot emulate")]
 fn a_deferred_page_buffer_the_host_cannot_give_leaves_the_texture_without_one() {
     let made = Arc::new(AtomicUsize::new(0));
     let absent = counting(&made, None);
