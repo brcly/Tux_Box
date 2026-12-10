@@ -229,6 +229,14 @@ unsafe fn execute_locked(queue: &Queue, count: u32, lists: *const *mut c_void, f
         unsafe { forget_label_writes(queue, guest) };
         return;
     }
+    // Pages the CPU touched or a host import reached leave video memory
+    // before GPU work that may read them (`page_mapping::buffers::vram`).
+    if let Err(error) = device.state.gpu_mappings.vram_before_batch(device) {
+        reject(queue, error.code());
+        // SAFETY: guest entries satisfy the slot contract and the batch did not execute.
+        unsafe { forget_label_writes(queue, guest) };
+        return;
+    }
     // Page buffers made since this queue's last batch had their tiles bound
     // without a CPU wait. Everything this batch runs here, and every copy
     // worker that waits for this queue, comes after that.

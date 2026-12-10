@@ -7,7 +7,7 @@ pub(crate) use backing::{gpu_reservation, unmapped_gpu_page};
 pub(super) use gpu_tiles::unbacked_reservation_page;
 pub(crate) use gpu_tiles::{
     GpuTile, gpu_buffer_for_recording, gpu_buffer_for_view, gpu_tile, supports_gpu_tiles,
-    supports_texture_page_buffers, texture_page_buffer,
+    supports_texture_page_buffers, texture_page_buffer, vram_tiles,
 };
 mod shadow;
 mod virtual_place;
@@ -15,6 +15,7 @@ pub(super) use import::ImportedHeap;
 use import::buffer_standin;
 pub(super) use import::import_buffer_with_heap;
 use import::import_with_commit;
+pub(super) use import::title_buffer;
 use import::trace_import_failure;
 pub(super) use pages::PagePools;
 pub(super) use pages::register_pages;
@@ -1168,10 +1169,11 @@ fn validate_shared_range(start: u64, end: u64) -> windows::core::Result<()> {
     while cursor < end {
         let mut region = MEMORY_BASIC_INFORMATION::default();
         // SAFETY: VirtualQuery only reads the address space map; `region` is a local of the size passed.
-        if unsafe { VirtualQuery(Some(cursor as _), &mut region, size_of_val(&region)) } == 0
-            || region.State != MEM_COMMIT
-            || region.Protect != PAGE_READWRITE
-        {
+        if unsafe { VirtualQuery(Some(cursor as _), &mut region, size_of_val(&region)) } == 0 {
+            return Err(E_INVALIDARG.into());
+        }
+        vram_tiles::title_protection(cursor, &mut region);
+        if region.State != MEM_COMMIT || region.Protect != PAGE_READWRITE {
             return Err(E_INVALIDARG.into());
         }
         cursor = (region.BaseAddress as u64).checked_add(region.RegionSize as u64).ok_or(E_INVALIDARG)?;

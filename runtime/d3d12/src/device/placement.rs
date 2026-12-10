@@ -508,11 +508,16 @@ impl Texture {
     }
 }
 
-#[derive(Default)]
 pub(crate) struct Placements {
     pub(super) views: Arc<DescriptorMap<PlacedView>>,
     pub(super) targets: Arc<Views<Texture>>,
     memory: Arc<PlacementMemory>,
+}
+
+impl Default for Placements {
+    fn default() -> Self {
+        Self { views: Arc::new(DescriptorMap::placed()), targets: Arc::default(), memory: Arc::default() }
+    }
 }
 
 /// # Safety
@@ -765,6 +770,8 @@ struct PendingWrite {
     /// The writing queue's reader fence, which `published` follows.
     reader: ID3D12Fence,
     tick: u64,
+    /// Title memory was written on the queue: later GPU work follows `reader`.
+    on_queue: bool,
 }
 
 struct Submissions {
@@ -961,7 +968,8 @@ pub(crate) unsafe fn submit(
             // CPU bytes still contain the old version. The native image contains
             // the ordered GPU write and can be read directly by the next batch.
             if !held::blocked(&write.reader, write.tick) {
-                waits::include(&mut publication_waits, &write.published, write.tick);
+                let fence = if write.on_queue { &write.reader } else { &write.published };
+                waits::include(&mut publication_waits, fence, write.tick);
             }
             pending = true;
         }
@@ -1000,6 +1008,9 @@ pub(crate) unsafe fn submit(
     }
     tally.add(begin, Step::Waits, waits_issued, 0);
     let tick = transfer.tick()?;
+    // SAFETY: the fence is live; the call only reads its value.
+    access.title_published.retire(unsafe { reader.GetCompletedValue() });
+    let mut on_queue = None;
     let publication = if may_write.is_empty() && !reads {
         None
     } else {
@@ -1020,7 +1031,9 @@ pub(crate) unsafe fn submit(
         } else {
             writes
         };
-        let readback = if published.is_empty() {
+        on_queue = queue_copies::into_title::publish(device, kind, access, published)?;
+        let baseline = on_queue.as_mut().and_then(|published| published.baseline.take());
+        let readback = if published.is_empty() || on_queue.is_some() {
             None
         } else {
             Some(writeback::Readback::record(&device.native, kind, published, &worker.spares)?)
@@ -1033,7 +1046,9 @@ pub(crate) unsafe fn submit(
             Some(heap_writes::Deferred::record(&device.native, kind, bitmaps, candidates, views, &worker.bitmaps)?)
         };
         tally.add(begin, Step::Readback, writes.len() as u64, writes.iter().map(|t| t.size).sum());
-        Some((worker, readback, deferred))
+        // Published on the queue, the worker only digests its baseline.
+        (on_queue.is_none() || readback.is_some() || deferred.is_some() || baseline.is_some())
+            .then_some((worker, (readback, deferred, baseline)))
     };
     let check = if narrowed::enabled() && holds.is_none() {
         let doubted = placements.views.doubted(heaps, read_heaps);
@@ -1066,7 +1081,15 @@ pub(crate) unsafe fn submit(
         // SAFETY: `queue` is live, and the readback list was recorded and closed for it.
         unsafe { access.trace.list(queue, "comparison readback", &readback.list, tick) };
     }
-    if let Some((_, readback, deferred)) = &publication {
+    if let Some(published) = &on_queue {
+        // SAFETY: `queue` is live, and the list was recorded and closed for it.
+        unsafe { access.trace.list(queue, "texture publication", &published.list, tick) };
+    }
+    let published_here = on_queue.is_some();
+    if let Some(published) = on_queue {
+        access.title_published.keep(tick, published);
+    }
+    if let Some((_, (readback, deferred, _))) = &publication {
         // Separate ExecuteCommandLists calls allow simultaneous-access textures
         // to decay to COMMON between the guest batch and this copy.
         if let Some(readback) = readback {
@@ -1086,12 +1109,12 @@ pub(crate) unsafe fn submit(
             // The GPU may still own the recording.
             std::mem::forget(readback);
         }
-        if let Some((worker, readback, deferred)) = publication {
+        if let Some((worker, job)) = publication {
             if crate::device::gpu_order::queue_signal(queue, reader, tick).is_ok() {
-                worker.enqueue(readback, deferred, reader, tick)?;
+                worker.enqueue(job, reader, tick)?;
             // SAFETY: the native device is live; the call only reads its state.
             } else if unsafe { device.native.GetDeviceRemovedReason() }.is_ok() {
-                std::mem::forget((readback, deferred));
+                std::mem::forget(job);
             }
         }
         return Err(error);
@@ -1105,14 +1128,19 @@ pub(crate) unsafe fn submit(
             published: reader.clone(),
             reader: reader.clone(),
             tick,
+            on_queue: false,
         });
     }
-    if let Some((worker, readback, deferred)) = publication {
-        if let Err(error) = worker.enqueue(readback, deferred, reader, tick) {
+    let mut digests = None;
+    if let Some((worker, job)) = publication {
+        // A publication on the queue holds back no later work, unless the
+        // CPU stores into title memory too.
+        let stores = job.2.is_none() || job.0.is_some() || job.1.is_some();
+        if let Err(error) = worker.enqueue(job, reader, tick) {
             transfer.failed = Some(error.code());
             return Err(error);
         }
-        gate = Some(worker);
+        if stores { gate = Some(worker) } else { digests = Some(worker) }
     }
     // Only read feedback: nothing published for later work to wait on.
     if let Some(worker) = gate.filter(|_| !may_write.is_empty()) {
@@ -1138,6 +1166,22 @@ pub(crate) unsafe fn submit(
                 published: worker.published.clone(),
                 reader: reader.clone(),
                 tick,
+                on_queue: false,
+            });
+        }
+    }
+    // Published on the queue: later work follows the queue's own fence, and
+    // checks wait for the baseline digests.
+    if let Some(worker) = digests.filter(|_| published_here) {
+        for texture in may_write.iter() {
+            submission.writes.push(PendingWrite {
+                texture: Arc::downgrade(texture),
+                range: texture.range(),
+                remapped: texture.mapped_pages().is_some(),
+                published: worker.published.clone(),
+                reader: reader.clone(),
+                tick,
+                on_queue: true,
             });
         }
     }

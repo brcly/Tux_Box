@@ -47,6 +47,7 @@ EXPORTS
     TuxBoxHasCpuView PRIVATE
     TuxBoxIsPhysicalBacked PRIVATE
     TuxBoxNotePhysicalWrite PRIVATE
+    TuxBoxPrepareKernelRead PRIVATE
     TuxBoxPrepareKernelWrite PRIVATE
     TuxBoxFinishKernelWrite PRIVATE
     TuxBoxPhysicalMappingState PRIVATE
@@ -61,6 +62,16 @@ EXPORTS
     TuxBoxUnguardCpuViews PRIVATE
     TuxBoxUnwatchPhysicalRange PRIVATE
     TuxBoxValidatePinnedPageMappings PRIVATE
+    TuxBoxVramClaim PRIVATE
+    TuxBoxVramCounts PRIVATE
+    TuxBoxVramCurrent PRIVATE
+    TuxBoxVramDemote PRIVATE
+    TuxBoxVramFinish PRIVATE
+    TuxBoxVramGuard PRIVATE
+    TuxBoxVramPending PRIVATE
+    TuxBoxVramProtection PRIVATE
+    TuxBoxVramRefresh PRIVATE
+    TuxBoxVramTouched PRIVATE
     TuxBoxWatchHeldPages PRIVATE
     TuxBoxWatchPhysicalRange PRIVATE
     TuxBoxWritePhysicalPages PRIVATE

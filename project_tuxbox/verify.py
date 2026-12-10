@@ -48,7 +48,7 @@ BUILT_SUITES = {
 # The scenarios of `lanes.exe --selftest`, one gate each.
 LANES_SCENARIOS = ("labels", "queue-page-mappings", "queue-texture-boundary", "cross-queue", "cross-queue-late", "compute-frame", "skipped-command", "copy-memory", "empty-address-views", "shared-texture",
                    "indirect-dispatch", "gpu-indirect-dispatch", "gpu-indirect-order", "mesh-signature",
-                   "dispatch-wait", "direct-copy-wait", "texture-readback", "texture-publication", "texture-publication-copy-queue",
+                   "dispatch-wait", "direct-copy-wait", "texture-readback", "texture-publication", "texture-publication-copy-queue", "texture-publication-import",
                    "placed-depth-uav", "xg-texture",
                    "ray-tracing-builder", "ray-tracing-guest-memory", "ray-tracing-packed-update", "ray-tracing-index-range", "ray-tracing-rehydrate",
                    "ray-tracing-refused-structure", "ray-tracing-reserved-scratch",

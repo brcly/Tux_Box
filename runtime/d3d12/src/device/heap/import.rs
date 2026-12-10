@@ -222,6 +222,29 @@ pub(in super::super) fn import_buffer_with_heap(
     Ok((import.0, import.1.heap.clone()))
 }
 
+/// A buffer over title memory from `base`, a 64 KiB page, to `end`, for the
+/// provider's own copies into it (`queue_copies::into_title`). It is no title
+/// import: nothing notes it as GPU-written memory (`gpu_writes`), so it keeps
+/// no texture from waiting to be published (`lazy`).
+pub(in super::super) fn title_buffer(device: &Device, base: u64, end: u64) -> windows::core::Result<ID3D12Resource> {
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+    // As for a title import: XMem is told first whether this host's imports
+    // leave its write watch alone.
+    super::super::placement::held_pages_watchable(|| super::super::host_profile::quiet_imports(device));
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: end.checked_sub(base).ok_or(E_INVALIDARG)?,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    // The resource keeps its import alive (`attach_import`).
+    import_buffer(device, base, &desc, D3D12_RESOURCE_STATE_COMMON, "publication").map(|(resource, _)| resource)
+}
+
 fn import_buffer(
     device: &Device,
     address: u64,
@@ -261,6 +284,9 @@ fn import_buffer(
         format!("width={:#x} flags={:#x} state={:#x}", desc.Width, desc.Flags.0, state.0)
     });
     let pin = GPU_APERTURE.pin(base, size)?;
+    // GPU work through a host import must see the same bytes as GPU tiles:
+    // these pages leave video memory and stay out (`vram_tiles`).
+    super::gpu_tiles::vram_tiles::claim_guest(base, size);
     // Import the memory behind these pages: the address may be one of several
     // GPU aliases of it (see `backing`). Without XMem's backing exports this
     // is the address itself.

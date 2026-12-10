@@ -400,6 +400,9 @@ pub(super) unsafe extern "system" fn wait_value64(
         }
         let comparison = Comparison::from_raw(comparison_raw)?;
         let word = Word::map(list, address)?;
+        // The wait reads the word through a host mapping: the page may not
+        // keep a video-memory copy that a GPU write would land in.
+        crate::device::vram_tiles::claim_guest(address, 8);
         if comparison.is_always_satisfied(target) {
             return Ok(());
         }
@@ -809,6 +812,9 @@ impl Worker {
                                 )
                             });
                         }
+                        // The CPU may have touched pages with copies in video
+                        // memory that the work behind this wait reaches.
+                        super::page_mapping::vram_before_release(&job.device)?;
                         // SAFETY: the job's fence is the worker's live fence, and the call takes a value.
                         crate::device::gpu_order::cpu_signal(|| unsafe { job.fence.Signal(job.release_val) })?;
                         notify_waiters();

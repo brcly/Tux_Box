@@ -21,6 +21,7 @@ mod retirement;
 pub(crate) mod texture;
 pub(crate) use buffers::{
     BufferMapping, Buffers, FixedPlacement, PendingBindings, TextureBacking, generations, update_tiles,
+    vram_before_release,
 };
 pub(crate) use pins::{GPU_APERTURE, ImportPin, retire_from_xmem};
 pub(crate) use reset::reset_from_xmem;

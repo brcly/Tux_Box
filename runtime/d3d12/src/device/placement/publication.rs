@@ -1,6 +1,7 @@
 //! Publish finished GPU copies on a per-queue thread. A native queue wait
 //! places that CPU publication before the title's next fence signal.
 use super::heap_writes::{Deferred, Pool};
+use super::queue_copies::into_title::Baseline;
 use super::writeback::Readback;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
@@ -13,6 +14,8 @@ use windows::core::Result;
 struct Job {
     readback: Option<Readback>,
     deferred: Option<Deferred>,
+    /// What a publication on the queue left in title memory.
+    baseline: Option<Baseline>,
     ready: ID3D12Fence,
     tick: u64,
     /// A copy to compare and not to publish (`narrowed`).
@@ -30,12 +33,11 @@ pub(super) struct Worker {
 impl Worker {
     pub(super) fn enqueue(
         &self,
-        readback: Option<Readback>,
-        deferred: Option<Deferred>,
+        (readback, deferred, baseline): (Option<Readback>, Option<Deferred>, Option<Baseline>),
         ready: &ID3D12Fence,
         tick: u64,
     ) -> Result<()> {
-        self.send(readback, deferred, ready, tick, None)
+        self.send(readback, deferred, baseline, ready, tick, None)
     }
 
     /// Has a copy compared with what its textures `held`. The worker's fence
@@ -47,18 +49,19 @@ impl Worker {
         ready: &ID3D12Fence,
         tick: u64,
     ) -> Result<()> {
-        self.send(Some(readback), None, ready, tick, Some(held))
+        self.send(Some(readback), None, None, ready, tick, Some(held))
     }
 
     fn send(
         &self,
         readback: Option<Readback>,
         deferred: Option<Deferred>,
+        baseline: Option<Baseline>,
         ready: &ID3D12Fence,
         tick: u64,
         check: Option<super::narrowed::Held>,
     ) -> Result<()> {
-        let job = Job { readback, deferred, ready: ready.clone(), tick, check };
+        let job = Job { readback, deferred, baseline, ready: ready.clone(), tick, check };
         // Losing the worker is fatal to this queue. Keep the recording alive
         // until the driver retires the already-issued work.
         if let Err(error) = self.sender.send(job) {
@@ -81,6 +84,12 @@ pub(crate) struct QueueAccess {
     reader: OnceLock<ID3D12Fence>,
     worker: OnceLock<Worker>,
     pub(super) scratch: super::queue_copies::QueueScratch,
+    /// Publications on the queue itself (`queue_copies::into_title`): their
+    /// scratch, the title memory they import, and those in flight.
+    pub(super) title_scratch: super::queue_copies::QueueScratch,
+    pub(super) title_targets: super::queue_copies::into_title::Targets,
+    pub(super) title_published: super::queue_copies::into_title::InFlight,
+    pub(super) title_readbacks: Arc<super::queue_copies::into_title::Readbacks>,
 }
 
 impl QueueAccess {
@@ -157,6 +166,12 @@ impl QueueAccess {
                             let named = deferred.publish(&native, &mut copier, &copy_spares);
                             if result.is_ok() {
                                 result = named;
+                            }
+                        }
+                        if let Some(baseline) = job.baseline {
+                            let digested = baseline.complete();
+                            if result.is_ok() {
+                                result = digested;
                             }
                         }
                         remember(result);

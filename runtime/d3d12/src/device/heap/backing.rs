@@ -624,6 +624,7 @@ pub(in super::super) enum Unread {
 }
 
 pub(super) fn read_host(host: u64, dst: &mut [u8]) -> core::result::Result<(), Unread> {
+    super::gpu_tiles::vram_tiles::before_kernel_read(host, dst.len());
     let mut got = 0usize;
     // SAFETY: ReadProcessMemory fails instead of faulting on an inaccessible address, and writes at most
     // `dst.len()` bytes into `dst`, with `got` a local.

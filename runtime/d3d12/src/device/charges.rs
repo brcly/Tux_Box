@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use windows::Win32::Foundation::{E_NOINTERFACE, E_POINTER, S_OK};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_CUSTOM, D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD,
-    D3D12_MEMORY_POOL_L0, ID3D12Device, ID3D12Heap, ID3D12Object, ID3D12Resource,
+    D3D12_MEMORY_POOL_L0, D3D12_RESOURCE_DESC, ID3D12Device, ID3D12Heap, ID3D12Object, ID3D12Resource,
 };
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
@@ -207,14 +207,23 @@ pub(crate) fn committed(
     properties: &D3D12_HEAP_PROPERTIES,
     category: Category,
 ) {
-    // SAFETY: plain queries of live objects.
-    let bytes = unsafe {
-        let desc = resource.GetDesc();
-        device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes
+    // SAFETY: plain query of a live resource.
+    let Some(bytes) = allocation_bytes(device, &unsafe { resource.GetDesc() }) else {
+        return;
     };
     if let Ok(object) = resource.cast::<ID3D12Object>() {
         attach(&object, Charge::new(category, system_heap(properties), bytes));
     }
+}
+
+/// The bytes the driver sets aside for a resource with this description, or
+/// `None` when it cannot say. The driver answers `u64::MAX` then, even for
+/// some resources it did create (an R9G9B9E5 texture with unordered access on
+/// NVIDIA); charged, that would wrap the totals.
+fn allocation_bytes(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> Option<u64> {
+    // SAFETY: plain query of a live device.
+    let bytes = unsafe { device.GetResourceAllocationInfo(0, core::slice::from_ref(desc)) }.SizeInBytes;
+    (bytes != u64::MAX).then_some(bytes)
 }
 
 /// Charge host memory the provider allocated itself, such as a shadow copy.

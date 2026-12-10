@@ -389,7 +389,7 @@ impl Pool {
 
     /// The token whose bytes a GPU tile reads at `at`, while it still does.
     /// A tile's address is XMem's own view or arena, never a title mapping.
-    fn tile_token(&self, at: usize) -> Option<u64> {
+    pub(super) fn tile_token(&self, at: usize) -> Option<u64> {
         let &token = self.tracking.tile_hosts.get(&at)?;
         (self.tile_host(token) == Some(at)).then_some(token)
     }
@@ -1005,6 +1005,13 @@ pub extern "system" fn note_physical_write(address: u64, bytes: u64) {
 #[unsafe(export_name = "TuxBoxPrepareKernelWrite")]
 pub extern "system" fn prepare_kernel_write(address: u64, bytes: u64) {
     if let Some((start, end)) = page_range(address, bytes) {
+        // A page whose bytes live in a GPU copy takes them back first.
+        let (tokens, writing) = {
+            let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+            (super::vram_guard::kernel_tokens(&pool, start, end), super::vram_guard::tokens_in(&pool, start, end))
+        };
+        super::vram_guard::kernel_write(&writing, true);
+        super::vram_guard::kernel_access(tokens, false);
         super::section_watch::release(start, end);
         // A write at a GPU tile's view of a watched section page goes
         // through, since that view is never protected, but no fault reports it.
@@ -1025,6 +1032,8 @@ pub extern "system" fn prepare_kernel_write(address: u64, bytes: u64) {
 pub extern "system" fn finish_kernel_write(address: u64, bytes: u64) {
     if let Some((start, end)) = page_range(address, bytes) {
         super::section_watch::finish(start, end);
+        let writing = super::vram_guard::tokens_in(&POOL.lock().unwrap_or_else(|e| e.into_inner()), start, end);
+        super::vram_guard::kernel_write(&writing, false);
     }
 }
 

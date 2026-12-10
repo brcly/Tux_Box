@@ -126,14 +126,23 @@ fn install_handler() {
         // violation. Installed first, it runs after this one, so a store into
         // an armed page by a thread holding the pool lock never reaches it.
         super::private_views::ensure_secondary_alias_veh();
+        // A protected view fails a kernel write instead of faulting.
+        super::kernel_io::install();
         // SAFETY: `fault` has the handler signature and lives as long as the
         // process: the title imports xmem, so it is never unloaded.
         unsafe { AddVectoredExceptionHandler(1, Some(fault)) };
     });
 }
 
-fn protect_all(views: &[usize], protection: PAGE_PROTECTION_FLAGS) -> bool {
-    // Every view, even after one fails: a view left open would miss stores.
+/// Gives every view of `token` `protection`, unless a video-memory guard
+/// holds the page (`vram_guard`): then the guard gives it back when it ends.
+fn protect_all(token: u64, views: &[usize], protection: PAGE_PROTECTION_FLAGS) -> bool {
+    super::vram_guard::protect_or_defer(token, views, protection)
+}
+
+/// Gives every view in `views` `protection`. Every view, even after one
+/// fails: a view left open would miss stores.
+pub(super) fn protect_views(views: &[usize], protection: PAGE_PROTECTION_FLAGS) -> bool {
     let mut ok = true;
     for &view in views {
         ok &= protect(view, protection);
@@ -163,12 +172,12 @@ pub(super) fn arm(token: u64, views: &[usize]) -> bool {
         return true;
     }
     registry.pages.insert(token, Armed { views: views.to_vec(), protected: true, written: false });
-    if protect_all(views, PAGE_READONLY) {
+    if protect_all(token, views, PAGE_READONLY) {
         registry.refused.remove(&token);
         return true;
     }
     if let Some(entry) = registry.pages.remove(&token) {
-        protect_all(&entry.views, PAGE_READWRITE);
+        protect_all(token, &entry.views, PAGE_READWRITE);
         for view in entry.views {
             registry.views.remove(&view);
         }
@@ -184,7 +193,7 @@ pub(super) fn disarm(token: u64) {
     registry.refused.remove(&token);
     if let Some(entry) = registry.pages.remove(&token) {
         if entry.protected {
-            protect_all(&entry.views, PAGE_READWRITE);
+            protect_all(token, &entry.views, PAGE_READWRITE);
         }
         for view in entry.views {
             registry.views.remove(&view);
@@ -211,9 +220,9 @@ pub(super) fn take_written(mut visit: impl FnMut(u64)) {
             continue;
         }
         entry.written = false;
-        entry.protected = protect_all(&entry.views, PAGE_READONLY);
+        entry.protected = protect_all(token, &entry.views, PAGE_READONLY);
         if !entry.protected {
-            protect_all(&entry.views, PAGE_READWRITE);
+            protect_all(token, &entry.views, PAGE_READWRITE);
             entry.written = true;
             again.push(token);
         }
@@ -242,7 +251,7 @@ pub(crate) fn release(start: usize, end: usize) {
             && let Some(entry) = registry.note(token)
             && entry.protected
         {
-            protect_all(&entry.views, PAGE_READWRITE);
+            protect_all(token, &entry.views, PAGE_READWRITE);
             entry.protected = false;
         }
         host += PAGE;
@@ -284,7 +293,7 @@ pub(super) fn mark(token: u64) {
 ///
 /// Only the OS calls this, as a vectored exception handler, with the pointers
 /// it documents for one.
-unsafe extern "system" fn fault(info: *mut EXCEPTION_POINTERS) -> i32 {
+pub(super) unsafe extern "system" fn fault(info: *mut EXCEPTION_POINTERS) -> i32 {
     const CONTINUE_EXECUTION: i32 = -1;
     const CONTINUE_SEARCH: i32 = 0;
     if info.is_null() {
@@ -305,22 +314,34 @@ unsafe extern "system" fn fault(info: *mut EXCEPTION_POINTERS) -> i32 {
         return CONTINUE_SEARCH;
     }
     let host = record.ExceptionInformation[1] & !(PAGE - 1);
+    // A video-memory guard holds the view: its handler brings the copy in and
+    // gives the views this watch's protection back, and the store faults here
+    // again if they are still read-only. It is asked here too, since it may
+    // have passed the store on just before a refresh guarded the page again
+    // (`vram_guard::refresh_export`); then no handler would take it.
+    let held = || {
+        // SAFETY: the OS's pointers for this fault, passed on as it gave them.
+        super::vram_guard::holds_view(host) && unsafe { super::vram_guard::fault(info) } == CONTINUE_EXECUTION
+    };
+    if held() {
+        return CONTINUE_EXECUTION;
+    }
     let mut armed = ARMED.lock().unwrap_or_else(|e| e.into_inner());
     // Marked before unprotecting: a store that gets through is already reported.
     let entry = armed.as_mut().and_then(|registry| {
         let token = *registry.views.get(&host)?;
-        registry.note(token)
+        Some((token, registry.note(token)?))
     });
-    let Some(entry) = entry else {
+    let Some((token, entry)) = entry else {
         drop(armed);
         // Disarmed between the fault and now: the view is read-write again,
         // and the store succeeds when it runs again.
-        return if writable(host) { CONTINUE_EXECUTION } else { CONTINUE_SEARCH };
+        return if writable(host) || held() { CONTINUE_EXECUTION } else { CONTINUE_SEARCH };
     };
     if entry.protected {
         // Open every view: the page is written, so no later store matters
         // until the next scan protects them again.
-        if !protect_all(&entry.views, PAGE_READWRITE) {
+        if !protect_all(token, &entry.views, PAGE_READWRITE) {
             return CONTINUE_SEARCH;
         }
         entry.protected = false;

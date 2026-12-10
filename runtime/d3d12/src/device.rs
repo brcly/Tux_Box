@@ -55,7 +55,7 @@ mod heap;
 pub(crate) use allocation::{initialize_gpu_tiles, order_after_tile_binds, reset_gpu_tiles, reset_native_gpu_tiles};
 pub(crate) use heap::{
     GpuTile, gpu_buffer_for_recording, gpu_buffer_for_view, gpu_reservation, gpu_tile, hold_gpu_tiles,
-    supports_gpu_tiles, supports_texture_page_buffers, texture_page_buffer, unmapped_gpu_page,
+    supports_gpu_tiles, supports_texture_page_buffers, texture_page_buffer, unmapped_gpu_page, vram_tiles,
 };
 pub(crate) mod host_profile;
 pub(crate) mod indirect;

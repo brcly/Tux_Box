@@ -81,6 +81,8 @@ pub(super) unsafe extern "system" fn resolve(
         return;
     }
     if let Some(base) = dst.state.guest_address() {
+        // The title's CPU reads query results in host memory.
+        crate::device::vram_tiles::claim_guest(base.saturating_add(guest_offset), bytes);
         state.record_write(base.saturating_add(guest_offset), bytes);
     } else {
         state.record_unknown_write();
@@ -124,6 +126,8 @@ pub(super) fn timestamp(list: &List, state: &mut Recording, address: u64) -> win
         *next += 1;
         (heap.clone(), index)
     };
+    // The title's CPU reads timestamps in host memory.
+    crate::device::vram_tiles::claim_guest(address, 8);
     state.record_write(address, 8);
     super::memory_wait::trace_write("timestamp", address, 8, 0);
     // SAFETY: `heap` is this list's live timestamp heap and `resource` the buffer retained above, and the

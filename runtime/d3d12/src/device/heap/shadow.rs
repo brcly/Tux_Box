@@ -231,10 +231,11 @@ pub(super) fn contains_mapped_pages(base: u64, size: u64) -> bool {
     while cursor < end {
         let mut region = MEMORY_BASIC_INFORMATION::default();
         // SAFETY: `VirtualQuery` only inspects virtual memory attributes.
-        if unsafe { VirtualQuery(Some(cursor as _), &mut region, size_of_val(&region)) } == 0
-            || region.State != MEM_COMMIT
-            || region.Protect != PAGE_READWRITE
-        {
+        if unsafe { VirtualQuery(Some(cursor as _), &mut region, size_of_val(&region)) } == 0 {
+            return false;
+        }
+        super::gpu_tiles::vram_tiles::title_protection(cursor, &mut region);
+        if region.State != MEM_COMMIT || region.Protect != PAGE_READWRITE {
             return false;
         }
         if region.Type == MEM_MAPPED {
@@ -263,6 +264,9 @@ pub(in crate::device) fn is_guest_readable(address: u64, size: usize) -> bool {
         let mut info = MEMORY_BASIC_INFORMATION::default();
         // SAFETY: `VirtualQuery` only inspects the process memory map.
         let queried = unsafe { VirtualQuery(Some(cursor as _), &mut info, size_of_val(&info)) };
+        if queried != 0 {
+            super::gpu_tiles::vram_tiles::title_protection(cursor, &mut info);
+        }
         let protect = info.Protect.0;
         if queried == 0 || info.State != MEM_COMMIT || protect & PAGE_GUARD.0 != 0 || protect & 0xff == PAGE_NOACCESS.0
         {

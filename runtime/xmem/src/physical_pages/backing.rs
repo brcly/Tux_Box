@@ -817,7 +817,7 @@ pub unsafe extern "system" fn acquire_physical_backing_runs(
     hold: *mut u64,
 ) -> i32 {
     // SAFETY: this export's `# Safety` is `acquire_runs`'s.
-    unsafe { acquire_runs(address, bytes, runs, count, hold, true) }
+    unsafe { acquire_counted(address, bytes, runs, count, hold, true) }
 }
 
 /// `TuxBoxAcquirePhysicalBackingRuns` for a caller that reads or writes the
@@ -843,7 +843,46 @@ pub unsafe extern "system" fn acquire_physical_access(
     hold: *mut u64,
 ) -> i32 {
     // SAFETY: this export's `# Safety` is `acquire_runs`'s.
-    unsafe { acquire_runs(address, bytes, runs, count, hold, false) }
+    unsafe { acquire_counted(address, bytes, runs, count, hold, false) }
+}
+
+/// `acquire_runs` for a caller that may reach the pages through XMem's own
+/// views, which a guard on a page whose bytes live in a GPU copy does not
+/// cover: until the hold goes the copy is not refreshed (`vram_guard`),
+/// since the caller may write through those views. For physical access the
+/// copy's bytes come in first and the copy ends. An import does not wait for
+/// that: a copy going back runs behind GPU work that may wait for the
+/// importing thread, and the import's claim (`TuxBoxVramClaim`) ends the copy
+/// in order with the GPU work instead.
+///
+/// # Safety
+/// As `acquire_runs`.
+unsafe fn acquire_counted(
+    address: u64,
+    bytes: u64,
+    runs: *mut BackingRun,
+    count: *mut u32,
+    hold: *mut u64,
+    import: bool,
+) -> i32 {
+    let Some((guarded, writing)) = usize::try_from(address).ok().zip(usize::try_from(bytes).ok()).map(|(at, len)| {
+        let pool = super::POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let span = at.saturating_add(len);
+        (super::vram_guard::kernel_tokens(&pool, at, span), super::vram_guard::tokens_in(&pool, at, span))
+    }) else {
+        // SAFETY: the caller's contract.
+        return unsafe { acquire_runs(address, bytes, runs, count, hold, import) };
+    };
+    super::vram_guard::kernel_write(&writing, true);
+    if !import {
+        super::vram_guard::kernel_access(guarded, false);
+    }
+    // SAFETY: the caller's contract.
+    let acquired = unsafe { acquire_runs(address, bytes, runs, count, hold, import) };
+    // SAFETY: `hold` is writable (the caller's contract); a failed call left it as it was.
+    let cookie = if acquired != 0 { unsafe { hold.read() } } else { 0 };
+    super::vram_guard::physical_hold(cookie, writing);
+    acquired
 }
 
 impl Pool {
@@ -958,6 +997,7 @@ pub extern "system" fn release_physical_backing(hold: u64) {
     if hold == 0 {
         return;
     }
+    super::vram_guard::physical_release(hold);
     let arenas = {
         let mut pool = super::POOL.lock().unwrap_or_else(|e| e.into_inner());
         pool.release_hold(hold)

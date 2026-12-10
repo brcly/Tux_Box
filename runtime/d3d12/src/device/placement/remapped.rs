@@ -339,14 +339,14 @@ fn conflicts_with(
     }
     let image_spans = spans.len();
     let mut sparse_spans = Vec::new();
+    let mut originals = Vec::new();
     device.state.shader_imports.visit(
         &buffers,
         |range, write| {
-            let mut emit = |from, to| spans.push(Span { from, to, mapped: false, write });
             if stable {
-                original_spans(range.start, range.end, &mut holds, &mut emit)?;
+                originals.push((range, write));
             } else {
-                possible_pages(range, |r| emit(r.start, r.end));
+                possible_pages(range, |r| spans.push(Span { from: r.start, to: r.end, mapped: false, write }));
             }
             Ok(())
         },
@@ -360,7 +360,32 @@ fn conflicts_with(
             Ok(())
         },
     )?;
+    let originals = joined(originals);
+    for (range, write) in originals {
+        original_spans(range.start, range.end, &mut holds, |from, to| {
+            spans.push(Span { from, to, mapped: false, write });
+        })?;
+    }
     Ok(classify(spans, image_spans, sparse_spans))
+}
+
+/// `ranges` with those of one access that overlap or touch joined, and the
+/// empty ones left out. Buffer spans never conflict with each other
+/// (`scan`), and each page resolves on its own (`original_spans`), so the
+/// union of a batch's buffer ranges finds what they do, with one lookup a page
+/// rather than one a page of each range.
+fn joined(mut ranges: Vec<(Range<u64>, bool)>) -> Vec<(Range<u64>, bool)> {
+    ranges.sort_unstable_by_key(|(range, write)| (*write, range.start));
+    let mut joined: Vec<(Range<u64>, bool)> = Vec::with_capacity(ranges.len());
+    for (range, write) in ranges.into_iter().filter(|(range, _)| !range.is_empty()) {
+        match joined.last_mut() {
+            Some((last, last_write)) if *last_write == write && range.start <= last.end => {
+                last.end = last.end.max(range.end);
+            }
+            _ => joined.push((range, write)),
+        }
+    }
+    joined
 }
 
 /// The host byte ranges behind a texture's guest `range`, and whether a page

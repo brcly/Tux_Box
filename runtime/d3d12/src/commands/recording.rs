@@ -445,6 +445,9 @@ impl Recording {
     /// Note a fence label write this list makes once a queue runs it. Until
     /// then a queue waiting on the label holds for it.
     pub(super) fn label_written(&mut self, address: u64, value: u64) {
+        // Waits and the title's CPU read labels in host memory: the page may
+        // not keep a video-memory copy that the write would land in.
+        crate::device::vram_tiles::claim_guest(address, 8);
         self.labels.push(memory_wait::Label::write(address, value));
         let list = self.label_writes.get_or_insert_with(Default::default);
         memory_wait::note_recorded_write(list, address, value);

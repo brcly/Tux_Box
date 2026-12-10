@@ -224,7 +224,8 @@ pub(super) fn plan(
         all_reads.extend(image_ids(&batch.reads));
         all_writes.extend(image_ids(&batch.writes));
     }
-    if all_reads != image_ids(&aggregate.reads) || all_writes != image_ids(&aggregate.writes) {
+    let differ = all_reads != image_ids(&aggregate.reads) || all_writes != image_ids(&aggregate.writes);
+    if differ {
         return Err(unsupported());
     }
     // A sole phase uses the ordinary whole-submission gather and scatter.

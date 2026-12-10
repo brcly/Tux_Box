@@ -200,3 +200,82 @@ fn noted_values_are_visited_without_walking_the_heap_and_follow_every_change() {
     plain.visit_noted(&[heap(1)], &[], |_| seen += 1);
     assert_eq!(seen, 0, "a map made without a choice notes nothing");
 }
+
+#[test]
+fn a_heap_mostly_reached_gives_each_texture_once_and_follows_every_change() {
+    // Run 362: batches reached ~75,000 placed views of ~1,500 textures, and
+    // gather returned one texture per view, ~5 ms a batch. A batch that
+    // reaches most of a registered heap now walks only the rest of it.
+    let map = Arc::new(DescriptorMap::<PlacedView<u32>>::placed());
+    let range = map.as_heap(heap(64));
+    let textures: Vec<_> = (0..4u32).map(Arc::new).collect();
+    for index in 0..64 {
+        // Texture 3 has only writable views, in slots 60..64.
+        let texture = if index >= 60 { 3 } else { index % 3 };
+        map.set(slot(index), Some(&textures[texture]), index >= 60 || index == 7);
+    }
+    let raw = |sampled: &[std::ops::Range<usize>], read: &[std::ops::Range<usize>]| {
+        let (mut reads, mut writes) = (Vec::new(), Vec::new());
+        map.gather(sampled, read, &[], None, &mut reads, &mut writes);
+        let values = |list: Vec<Arc<u32>>| list.iter().map(|t| **t).collect::<Vec<u32>>();
+        (values(reads), values(writes))
+    };
+    let once = |sampled: &[std::ops::Range<usize>], read: &[std::ops::Range<usize>]| {
+        let (mut reads, mut writes) = raw(sampled, read);
+        for list in [&mut reads, &mut writes] {
+            list.sort_unstable();
+            list.dedup();
+        }
+        (reads, writes)
+    };
+    // The heap read whole, as a program that indexes it reaches it.
+    assert_eq!(once(&[], &[heap(64)]), (vec![0, 1, 2, 3], vec![]));
+    // Sampled table slots cut out of it: their writable views are writes,
+    // and a texture whose views are all in those slots is not a read.
+    assert_eq!(once(&[slot(60)..slot(64)], &[heap(64)]), (vec![0, 1, 2], vec![3]));
+    // View 7 (texture 1) is writable: sampled, it is written, and texture 1
+    // stays a read through its other views.
+    assert_eq!(once(&[slot(7)..slot(8)], &[heap(64)]), (vec![0, 1, 2, 3], vec![1]));
+    // Sampled whole: the writable views are writes, the rest reads.
+    assert_eq!(once(&[heap(64)], &[]), (vec![0, 1, 2], vec![1, 3]));
+    // Fed whole, narrowed to texture 2; writable views stay.
+    {
+        let (mut reads, mut writes) = (Vec::new(), Vec::new());
+        let narrow = |texture: &u32| *texture == 2;
+        map.gather(&[], &[], &[heap(64)], Some(&narrow), &mut reads, &mut writes);
+        let mut fed: Vec<u32> = reads.iter().map(|t| **t).collect();
+        fed.sort_unstable();
+        assert_eq!((fed, writes.len()), (vec![1, 2, 3], 0));
+    }
+    let (reads, _) = raw(&[slot(60)..slot(64)], &[heap(64)]);
+    assert_eq!(reads.len(), 3, "each texture of the part read once, not once a view");
+    // Overwritten: texture 0's views become texture 2's.
+    for index in (0..60).filter(|index| index % 3 == 0) {
+        map.set(slot(index), Some(&textures[2]), false);
+    }
+    assert_eq!(once(&[], &[heap(64)]), (vec![1, 2, 3], vec![]));
+    // Copied over: slots 0..30 into 30..60, so texture 3 is back in the read part.
+    map.copy(
+        STRIDE,
+        std::iter::once((slot(30), 30)),
+        std::iter::once((slot(60), 4)).chain(std::iter::once((slot(0), 26))),
+    );
+    assert_eq!(once(&[slot(60)..slot(64)], &[heap(64)]), (vec![1, 2, 3], vec![3]));
+    // Cleared: only texture 3's slots are left.
+    drop(map.clear_deferred(STRIDE, slot(0), 30));
+    drop(map.clear_deferred(STRIDE, slot(34), 26));
+    assert_eq!(once(&[], &[heap(64)]), (vec![3], vec![]));
+    // Released textures drop out without a descriptor write.
+    let three = textures[3].clone();
+    drop(textures);
+    drop(three);
+    assert_eq!(once(&[], &[heap(64)]), (vec![], vec![]));
+    // A heap registered over views already there counts them.
+    drop(range);
+    let late = Arc::new(9u32);
+    for index in 0..40 {
+        map.set(slot(index), Some(&late), false);
+    }
+    let _range = map.as_heap(heap(64));
+    assert_eq!(raw(&[], &[heap(64)]), (vec![9], vec![]));
+}

@@ -3,6 +3,8 @@
 use super::*;
 use windows::Win32::Foundation::ERROR_INVALID_ADDRESS;
 
+pub(crate) mod vram_tiles;
+
 pub(super) const TILE_BYTES: u64 = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64;
 
 /// XMem hands out physical pages in 2 MiB clusters of 32 tiles and maps each
@@ -25,6 +27,9 @@ pub(crate) struct GpuTile {
     /// The page's own XMem hold and lazy-publication pin, when `piece` is a
     /// cluster heap the page shares with others.
     _page: Option<Arc<PageHold>>,
+    /// What every tile of this host page shares: its copy in video memory,
+    /// while it has one (`vram_tiles`).
+    slot: Option<Arc<vram_tiles::PageSlot>>,
 }
 
 struct PageHold {
@@ -39,23 +44,41 @@ impl GpuTile {
 
     pub(crate) fn read(&self, offset: u64, out: &mut [u8]) -> bool {
         offset.checked_add(out.len() as u64).is_some_and(|end| end <= TILE_BYTES)
-            && backing::read_host(self.address + offset, out).is_ok()
+            && (vram_tiles::read(self, offset, out) || backing::read_host(self.address + offset, out).is_ok())
     }
 
     pub(crate) fn write(&self, offset: u64, bytes: &[u8]) -> windows::core::Result<()> {
         if offset.checked_add(bytes.len() as u64).is_none_or(|end| end > TILE_BYTES) {
             return Err(E_INVALIDARG.into());
         }
+        vram_tiles::write(self, offset, bytes);
         backing::write_host_slice(self.address + offset, bytes)
     }
 
-    pub(crate) fn heap(&self) -> &ID3D12Heap {
+    /// The heap GPU work reaches this page in, and the page's index there for
+    /// an `UpdateTileMappings` range start: its copy in video memory while it
+    /// has one (`vram_tiles`).
+    pub(crate) fn bound(&self) -> (ID3D12Heap, u32) {
+        match self.slot.as_ref().and_then(|slot| slot.copy()) {
+            Some(copy) => copy.bound(),
+            None => (self.piece.native.clone(), self.offset),
+        }
+    }
+
+    /// The host page's own heap, which `offset` indexes.
+    fn host_heap(&self) -> &ID3D12Heap {
         &self.piece.native
     }
 
-    /// The tile's index in `heap()`, for an `UpdateTileMappings` range start.
-    pub(crate) fn heap_offset(&self) -> u32 {
-        self.offset
+    /// A tile of `heap`, at index `offset`, for the host page at `address`.
+    #[cfg(test)]
+    pub(crate) fn for_test(heap: ID3D12Heap, offset: u32, address: u64) -> Self {
+        Self { piece: Arc::new(pages::PieceHeap { native: heap }), offset, address, _page: None, slot: None }
+    }
+
+    /// The slot this page's tiles share, while copies are on.
+    pub(crate) fn page_slot(&self) -> Option<&Arc<vram_tiles::PageSlot>> {
+        self.slot.as_ref()
     }
 }
 
@@ -145,13 +168,15 @@ pub(crate) fn gpu_tile(device: &Device, address: u64) -> windows::core::Result<O
     {
         let offset = u32::try_from((base - window) / TILE_BYTES).map_err(|_| E_INVALIDARG)?;
         let page = Arc::new(PageHold { _guard: guard, _pin: userptr });
-        return Ok(Some(GpuTile { piece, offset, address: base, _page: Some(page) }));
+        let tile = GpuTile { piece, offset, address: base, _page: Some(page), slot: None };
+        return Ok(Some(vram_tiles::attach(&device.native, tile)));
     }
     device
         .state
         .page_pools
         .direct_piece(&api, base, TILE_BYTES, &guard, "GPU page mapping", Some(userptr))
-        .map(|piece| Some(GpuTile { piece, offset: 0, address: base, _page: None }))
+        .map(|piece| GpuTile { piece, offset: 0, address: base, _page: None, slot: None })
+        .map(|tile| Some(vram_tiles::attach(&device.native, tile)))
 }
 
 fn gpu_tile_tier(device: &Device) -> D3D12_TILED_RESOURCES_TIER {

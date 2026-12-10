@@ -41,9 +41,10 @@ fn a_failed_pipeline_reaches_the_file() {
     stage("CS", code.as_ptr(), code.len());
     lookup("CS", "key", true);
     lookup("CS", "key", true);
-    // SAFETY: `code` is alive across the call.
-    let first = unsafe { finish("slot62", -1, |bytes| Some(format!("len{}", bytes.len()))) };
-    assert!(first.is_some());
+    // SAFETY: `code` is alive across the call. Only the process's first
+    // failure starts the log writer and gets its path, which may have been
+    // another test's.
+    let _ = unsafe { finish("slot62", -1, |bytes| Some(format!("len{}", bytes.len()))) };
     let file = std::env::temp_dir().join(format!("tuxbox-failures-{}.tsv", std::process::id()));
     write_if_changed(&RECORD, &file);
     let text = std::fs::read_to_string(&file).unwrap();

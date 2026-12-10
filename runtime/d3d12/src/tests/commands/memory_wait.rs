@@ -1084,3 +1084,53 @@ fn gpu_multiple_mid_list_splits_back_to_back_and_reset_reuse() {
 
 #[path = "memory_wait_regressions.rs"]
 mod regressions;
+
+/// Ranges the stand-in XMem was asked to keep in host memory.
+static CLAIMED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+unsafe extern "system" fn claim(address: u64, bytes: u64) -> u32 {
+    CLAIMED.lock().unwrap().push((address, bytes));
+    0
+}
+
+unsafe extern "system" fn no_guard(_: u64, _: u64) -> i32 {
+    0
+}
+
+unsafe extern "system" fn none_pending() -> u64 {
+    0
+}
+
+unsafe extern "system" fn none_touched(_: *mut u64, _: u32) -> u32 {
+    0
+}
+
+unsafe extern "system" fn no_demotion(_: u64, _: windows::Win32::Foundation::HANDLE) -> i32 {
+    0
+}
+
+unsafe extern "system" fn no_finish(_: u64) {}
+
+#[test]
+#[cfg_attr(miri, ignore = "calls CreateDXGIFactory1, which Miri cannot emulate")]
+fn a_recorded_fence_label_stays_in_host_memory() {
+    use crate::device::vram_tiles::{Exports, TEST_EXPORTS};
+    let _lock = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(device) = create_hardware_device() else {
+        return;
+    };
+    // A label wait reads the word through a host mapping, and the title's CPU
+    // polls it there: a GPU write into a video-memory copy would never show.
+    let exports = Exports::new(no_guard, none_pending, none_touched, no_demotion, no_finish).with_claim(claim);
+    TEST_EXPORTS.set(Some(exports));
+    CLAIMED.lock().unwrap().clear();
+    let mem = GuestMem::new(65536);
+    let list = GuestList::new(&device, D3D12_COMMAND_LIST_TYPE_COMPUTE);
+    list.write64(mem.addr(8), 1);
+    list.wait64(mem.addr(16), D3D12_COMPARISON_FUNC_GREATER_EQUAL.0 as u32, 1);
+    assert_eq!(list.close(), S_OK);
+    TEST_EXPORTS.set(None);
+    let claimed = CLAIMED.lock().unwrap().clone();
+    assert!(claimed.contains(&(mem.addr(8), 8)), "the written label: {claimed:x?}");
+    assert!(claimed.contains(&(mem.addr(16), 8)), "the waited label: {claimed:x?}");
+}

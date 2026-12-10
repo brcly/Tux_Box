@@ -122,6 +122,9 @@ pub(super) fn readable_prefix(address: u64, bytes: usize) -> usize {
         let at = address.saturating_add(got as u64);
         // SAFETY: VirtualQuery only reads the process memory map.
         let queried = unsafe { VirtualQuery(Some(at as _), &mut info, size_of_val(&info)) };
+        if queried != 0 {
+            crate::device::vram_tiles::title_protection(at, &mut info);
+        }
         let protect = info.Protect.0;
         if queried == 0 || info.State != MEM_COMMIT || protect & PAGE_GUARD.0 != 0 || protect & 0xff == PAGE_NOACCESS.0
         {

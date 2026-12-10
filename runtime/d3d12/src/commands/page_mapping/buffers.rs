@@ -132,6 +132,9 @@ struct State {
     windows: super::page_windows::Windows<Arc<BufferMapping>>,
     new_textures: usize,
     refresh: Vec<Range<u64>>,
+    /// Live binds of pages' video-memory copies the buffers' tiles may not
+    /// show yet, as they publish later (`vram`).
+    copy_binds: Vec<vram::CopyBind>,
 }
 
 #[derive(Default)]
@@ -391,7 +394,7 @@ impl State {
     /// for a signal not queued yet: the publication then binds them all once
     /// the queue gets there.
     fn bind_live(
-        &self,
+        &mut self,
         device: &Device,
         queue: &Queue,
         changes: &BTreeMap<u64, Update>,
@@ -418,7 +421,7 @@ impl State {
             }
             drop(tiles);
             if !binds.is_empty() {
-                live.push((buffer.native.clone(), binds));
+                live.push((buffer.clone(), binds));
             }
             if touched {
                 holds.resources.push(buffer);
@@ -435,10 +438,13 @@ impl State {
         }
         let bound = crate::device::gpu_order::bind_after(&device.native, &queue.native, |bind| {
             for (buffer, binds) in &live {
-                update_tiles(bind, buffer, binds, flags);
+                update_tiles(bind, &buffer.native, binds, flags);
             }
             Ok(())
         });
+        if let Ok(Some(_)) = &bound {
+            self.note_copy_binds(&live);
+        }
         (holds, bound.map(|bound| bound.is_some()))
     }
 
@@ -1112,11 +1118,11 @@ pub(crate) fn tile_runs(tiles: &[(u32, Option<&GpuTile>)]) -> Vec<(Option<ID3D12
     let mut sorted: Vec<_> = tiles.to_vec();
     sorted.sort_by_key(|&(index, _)| index);
     let mut groups: Vec<(Option<ID3D12Heap>, Vec<TileRun>)> = Vec::new();
-    let key = |tile: Option<&GpuTile>| tile.map(|t| windows::core::Interface::as_raw(t.heap()).addr());
     let mut last: Option<(Option<usize>, u32, u32)> = None;
     for (index, tile) in sorted {
-        let heap = key(tile);
-        let offset = tile.map_or(0, GpuTile::heap_offset);
+        let bound = tile.map(GpuTile::bound);
+        let heap = bound.as_ref().map(|(heap, _)| windows::core::Interface::as_raw(heap).addr());
+        let offset = bound.as_ref().map_or(0, |&(_, offset)| offset);
         let follows = last.is_some_and(|(h, i, o)| h == heap && i + 1 == index && (heap.is_none() || o + 1 == offset));
         let at = match groups
             .iter()
@@ -1124,7 +1130,7 @@ pub(crate) fn tile_runs(tiles: &[(u32, Option<&GpuTile>)]) -> Vec<(Option<ID3D12
         {
             Some(at) => at,
             None => {
-                groups.push((tile.map(|t| t.heap().clone()), Vec::new()));
+                groups.push((bound.map(|(heap, _)| heap), Vec::new()));
                 groups.len() - 1
             }
         };
@@ -1137,6 +1143,9 @@ pub(crate) fn tile_runs(tiles: &[(u32, Option<&GpuTile>)]) -> Vec<(Option<ID3D12
     }
     groups
 }
+
+mod vram;
+pub(crate) use vram::before_release as vram_before_release;
 
 #[cfg(test)]
 #[path = "../../tests/commands/page_mapping_publication.rs"]

@@ -2,12 +2,13 @@
 use super::lock;
 use crate::device::shader_buffers::BufferUse;
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     ops::Range,
     sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
 
+mod distinct;
 mod noted;
 pub(crate) use noted::Reach;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -25,11 +26,16 @@ pub(crate) type HeapViews<T> = DescriptorRange<Weak<T>>;
 /// The third field holds the buffer uses the fourth finds in each value, by
 /// handle and summed per heap (`noted`). It changes only with the first
 /// field's lock held.
+///
+/// The fifth field counts the views of each heap by the identity the sixth
+/// finds in each value (`distinct`), under the same lock.
 pub(crate) struct DescriptorMap<V>(
     Mutex<BTreeMap<usize, V>>,
     Mutex<VecDeque<(Instant, V)>>,
     Mutex<noted::Noted>,
     fn(&V, &mut Vec<BufferUse>),
+    Mutex<distinct::Distinct<V>>,
+    Option<fn(&V) -> distinct::Identity>,
 );
 
 const RETIRE_GRACE: Duration = Duration::from_secs(3);
@@ -43,7 +49,11 @@ impl<V: 'static> Default for DescriptorMap<V> {
 impl<V: 'static> DescriptorMap<V> {
     /// A map that keeps the buffer uses `uses` finds in its values.
     pub(crate) fn noting(uses: fn(&V, &mut Vec<BufferUse>)) -> Self {
-        Self(Default::default(), Default::default(), Default::default(), uses)
+        Self(Default::default(), Default::default(), Default::default(), uses, Default::default(), None)
+    }
+
+    fn identity(&self, value: &V) -> Option<distinct::Identity> {
+        self.5.map(|identity| identity(value))
     }
 
     fn uses(&self, value: &V) -> Vec<BufferUse> {
@@ -87,7 +97,16 @@ impl<V: 'static> DescriptorMap<V> {
                 return Vec::new();
             }
             lock(&self.2).remove_range(dst..end);
-            views.extract_if(dst..end, |_, _| true).map(|(_, v)| v).collect()
+            let mut distinct = lock(&self.4);
+            views
+                .extract_if(dst..end, |_, _| true)
+                .map(|(handle, v)| {
+                    if let Some(identity) = self.identity(&v) {
+                        distinct.take(handle, identity);
+                    }
+                    v
+                })
+                .collect()
         };
         if removed.is_empty() { Vec::new() } else { self.retire_deferred(removed) }
     }
@@ -122,6 +141,7 @@ impl<V> Drop for DescriptorRange<V> {
         noted.remove_range(self.range.clone());
         noted.remove_heap(self.range.clone());
         drop(noted);
+        lock(&self.views.4).remove_heap(self.range.clone());
         views.extract_if(self.range.clone(), |_, _| true).for_each(drop);
     }
 }
@@ -147,7 +167,9 @@ impl<T: 'static> Views<T> {
     pub(crate) fn remove_if(&self, handle: usize, value: *const T) {
         let mut entries = lock(&self.0);
         if entries.get(&handle).is_some_and(|entry| entry.as_ptr() == value) {
-            entries.remove(&handle);
+            if let Some(identity) = entries.remove(&handle).and_then(|entry| self.identity(&entry)) {
+                lock(&self.4).take(handle, identity);
+            }
             lock(&self.2).remove(handle);
         }
     }
@@ -243,6 +265,11 @@ impl<T: 'static> DescriptorMap<PlacedView<T>> {
     /// `fed` is reach only programs that note their reads have (`read_residency`):
     /// with `narrow`, a view there joins the batch only where `keep` says its
     /// texture was read lately. Otherwise it is a read reach like `read`.
+    ///
+    /// Where one list reaches most of a registered heap, only the rest of the
+    /// heap is walked, and that list takes the heap's distinct views whose
+    /// count the walk did not use up (`distinct`): each texture comes once
+    /// there, not once a view. Elsewhere it comes once a view.
     pub(crate) fn gather(
         &self,
         sampled: &[Range<usize>],
@@ -256,41 +283,108 @@ impl<T: 'static> DescriptorMap<PlacedView<T>> {
             return;
         }
         let sampled = coalesce(sampled);
-        // A view in a sampled range already joins the batch, as a read or a write.
+        // A writable view sampled elsewhere is still written there.
         let read = outside(&coalesce(read), &sampled);
-        // Reach another program also had is not narrowed.
         let mut reached = sampled.clone();
         reached.extend(read.iter().cloned());
-        let fed = outside(&coalesce(fed), &coalesce(&reached));
+        let reached = coalesce(&reached);
+        // Reach the noted programs share with others is not narrowed.
+        let fed = outside(&coalesce(fed), &reached);
+        let lists = [sampled, read, fed];
+        let mut emit = |list: usize, view: &PlacedView<T>| -> bool {
+            let Some(texture) = view.texture.upgrade() else { return false };
+            match list {
+                0 if view.writable => writes.push(texture),
+                0 | 1 => reads.push(texture),
+                _ if view.writable || narrow.is_none_or(|keep| keep(&texture)) => reads.push(texture),
+                _ => return false,
+            }
+            true
+        };
         let views = lock(&self.0);
-        for heap in &sampled {
-            for (_, view) in views.range(heap.clone()) {
-                if let Some(texture) = view.texture.upgrade() {
-                    if view.writable {
-                        writes.push(texture);
-                    } else {
-                        reads.push(texture);
-                    }
+        let distinct = lock(&self.4);
+        let all = coalesce(&lists.concat());
+        // The registered heaps one list reaches most of, with that list. A
+        // map made without identities counts nothing.
+        let mut whole: Vec<(Range<usize>, usize, &distinct::Heap<PlacedView<T>>)> = Vec::new();
+        for range in all.iter().filter(|_| self.5.is_some()) {
+            for (heap, counted) in distinct.overlapping(range.clone()) {
+                if whole.last().is_some_and(|(last, ..)| last.start == heap.start) {
+                    continue;
+                }
+                let inside = lists.iter().map(|list| covered(list, &heap));
+                let Some((list, most)) = inside.enumerate().max_by_key(|&(_, most)| most) else { continue };
+                if most * 2 > heap.end - heap.start {
+                    whole.push((heap, list, counted));
                 }
             }
         }
-        for heap in &read {
-            reads.extend(views.range(heap.clone()).filter_map(|(_, view)| view.texture.upgrade()));
-        }
-        // A writable view stays: a program that stores through the heap may
-        // write it without reading it, and the store needs the image backed.
-        for heap in &fed {
-            let found =
-                views.range(heap.clone()).filter_map(|(_, view)| Some((view.writable, view.texture.upgrade()?)));
-            match narrow {
-                Some(keep) => {
-                    reads.extend(found.filter(|(writable, texture)| *writable || keep(texture)).map(|(_, t)| t))
+        let heaps: Vec<Range<usize>> = whole.iter().map(|(heap, ..)| heap.clone()).collect();
+        for (list, ranges) in lists.iter().enumerate() {
+            for range in outside(ranges, &heaps) {
+                for (_, view) in views.range(range) {
+                    emit(list, view);
                 }
-                None => reads.extend(found.map(|(_, texture)| texture)),
+            }
+        }
+        for (heap, chosen, counted) in &whole {
+            // The rest of the heap: the other lists' parts, then what no list reaches.
+            let mut walked: HashMap<distinct::Identity, u32> = HashMap::new();
+            let mut walk = |range: Range<usize>, list: Option<usize>| {
+                for (_, view) in views.range(range) {
+                    if let Some(identity) = self.identity(view) {
+                        *walked.entry(identity).or_default() += 1;
+                    }
+                    if let Some(list) = list {
+                        emit(list, view);
+                    }
+                }
+            };
+            for (list, ranges) in lists.iter().enumerate().filter(|(list, _)| list != chosen) {
+                for range in within(ranges, heap) {
+                    walk(range, Some(list));
+                }
+            }
+            for range in outside(std::slice::from_ref(heap), &all) {
+                walk(range, None);
+            }
+            // A read takes a texture once, whether its views are writable or not.
+            let mut last = None;
+            for (identity, (view, count)) in &counted.views {
+                if *count <= walked.get(identity).copied().unwrap_or(0) || (*chosen != 0 && last == Some(identity.0)) {
+                    continue;
+                }
+                if emit(*chosen, view) {
+                    last = Some(identity.0);
+                }
             }
         }
     }
 }
+
+/// The parts of `ranges`, which are coalesced, inside `heap`.
+fn within(ranges: &[Range<usize>], heap: &Range<usize>) -> Vec<Range<usize>> {
+    let first = ranges.partition_point(|range| range.end <= heap.start);
+    ranges[first..]
+        .iter()
+        .take_while(|range| range.start < heap.end)
+        .map(|range| range.start.max(heap.start)..range.end.min(heap.end))
+        .collect()
+}
+
+/// How much of `heap` the coalesced `ranges` cover.
+fn covered(ranges: &[Range<usize>], heap: &Range<usize>) -> usize {
+    within(ranges, heap).iter().map(|range| range.end - range.start).sum()
+}
+
+impl<T: 'static> DescriptorMap<PlacedView<T>> {
+    /// A map that counts each registered heap's views by texture and
+    /// writability (`distinct`), for `gather`.
+    pub(crate) fn placed() -> Self {
+        Self { 5: Some(|view| (view.texture.as_ptr().addr(), view.writable)), ..Self::default() }
+    }
+}
+
 impl<V: Clone + 'static> DescriptorMap<V> {
     /// Every value in `ranges`: what `visit_noted` must agree with.
     #[cfg(test)]
@@ -333,7 +427,15 @@ impl<V: Clone + 'static> DescriptorMap<V> {
         let old = {
             let mut views = lock(&self.0);
             lock(&self.2).set(handle, value.as_ref().map(|value| self.uses(value)).unwrap_or_default());
-            if let Some(value) = value { views.insert(handle, value) } else { views.remove(&handle) }
+            let identity = value.as_ref().and_then(|value| Some((self.identity(value)?, value)));
+            if let Some((identity, value)) = identity {
+                lock(&self.4).add(handle, identity, value);
+            }
+            let old = if let Some(value) = value { views.insert(handle, value) } else { views.remove(&handle) };
+            if let Some(identity) = old.as_ref().and_then(|old| self.identity(old)) {
+                lock(&self.4).take(handle, identity);
+            }
+            old
         };
         if old.is_some() {
             self.retire(old);
@@ -359,8 +461,10 @@ impl<V: Clone + 'static> DescriptorMap<V> {
 
     /// The views in `range`, held as one heap.
     pub(crate) fn as_heap(self: &Arc<Self>, range: Range<usize>) -> DescriptorRange<V> {
-        let _views = lock(&self.0);
+        let views = lock(&self.0);
         lock(&self.2).add_heap(range.clone());
+        let identified = views.range(range.clone()).filter_map(|(_, view)| Some((self.identity(view)?, view)));
+        lock(&self.4).add_heap(range.clone(), identified);
         DescriptorRange { views: self.clone(), range }
     }
 
@@ -395,13 +499,23 @@ impl<V: Clone + 'static> DescriptorMap<V> {
             let count = left.min(available);
             let span = count as usize * stride;
             copied.extend(views.range(from..from + span).map(|(&key, value)| (to + (key - from), value.clone())));
-            replaced.extend(views.extract_if(to..to + span, |_, _| true).map(|(_, v)| v));
+            let mut distinct = lock(&self.4);
+            replaced.extend(views.extract_if(to..to + span, |_, _| true).map(|(handle, v)| {
+                if let Some(identity) = self.identity(&v) {
+                    distinct.take(handle, identity);
+                }
+                v
+            }));
             let mut noted = lock(&self.2);
             noted.remove_range(to..to + span);
             for (handle, value) in &copied {
                 noted.set(*handle, self.uses(value));
+                if let Some(identity) = self.identity(value) {
+                    distinct.add(*handle, identity, value);
+                }
             }
             drop(noted);
+            drop(distinct);
             views.extend(copied.drain(..));
             d = if count == left { dst.next() } else { Some((to + span, left - count)) };
             s = if count == available { src.next() } else { Some((from + span, available - count)) };

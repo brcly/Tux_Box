@@ -138,6 +138,7 @@ fn segments_that_only_write_an_image_share_it_and_a_copy_of_it_waits() {
 }
 
 #[test]
+#[cfg_attr(miri, ignore = "calls GetErrorInfo, which Miri cannot emulate")]
 fn a_segment_after_a_wait_holds_what_its_regather_copies_not_every_image_read() {
     // The batch reads images 1 to 4 and writes 2; after its label wait the
     // regather copies only 4. Another queue gathering 3 meanwhile does not

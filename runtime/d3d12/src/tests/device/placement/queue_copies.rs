@@ -84,6 +84,41 @@ fn a_deferred_writer_keeps_its_image_and_publishes_only_when_asked() {
     assert_eq!(moves(published, true), Moves { gather: false, after: false, before: true });
 }
 
+#[test]
+fn a_publication_lands_on_other_images_and_not_back_on_its_own() {
+    let published = [Some(0x10000), Some(0x20000)];
+    let sharing = [Some(0x20000), Some(0x30000)];
+    let landing = landing_counts([&published[..]]);
+    // Its pages hold what it does: gathering them back changes nothing.
+    assert!(!landed_on(&landing, Some(&published), true));
+    // An image sharing one of its pages reads what landed there.
+    assert!(landed_on(&landing, Some(&sharing), false));
+    assert!(!landed_on(&landing, Some(&[Some(0x40000)]), false));
+    // Two publications on one page: each lands on the other.
+    let both = landing_counts([&published[..], &sharing[..]]);
+    assert!(landed_on(&both, Some(&published), true));
+    // A store to its own null page is dropped; unknown pages may be anywhere.
+    let holed = [Some(0x50000), None];
+    assert!(landed_on(&landing_counts([&holed[..]]), Some(&holed), true));
+    assert!(landed_on(&landing, None, false));
+}
+
+#[test]
+fn a_scattered_image_keeps_its_record_only_over_pages_of_its_own() {
+    // Two of its pages on one host page count as one landing.
+    let image = [Some(0x10000), Some(0x10000), Some(0x20000)];
+    let apart = [Some(0x30000)];
+    let counts = landing_counts([&image[..], &apart[..]]);
+    assert!(sole_lander(&counts, &image));
+    assert!(sole_lander(&counts, &apart));
+    let sharing = [Some(0x20000)];
+    let counts = landing_counts([&image[..], &sharing[..]]);
+    assert!(!sole_lander(&counts, &image));
+    assert!(!sole_lander(&counts, &sharing));
+    let holed = [Some(0x10000), None];
+    assert!(!sole_lander(&landing_counts([&holed[..]]), &holed));
+}
+
 mod gpu {
     use super::super::super::{Images, Texture, color_plane};
     use super::*;
@@ -536,6 +571,53 @@ mod gpu {
         }
         drop(texture);
         unsafe { VirtualFree(memory, 0, MEM_RELEASE).unwrap() };
+    }
+
+    /// Every batch made a new allocator and list for each of its publication,
+    /// gather and scatter: ~0.3 ms each in vkd3d-proton (run 362). A batch's
+    /// recordings go back to its queue when its copies are dropped, after
+    /// their fence, and the next batch records into them again.
+    #[test]
+    #[cfg_attr(miri, ignore = "calls CreateDXGIFactory1, which Miri cannot emulate")]
+    fn a_batch_records_into_the_lists_an_earlier_batch_gave_back() {
+        let Some(device) = hardware_device() else {
+            eprintln!("skipped: no hardware adapter");
+            return;
+        };
+        let recordings = Arc::new(Recordings::default());
+        let kind = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        let target = buffer(&device, D3D12_HEAP_TYPE_DEFAULT, 256);
+        let source = buffer(&device, D3D12_HEAP_TYPE_UPLOAD, 256);
+        let queue: ID3D12CommandQueue =
+            unsafe { device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: kind, ..Default::default() }) }
+                .unwrap();
+        let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        let mut lists = Vec::new();
+        for value in 1..=3 {
+            let mut copies = QueuedCopies::default();
+            let list = recordings.list(&device, kind, &mut copies).unwrap();
+            // Held, so a list made new cannot reuse a freed one's address.
+            lists.push(list.clone());
+            unsafe {
+                list.CopyBufferRegion(&target, 0, &source, 0, 256);
+                list.Close().unwrap();
+                queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                queue.Signal(&fence, value).unwrap();
+                let event = CreateEventW(None, false, false, None).unwrap();
+                fence.SetEventOnCompletion(value, event).unwrap();
+                WaitForSingleObject(event, INFINITE);
+                CloseHandle(event).unwrap();
+            }
+            copies.give_back(&recordings);
+            drop(copies);
+        }
+        assert!(lists.iter().all(|list| list.as_raw() == lists[0].as_raw()), "one list, recorded three times");
+        // Copies that never recorded, as after a failure, give nothing back.
+        let mut copies = QueuedCopies::default();
+        let open = recordings.list(&device, kind, &mut copies).unwrap();
+        drop(copies);
+        assert_ne!(recordings.list(&device, kind, &mut QueuedCopies::default()).unwrap().as_raw(), open.as_raw());
+        assert!(unsafe { device.GetDeviceRemovedReason() }.is_ok());
     }
 
     fn bytemuck_words(words: &[u32; 16]) -> &[u8] {

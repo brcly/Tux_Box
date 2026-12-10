@@ -1,4 +1,4 @@
-use super::{Overlap, Span, SpanCache, SpanKey, classify};
+use super::{Overlap, Span, SpanCache, SpanKey, classify, joined};
 
 #[test]
 fn only_a_buffer_that_shares_writable_bytes_needs_a_handoff() {
@@ -45,4 +45,21 @@ fn a_texture_resolves_its_host_ranges_again_only_when_its_key_moves_on() {
     assert_eq!(ask(None, 0x40_0000).0, [(0x40_0000, 0x40_1000)], "no key: always resolved");
     assert_eq!(ask(key(2 << 16, 1), 0x50_0000).0, [(0x30_0000, 0x30_1000)], "no key is not stored");
     assert_eq!(resolved, 4);
+}
+
+#[test]
+fn buffer_ranges_that_overlap_or_touch_are_resolved_as_one() {
+    // Run 362: a batch's buffers reached 70,000-100,000 ranges, each resolved
+    // page by page, ~20 ms a check. Buffer spans never conflict with each
+    // other, and each page resolves on its own, so their union is enough.
+    let ranges = vec![
+        (0x5000..0x6000, false),
+        (0x1800..0x3000, false),
+        (0x1000..0x2000, false),
+        (0x3000..0x3100, false),
+        (0x1000..0x1100, true),
+        (0x1000..0x1100, true),
+        (0x4000..0x4000, false),
+    ];
+    assert_eq!(joined(ranges), [(0x1000..0x3100, false), (0x5000..0x6000, false), (0x1000..0x1100, true)]);
 }

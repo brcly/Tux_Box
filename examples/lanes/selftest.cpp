@@ -3026,6 +3026,150 @@ void texture_publication_copy_queue(ID3D12Device* device) {
     }
 }
 
+// A buffer the title placed over a texture's memory lets the GPU reach those
+// bytes with no CPU access, so every write to the texture publishes it at once.
+// With TUXBOX_GPU_PUBLICATION=1 the provider scatters it into title memory on
+// the writing queue. Either way title memory holds the last batch's texels,
+// keeps its padding and the bytes past the texture, and a CPU write made
+// after the publication reaches the next read of the texture.
+void texture_publication_import(ID3D12Device* device) {
+    constexpr UINT width = 100, height = 60, pitch = 512, batches = 3;
+    constexpr size_t texture_bytes = 8 * 4096, words = texture_bytes / 4, rows_bytes = size_t(pitch) * height;
+    constexpr size_t memory_bytes = 2 * 65536;
+    Memory memory(memory_bytes);
+    auto* guest = reinterpret_cast<UINT*>(memory.base);
+    auto initial = [](size_t word) { return 0x80000000u | static_cast<UINT>(word); };
+    for (size_t word = 0; word < words; ++word) guest[word] = initial(word);
+    std::memset(memory.base + texture_bytes, 0xa5, memory_bytes - texture_bytes);
+
+    D3D12_RESOURCE_DESC over{};
+    over.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    over.Width = 65536;
+    over.Height = over.DepthOrArraySize = over.MipLevels = 1;
+    over.SampleDesc.Count = 1;
+    over.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ComPtr<ID3D12Resource> covering, texture;
+    check(method<Place>(device, device_place)(device, memory.address(), &over, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                              IID_PPV_ARGS(&covering)), "place a buffer over the texture's memory");
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.Width = width;
+    desc.Height = height;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.SampleDesc.Count = 1;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.Layout = static_cast<D3D12_TEXTURE_LAYOUT>(0x105);
+    check(method<Place>(device, device_place)(device, memory.address(), &desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                              IID_PPV_ARGS(&texture)), "place the texture under the buffer");
+    D3D12_TEXTURE_COPY_LOCATION image{}, linear{};
+    image.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    image.pResource = texture.Get();
+    linear.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    linear.PlacedFootprint.Footprint = {DXGI_FORMAT_R8G8B8A8_UNORM, width, height, 1, pitch};
+
+    // Where each texel lives, as in `texture_publication`.
+    auto readback = buffer(device, D3D12_HEAP_TYPE_READBACK, rows_bytes, D3D12_RESOURCE_STATE_COPY_DEST);
+    Queue direct(device, D3D12_COMMAND_LIST_TYPE_DIRECT);
+    auto read_texels = [&](const char* step) {
+        linear.pResource = readback.Get();
+        method<frame_abi::Copy>(direct.list.Get(), slot_copy_texture)(direct.list.Get(), &linear, 0, 0, 0, &image,
+                                                                       nullptr, 0);
+        direct.submit();
+        direct.finish(step);
+        direct.reopen();
+        std::vector<UINT> texels(size_t(width) * height);
+        D3D12_RANGE range{0, rows_bytes}, empty{};
+        void* mapped{};
+        check(readback->Map(0, &range, &mapped), "map texture readback");
+        for (UINT y = 0; y < height; ++y)
+            std::memcpy(texels.data() + size_t(y) * width, static_cast<const BYTE*>(mapped) + size_t(y) * pitch,
+                        size_t(width) * 4);
+        readback->Unmap(0, &empty);
+        return texels;
+    };
+    std::vector<size_t> home(size_t(width) * height);
+    std::vector<bool> texel(words, false);
+    {
+        const auto first = read_texels("reading the texture under the buffer");
+        for (size_t i = 0; i < first.size(); ++i) {
+            const size_t word = first[i] & 0x7fffffffu;
+            if (!(first[i] & 0x80000000u) || word >= words || texel[word])
+                throw std::runtime_error("the texture did not read each texel from its own guest word");
+            texel[word] = true;
+            home[i] = word;
+        }
+    }
+    if (std::count(texel.begin(), texel.end(), false) == 0)
+        throw std::runtime_error("the texture layout has no padding to protect");
+
+    // Several batches in flight at once, each writing the whole texture.
+    auto written = [](UINT batch, UINT x, UINT y) { return 0x40000000u | batch << 16 | y << 8 | x; };
+    std::vector<ComPtr<ID3D12Resource>> uploads;
+    std::vector<ComPtr<ID3D12CommandAllocator>> allocators;
+    std::vector<ComPtr<ID3D12GraphicsCommandList>> lists;
+    for (UINT batch = 1; batch <= batches; ++batch) {
+        std::vector<BYTE> rows(rows_bytes);
+        for (UINT y = 0; y < height; ++y)
+            for (UINT x = 0; x < width; ++x) {
+                const UINT value = written(batch, x, y);
+                std::memcpy(rows.data() + size_t(y) * pitch + size_t(x) * 4, &value, 4);
+            }
+        uploads.push_back(buffer(device, D3D12_HEAP_TYPE_UPLOAD, rows_bytes, D3D12_RESOURCE_STATE_GENERIC_READ));
+        compute_fixture::upload(uploads.back().Get(), rows.data(), rows_bytes);
+        allocators.emplace_back();
+        check(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocators.back())),
+              "create batch allocator");
+        lists.push_back(open_list(device, D3D12_COMMAND_LIST_TYPE_DIRECT, allocators.back().Get()));
+        auto* list = lists.back().Get();
+        linear.pResource = uploads.back().Get();
+        method<frame_abi::Copy>(list, slot_copy_texture)(list, &image, 0, 0, 0, &linear, nullptr, 0);
+        compute_fixture::transition(list, texture.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                                    D3D12_RESOURCE_STATE_COPY_SOURCE);
+        check(list->Close(), "close batch list");
+        ID3D12CommandList* one[]{list};
+        direct.queue->ExecuteCommandLists(1, one);
+        direct.signal();
+    }
+    direct.finish("writing the texture under the buffer");
+
+    char message[200];
+    for (UINT y = 0; y < height; ++y)
+        for (UINT x = 0; x < width; ++x) {
+            const size_t word = home[size_t(y) * width + x];
+            if (guest[word] != written(batches, x, y)) {
+                std::snprintf(message, sizeof(message), "texel (%u, %u) at guest word %zu: expected %#x, found %#x",
+                              x, y, word, written(batches, x, y), guest[word]);
+                throw std::runtime_error(message);
+            }
+        }
+    for (size_t word = 0; word < words; ++word)
+        if (!texel[word] && guest[word] != initial(word)) {
+            std::snprintf(message, sizeof(message), "padding at guest word %zu changed from %#x to %#x", word,
+                          initial(word), guest[word]);
+            throw std::runtime_error(message);
+        }
+    for (size_t at = texture_bytes; at < memory_bytes; ++at)
+        if (memory.base[at] != 0xa5) {
+            std::snprintf(message, sizeof(message), "title memory %zu bytes past the texture start changed", at);
+            throw std::runtime_error(message);
+        }
+
+    // The title now writes the texels itself; the next read must see them.
+    auto stored = [](UINT x, UINT y) { return 0x20000000u | y << 8 | x; };
+    for (UINT y = 0; y < height; ++y)
+        for (UINT x = 0; x < width; ++x) guest[home[size_t(y) * width + x]] = stored(x, y);
+    const auto after = read_texels("reading the texture after a CPU write");
+    for (UINT y = 0; y < height; ++y)
+        for (UINT x = 0; x < width; ++x)
+            if (after[size_t(y) * width + x] != stored(x, y)) {
+                std::snprintf(message, sizeof(message),
+                              "texel (%u, %u) reads %#x after the title stored %#x over the published texture", x, y,
+                              after[size_t(y) * width + x], stored(x, y));
+                throw std::runtime_error(message);
+            }
+}
+
 // CopyMemoryToMemoryX reads a guest texture back into title memory, as linear
 // rows at the copyable footprint's pitch.
 void texture_readback(ID3D12Device* device) {
@@ -6395,6 +6539,7 @@ constexpr Scenario scenarios[] = {
     {L"texture-readback", texture_readback},
     {L"texture-publication", texture_publication},
     {L"texture-publication-copy-queue", texture_publication_copy_queue},
+    {L"texture-publication-import", texture_publication_import},
     {L"placed-depth-uav", placed_depth_uav},
     {L"xg-texture", xg_texture},
     {L"ray-tracing-builder", ray_tracing_builder},
@@ -6505,7 +6650,7 @@ const wchar_t* const selftest_scenarios[] = {L"labels", L"queue-page-mappings", 
                                              L"skipped-command",   L"copy-memory",      L"empty-address-views", L"direct-copy-wait", L"shared-texture", L"shared-view",
                                              L"indirect-dispatch", L"gpu-indirect-dispatch", L"gpu-indirect-order",
                                              L"branch-chain", L"mesh-signature", L"mesh-signature-none",
-                                             L"dispatch-wait", L"texture-readback", L"texture-publication", L"texture-publication-copy-queue",
+                                             L"dispatch-wait", L"texture-readback", L"texture-publication", L"texture-publication-copy-queue", L"texture-publication-import",
                                              L"placed-depth-uav", L"xg-texture",
                                              L"ray-tracing-builder", L"ray-tracing-guest-memory", L"ray-tracing-packed-update", L"ray-tracing-index-range",
                                              L"ray-tracing-rehydrate", L"ray-tracing-refused-structure", L"ray-tracing-reserved-scratch",

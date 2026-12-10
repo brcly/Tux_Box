@@ -591,6 +591,38 @@ fn a_note_by_a_known_writer_checks_every_texture_over_the_memory() {
     assert!(tally.units(Step::Upload).0 >= 2, "both layouts upload");
 }
 
+#[test]
+#[cfg_attr(miri, ignore = "calls CreateDXGIFactory1, which Miri cannot emulate")]
+fn a_texture_published_on_its_queue_keeps_its_record_and_tells_the_images_over_it() {
+    use super::super::super::queue_copies::into_title::published_on_queue;
+    let Some(mut watched) = Watched::new(&chain(), 3) else { return };
+    let first = watched.0.textures[0].clone();
+    let images = Arc::new(Images::default());
+    let alias =
+        Texture::new(&watched.0.device, &images, first.address, &desc(512, DXGI_FORMAT_BC1_UNORM, 0x105, 1), None)
+            .unwrap();
+    watched.0.textures.push(alias.clone());
+    watched.settle();
+    assert_eq!(watched.0.refresh().counted(Count::Unwritten).0, 4);
+    assert!(lock(&first.contents).previous.iter().all(Option::is_some));
+    // The GPU's stores reach no watch. The image over the same memory is
+    // told; the published one holds what its memory will, so it stays.
+    published_on_queue(std::slice::from_ref(&first));
+    assert!(lock(&first.contents).previous.iter().all(Option::is_none), "its digests describe old bytes");
+    let tally = watched.0.refresh();
+    assert_eq!(tally.counted(Count::Noted).0, 0, "the texture itself keeps its record");
+    assert_eq!(tally.counted(Count::Written).0, 1, "the other layout over its pages");
+    assert_eq!(tally.counted(Count::Unwritten).0, 3);
+    watched.0.refresh();
+    // Two of one batch over the same pages: the later one's bytes win where
+    // they meet, so neither image is sure to hold its memory.
+    let pair = [first, alias];
+    published_on_queue(&pair);
+    let tally = watched.0.refresh();
+    assert_eq!(tally.counted(Count::Noted).0, 2);
+    assert_eq!(tally.counted(Count::Unwritten).0, 2);
+}
+
 type VirtualAllocFn = unsafe extern "system" fn(*mut core::ffi::c_void, usize, u32, u64, u32) -> *mut core::ffi::c_void;
 type AllocateFn = unsafe extern "system" fn(u64, *mut usize, *mut u64) -> i32;
 type MapFn = unsafe extern "system" fn(*mut core::ffi::c_void, usize, *const u64) -> *mut core::ffi::c_void;

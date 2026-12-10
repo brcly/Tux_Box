@@ -25,7 +25,7 @@ pub(super) fn ensure_secondary_alias_veh() {
     });
 }
 
-fn page_allows_access(page: usize, write: bool) -> bool {
+pub(super) fn page_allows_access(page: usize, write: bool) -> bool {
     let mut info = MEMORY_BASIC_INFORMATION::default();
     // SAFETY: `VirtualQuery` writes at most `size_of::<MEMORY_BASIC_INFORMATION>()` bytes into local `info`.
     let got = unsafe { VirtualQuery(page as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };

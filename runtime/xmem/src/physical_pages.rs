@@ -23,9 +23,11 @@ mod backing;
 mod classes;
 mod copy_mappings;
 mod cpu_guard;
+mod kernel_io;
 mod private_alias_veh;
 mod private_views;
 mod reservations;
+mod vram_guard;
 pub(super) use allocation::{mapped_tag, physical_bounds};
 pub(super) use reservations::record_allocation;
 
@@ -120,6 +122,7 @@ impl Pool {
             self.forget_view(old, at);
         }
         self.views_of.entry(token).or_default().push(at);
+        vram_guard::view_added(token);
     }
 
     /// Records that `at` shows nothing, and returns what it showed.
@@ -130,6 +133,7 @@ impl Pool {
     }
 
     fn forget_view(&mut self, token: u64, at: usize) {
+        vram_guard::view_removed(token, at);
         if let Some(views) = self.views_of.get_mut(&token) {
             views.retain(|&view| view != at);
             if views.is_empty() {
@@ -695,6 +699,22 @@ pub unsafe extern "system" fn write_pages(
     }
     // SAFETY: the caller supplies `count` entries.
     let tokens = unsafe { slice::from_raw_parts(tokens, count) };
+    // A page whose bytes live in a GPU copy takes them back first, and its
+    // copy is not refreshed until the write has landed.
+    let written = &tokens[offset / PAGE..(offset + len).div_ceil(PAGE)];
+    vram_guard::kernel_write(written, true);
+    vram_guard::kernel_access(written.to_vec(), false);
+    // SAFETY: the caller's contract (`# Safety`), and `tokens` covers the range (checked above).
+    let result = unsafe { write_pages_locked(tokens, offset, data, len) };
+    vram_guard::kernel_write(written, false);
+    result
+}
+
+/// `write_pages` once any copy of the pages has come back.
+///
+/// # Safety
+/// As `write_pages`, with `tokens` covering `offset..offset + len`.
+unsafe fn write_pages_locked(tokens: &[u64], offset: usize, data: *const u8, len: usize) -> i32 {
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     let (mut index, mut within, mut done) = (offset / PAGE, offset % PAGE, 0usize);
     while done < len {
@@ -871,6 +891,7 @@ pub unsafe extern "system" fn free(count: usize, tokens: *const u64) -> i32 {
     }
     let mut optimal = 0;
     for token in tokens {
+        vram_guard::token_freed(*token);
         if pool.pages.remove(token).is_some_and(|p| p.optimal) {
             optimal += PAGE;
         }

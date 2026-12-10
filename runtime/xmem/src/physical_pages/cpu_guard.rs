@@ -8,7 +8,7 @@
 //! stale bytes shows up instead of passing silently. The touch still sees the
 //! old bytes: a fault handler cannot wait for the GPU.
 use super::{PAGE, POOL, Pool};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, Once};
 use windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
@@ -21,6 +21,10 @@ pub(super) struct Guards {
     views: HashMap<usize, u64>,
     /// Token -> its guarded views and their earlier protection.
     tokens: HashMap<u64, Vec<(usize, PAGE_PROTECTION_FLAGS)>>,
+    /// Every view guarded at some time. A touch lifts the guard on all its
+    /// token's views at once, so another thread's fault on one of them can
+    /// reach the handler after that and must run again.
+    known: HashSet<usize>,
 }
 
 static GUARDS: Mutex<Option<Guards>> = Mutex::new(None);
@@ -56,6 +60,7 @@ pub(super) fn guard(
             if let Some(old) = protect(view) {
                 list.push((view, old));
                 guards.views.insert(view, token);
+                guards.known.insert(view);
             }
         }
         if !list.is_empty() {
@@ -139,7 +144,15 @@ unsafe extern "system" fn fault(info: *mut EXCEPTION_POINTERS) -> i32 {
     let address = record.ExceptionInformation[1];
     let mut guards = GUARDS.lock().unwrap_or_else(|e| e.into_inner());
     let Some(guards) = guards.as_mut() else { return CONTINUE_SEARCH };
-    let Some(token) = touched(guards, address) else { return CONTINUE_SEARCH };
+    let Some(token) = touched(guards, address) else {
+        // Another thread's touch may have lifted this view's guard after
+        // this fault was raised; then the access can simply run again.
+        let write = record.ExceptionInformation[0] == 1;
+        let lifted = record.ExceptionInformation[0] <= 1
+            && guards.known.contains(&(address & !(PAGE - 1)))
+            && super::private_alias_veh::page_allows_access(address, write);
+        return if lifted { CONTINUE_EXECUTION } else { CONTINUE_SEARCH };
+    };
     lift(guards, token, restore);
     COUNTS[2].fetch_add(1, Ordering::Relaxed);
     COUNTS[3].store(address as u64, Ordering::Relaxed);

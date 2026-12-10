@@ -4,6 +4,7 @@ use super::super::*;
 use super::{Pages, hardware_device};
 use crate::device::heap::backing::{Exports, NATIVE_WRITES, TEST_EXPORTS};
 use crate::device::placement::publication::QueueAccess;
+use crate::device::placement::queue_copies::into_title;
 use crate::device::placement::upload::Transfer;
 use crate::device::placement::{Images, tracking};
 use std::sync::atomic::AtomicI32;
@@ -417,7 +418,7 @@ fn the_fence_follows_skipped_and_stored_publications_in_order() {
             rig.queue.ExecuteCommandLists(&[Some(readback.list.clone())]);
             rig.queue.Signal(&ready, tick).unwrap();
         }
-        worker.enqueue(Some(readback), None, &ready, tick).unwrap();
+        worker.enqueue((Some(readback), None, None), &ready, tick).unwrap();
         unsafe { title.SetEventOnCompletion(tick, HANDLE::default()).unwrap() };
         assert_eq!(rig.title(&texture)[at..at + 8], expected[..], "publication {tick}");
         assert_eq!(failed.load(std::sync::atomic::Ordering::Acquire), 0);
@@ -533,7 +534,7 @@ fn publications_in_flight_share_one_buffer() {
                 rig.queue.ExecuteCommandLists(&[Some(readback.list.clone())]);
                 rig.queue.Signal(&reader, tick).unwrap();
             }
-            worker.enqueue(Some(readback), None, &reader, tick).unwrap();
+            worker.enqueue((Some(readback), None, None), &reader, tick).unwrap();
             unsafe { rig.queue.Wait(&worker.published, tick).unwrap() };
         }
         buffers.sort_unstable();
@@ -593,4 +594,112 @@ fn a_shared_buffer_holds_the_batch_that_is_published() {
         unsafe { published.Signal(tick).unwrap() };
     }
     assert_eq!(rig.spares.live.sizes().len(), 1);
+}
+
+/// A host buffer over the rig's title memory from `texture`'s first 64 KiB
+/// page to `end`, as an import gives one.
+fn title_buffer(rig: &Rig, texture: &Texture, end: u64) -> into_title::Target {
+    let host: ID3D12Device3 = rig.device.cast().unwrap();
+    let heap: ID3D12Heap = unsafe { host.OpenExistingHeapFromAddress(rig.pages.0.cast()) }.unwrap();
+    let base = texture.address & !0xffff;
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: end - base,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER,
+        ..Default::default()
+    };
+    let mut buffer: Option<ID3D12Resource> = None;
+    let offset = base - rig.pages.0.addr() as u64;
+    unsafe { rig.device.CreatePlacedResource(&heap, offset, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer) }
+        .unwrap();
+    into_title::Target { buffer: buffer.unwrap(), base, end }
+}
+
+/// A texture the GPU wrote goes to title memory on its own queue, through a
+/// host buffer over that memory, with no CPU retile or store. Title memory
+/// then holds what the CPU publication leaves there, padding and holes too,
+/// and each mip's digest is that of those bytes, as after the CPU's store: a
+/// check of title memory nothing else wrote finds no change to upload.
+#[test]
+#[cfg_attr(miri, ignore = "calls CreateDXGIFactory1, which Miri cannot emulate")]
+fn a_publication_on_the_queue_leaves_title_memory_as_the_cpu_one_does() {
+    use crate::device::placement::queue_copies::QueueScratch;
+    let Some(mut rig) = Rig::new(false) else { return };
+    assert_eq!(rig.pages.0.addr() % 65536, 0, "the rig's title memory starts its allocation");
+    let scratch = QueueScratch::default();
+    let readbacks = Arc::<into_title::Readbacks>::default();
+    for desc in [whole(), holed(), volume(), desc(512, 256, 1, 10)] {
+        let texture = rig.texture(&desc);
+        rig.title_writes(&texture, 20);
+        rig.upload(&texture);
+        let fill = rig.images_to_copy(&texture);
+        rig.tick += 1;
+        unsafe {
+            rig.queue.ExecuteCommandLists(&[Some(fill[0].clone())]);
+            rig.queue.Signal(&rig.fence, rig.tick).unwrap();
+            rig.fence.SetEventOnCompletion(rig.tick, HANDLE::default()).unwrap();
+        }
+        let before = rig.title(&texture).to_vec();
+        rig.publish(&texture, false);
+        let expected = rig.title(&texture).to_vec();
+        assert_ne!(expected, before, "the GPU wrote the image");
+        rig.title(&texture).copy_from_slice(&before);
+
+        let end = (texture.address + texture.size).next_multiple_of(65536);
+        let textures = [texture.clone()];
+        // A buffer that stops short of the texture cannot take it, and a copy
+        // queue cannot run the kernel: the CPU publishes those.
+        let short = title_buffer(&rig, &texture, end - 65536);
+        let none =
+            into_title::record(&rig.device, D3D12_COMMAND_LIST_TYPE_DIRECT, &scratch, &readbacks, &textures, |_| {
+                Some(short.clone())
+            });
+        assert!(none.unwrap().is_none());
+        let target = title_buffer(&rig, &texture, end);
+        let copy_queue =
+            into_title::record(&rig.device, D3D12_COMMAND_LIST_TYPE_COPY, &scratch, &readbacks, &textures, |_| {
+                Some(target.clone())
+            });
+        assert!(copy_queue.unwrap().is_none());
+
+        let mut published =
+            into_title::record(&rig.device, D3D12_COMMAND_LIST_TYPE_DIRECT, &scratch, &readbacks, &textures, |_| {
+                Some(target.clone())
+            })
+            .unwrap()
+            .expect("recorded on the queue");
+        // As `into_title::publish` does once it is recorded.
+        into_title::published_on_queue(&textures);
+        rig.tick += 1;
+        unsafe {
+            rig.queue.ExecuteCommandLists(&[Some(published.list.clone())]);
+            rig.queue.Signal(&rig.fence, rig.tick).unwrap();
+            rig.fence.SetEventOnCompletion(rig.tick, HANDLE::default()).unwrap();
+        }
+        assert!(
+            rig.title(&texture) == &expected[..],
+            "{}x{}x{} with {} mips",
+            desc.Width,
+            desc.Height,
+            desc.DepthOrArraySize,
+            desc.MipLevels
+        );
+        published.baseline.take().expect("a baseline to digest").complete().unwrap();
+        let contents = lock(&texture.contents);
+        for (level, mip) in texture.mips.iter().enumerate() {
+            let bytes = &rig.title(&texture)[mip.source.start as usize..mip.source.end as usize];
+            assert_eq!(
+                contents.previous[level],
+                Some(Digest::of(bytes)),
+                "mip {level} of {}x{}",
+                desc.Width,
+                desc.Height
+            );
+        }
+    }
 }
