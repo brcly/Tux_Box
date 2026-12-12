@@ -14,6 +14,7 @@
 //! work behind it starts when a later signal opens it, and every later signal
 //! follows the binding: a queue's through the wait above, the CPU's
 //! (`cpu_signal`) by waiting for the binding first.
+use crate::diagnostics::queue_ops::{self, Op};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -39,6 +40,8 @@ struct Binder {
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
     value: u64,
+    /// The line that queued the newest binding (`queue_ops`).
+    site: &'static std::panic::Location<'static>,
 }
 
 #[derive(Default)]
@@ -172,8 +175,11 @@ impl State {
             && self.tracks[&key(queue)].seen < binder.value
         {
             if completed(&binder.fence) < binder.value {
+                let asked = queue_ops::clock();
                 // SAFETY: the queue and the binder's fence are live, and the wait takes a value.
                 unsafe { queue.Wait(&binder.fence, binder.value)? };
+                let now = Instant::now();
+                queue_ops::count(Op::BindingWait, std::panic::Location::caller(), asked, asked.unwrap_or(now), now);
             }
             let value = binder.value;
             self.tracks.get_mut(&key(queue)).expect("tracked above").seen = value;
@@ -199,27 +205,35 @@ impl State {
 }
 
 /// Runs `op`, which queues work on `queue`, after the newest binding.
+#[track_caller]
 pub(crate) fn execute<R>(queue: &ID3D12CommandQueue, op: impl FnOnce() -> R) -> Result<R> {
+    let (site, asked) = (std::panic::Location::caller(), queue_ops::clock());
     let mut state = state();
+    let locked = Instant::now();
     let track = state.get_or_insert_default().after_binds(queue)?;
     let result = op();
     track.last += 1;
     // SAFETY: the queue and the track's fence are live, and the call takes a value.
     unsafe { queue.Signal(&track.fence, track.last)? };
+    queue_ops::count(Op::Execute, site, asked, locked, Instant::now());
     Ok(result)
 }
 
 /// Runs `op`, which queues a signal of `fence` to `value` on `queue`.
+#[track_caller]
 pub(crate) fn signal(
     queue: &ID3D12CommandQueue,
     fence: &ID3D12Fence,
     value: u64,
     op: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
+    let (site, asked) = (std::panic::Location::caller(), queue_ops::clock());
     let mut guard = state();
+    let locked = Instant::now();
     let state = guard.get_or_insert_default();
     state.after_binds(queue)?;
     op()?;
+    queue_ops::count(Op::Signal, site, asked, locked, Instant::now());
     state.note(fence);
     state.graph.signal(key(queue), key(fence), value);
     state.graph.passed(key(fence), completed(fence));
@@ -227,22 +241,27 @@ pub(crate) fn signal(
 }
 
 /// Queues a signal of `fence` to `value` on `queue`.
+#[track_caller]
 pub(crate) fn queue_signal(queue: &ID3D12CommandQueue, fence: &ID3D12Fence, value: u64) -> Result<()> {
     // SAFETY: the queue and fence are live, and the call takes a value.
     signal(queue, fence, value, || unsafe { queue.Signal(fence, value) })
 }
 
 /// Runs `op`, which queues a wait for `fence` to reach `value` on `queue`.
+#[track_caller]
 pub(crate) fn wait(
     queue: &ID3D12CommandQueue,
     fence: &ID3D12Fence,
     value: u64,
     op: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
+    let (site, asked) = (std::panic::Location::caller(), queue_ops::clock());
     let mut guard = state();
+    let locked = Instant::now();
     let state = guard.get_or_insert_default();
     let before = state.after_binds(queue)?.last;
     op()?;
+    queue_ops::count(Op::Wait, site, asked, locked, Instant::now());
     if completed(fence) < value {
         state.note(fence);
         state.graph.wait(key(queue), key(fence), value, before);
@@ -251,29 +270,39 @@ pub(crate) fn wait(
 }
 
 /// Queues a wait for `fence` to reach `value` on `queue`.
+#[track_caller]
 pub(crate) fn queue_wait(queue: &ID3D12CommandQueue, fence: &ID3D12Fence, value: u64) -> Result<()> {
     // SAFETY: the queue and fence are live, and the call takes a value.
     wait(queue, fence, value, || unsafe { queue.Wait(fence, value) })
 }
 
 /// Runs `op`, which signals a fence from the CPU, once no binding is running.
+#[track_caller]
 pub(crate) fn cpu_signal(op: impl FnOnce() -> Result<()>) -> Result<()> {
+    let (site, asked) = (std::panic::Location::caller(), queue_ops::clock());
     loop {
-        let running: Vec<(ID3D12Fence, u64)> = {
+        let running: Vec<(ID3D12Fence, u64, &'static std::panic::Location<'static>)> = {
             let state = state();
             let running: Vec<_> = state
                 .iter()
                 .flat_map(|state| state.binders.values())
                 .filter(|binder| completed(&binder.fence) < binder.value)
-                .map(|binder| (binder.fence.clone(), binder.value))
+                .map(|binder| (binder.fence.clone(), binder.value, binder.site))
                 .collect();
             if running.is_empty() {
-                return op();
+                let locked = Instant::now();
+                let result = op();
+                queue_ops::count(Op::CpuSignal, site, asked, locked, Instant::now());
+                return result;
             }
             running
         };
-        for (fence, value) in running {
+        for (fence, value, bound_at) in running {
+            let held = queue_ops::clock();
             crate::diagnostics::WorkerFenceWait::new().wait("tile binding", &fence, value)?;
+            let now = Instant::now();
+            // The wait is charged to the line that queued the binding.
+            queue_ops::count(Op::SignalHeld, bound_at, held, held.unwrap_or(now), now);
         }
     }
 }
@@ -281,6 +310,7 @@ pub(crate) fn cpu_signal(op: impl FnOnce() -> Result<()>) -> Result<()> {
 /// Runs `op`, which queues tile bindings on the queue it is given, once the
 /// work queued so far on `device` has run, as far as it can without later
 /// submissions. Returns the fence value the bindings reach.
+#[track_caller]
 pub(crate) fn bind(
     device: &ID3D12Device,
     op: impl FnOnce(&ID3D12CommandQueue) -> Result<()>,
@@ -290,6 +320,7 @@ pub(crate) fn bind(
 
 /// As `bind`, and after all of `queue`'s work so far. `None`, without
 /// running `op`, while that queue is held at a gate.
+#[track_caller]
 pub(crate) fn bind_after(
     device: &ID3D12Device,
     queue: &ID3D12CommandQueue,
@@ -298,12 +329,15 @@ pub(crate) fn bind_after(
     ordered_bind(device, Some(queue), op)
 }
 
+#[track_caller]
 fn ordered_bind(
     device: &ID3D12Device,
     after: Option<&ID3D12CommandQueue>,
     op: impl FnOnce(&ID3D12CommandQueue) -> Result<()>,
 ) -> Result<Option<(ID3D12Fence, u64)>> {
+    let (site, asked) = (std::panic::Location::caller(), queue_ops::clock());
     let mut guard = state();
+    let locked = Instant::now();
     let state = guard.get_or_insert_default();
     state.settle();
     if after.is_some_and(|queue| state.graph.gate(key(queue)).is_some()) {
@@ -316,7 +350,7 @@ fn ordered_bind(
         let queue = unsafe { device.CreateCommandQueue(&desc)? };
         // SAFETY: the device is live, and the call takes values only.
         let fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? };
-        entry.insert(Binder { queue, fence, value: 0 });
+        entry.insert(Binder { queue, fence, value: 0, site });
     }
     let binder = &state.binders[&at];
     let mut waits = Vec::new();
@@ -331,6 +365,8 @@ fn ordered_bind(
     let bound = op(&binder.queue);
     let binder = state.binders.get_mut(&at).expect("made above");
     binder.value += 1;
+    binder.site = site;
+    queue_ops::count(Op::Bind, site, asked, locked, Instant::now());
     let (fence, value) = (binder.fence.clone(), binder.value);
     // SAFETY: the binder's queue and fence are live, and the call takes a value.
     unsafe { binder.queue.Signal(&fence, value)? };
