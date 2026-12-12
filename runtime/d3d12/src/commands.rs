@@ -616,7 +616,7 @@ unsafe extern "system" fn execute_indirect(
         barriers::order_indirect_reads(&mut state);
     }
     if signature.state.kind == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH {
-        state.compute_dispatch(list, execute);
+        state.compute_dispatch(list, 0, execute);
     } else {
         let rasterizes = max_count != 0 && signature.state.kind != D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS;
         state.draw(list, rasterizes, execute);

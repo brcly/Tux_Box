@@ -7,6 +7,9 @@
 //! GPU passes that fence, the batches are read and added to a per-pipeline
 //! table. Every 10 s the top 20 pipelines by GPU time are logged:
 //!   `gpu pso <label> calls=<n> total_us=<t> mean_us=<m>`
+//! followed, for a pipeline whose dispatches had a known size, by
+//!   ` groups_mean=<g> groups_max=<g> sized=<n>`
+//! (thread groups per dispatch over the `sized` calls whose grid was known).
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
@@ -25,9 +28,20 @@ pub(crate) fn enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var("TUXBOX_GPU_TIMING").as_deref() == Ok("1"))
 }
 
+/// One pipeline's calls in a window.
+#[derive(Default, Debug)]
+pub(crate) struct Entry {
+    calls: u64,
+    ticks: u64,
+    /// Calls whose thread-group count was known, and their groups.
+    sized: u64,
+    groups: u64,
+    groups_max: u64,
+}
+
 #[derive(Default)]
 pub(crate) struct Totals {
-    by_label: HashMap<Arc<str>, (u64, u64)>, // (calls, ticks)
+    by_label: HashMap<Arc<str>, Entry>,
     window_ticks: u64,
     window_start: Option<Instant>,
     frequency: u64,
@@ -43,6 +57,8 @@ pub(crate) struct ListTimer {
     heap: ID3D12QueryHeap,
     readback: ID3D12Resource,
     labels: Vec<Arc<str>>,
+    /// Thread groups of each timed call, zero when not known.
+    groups: Vec<u64>,
 }
 
 impl ListTimer {
@@ -89,20 +105,24 @@ impl ListTimer {
             &properties,
             crate::device::charges::Category::Diagnostics,
         );
-        Ok(Self { heap: heap.ok_or(E_POINTER)?, readback, labels: Vec::new() })
+        Ok(Self { heap: heap.ok_or(E_POINTER)?, readback, labels: Vec::new(), groups: Vec::new() })
     }
 
-    /// Open a timed call; returns its pair index, or `None` once the heap is full.
+    /// Open a timed call of `groups` thread groups (zero when not known);
+    /// returns its pair index, or `None` once the heap is full.
     pub(crate) fn begin(
         &mut self,
         host: &ID3D12GraphicsCommandList,
         label: Option<&Arc<str>>,
         pipeline: usize,
+        groups: u64,
     ) -> Option<u32> {
         let index = u32::try_from(self.labels.len()).ok().filter(|&i| i < PAIRS)?;
         self.labels.try_reserve(1).ok()?;
+        self.groups.try_reserve(1).ok()?;
         let name = label.cloned().unwrap_or_else(|| Arc::from(format!("pipeline {pipeline:#x}")));
         self.labels.push(name);
+        self.groups.push(groups);
         // SAFETY: `host` is open and `index * 2` is inside the heap (`index < PAIRS`).
         unsafe { host.EndQuery(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, index * 2) };
         Some(index)
@@ -128,6 +148,7 @@ impl ListTimer {
             _heap: self.heap.clone(),
             readback: self.readback.clone(),
             labels: self.labels.clone(),
+            groups: self.groups.clone(),
             frequency,
         })
     }
@@ -138,6 +159,7 @@ pub(crate) struct Batch {
     _heap: ID3D12QueryHeap,
     readback: ID3D12Resource,
     labels: Vec<Arc<str>>,
+    groups: Vec<u64>,
     frequency: u64,
 }
 
@@ -156,7 +178,7 @@ impl Batch {
         // SAFETY: `readback` holds `PAIRS * 16` bytes and `labels.len() <= PAIRS`.
         let stamps = unsafe { core::slice::from_raw_parts(data.cast::<u64>(), self.labels.len() * 2) };
         let mut totals = totals().lock().unwrap_or_else(|e| e.into_inner());
-        accumulate(&mut totals, &self.labels, stamps, self.frequency);
+        accumulate(&mut totals, &self.labels, &self.groups, stamps, self.frequency);
         // SAFETY: the buffer was mapped above and nothing written is kept.
         unsafe { self.readback.Unmap(0, Some(&D3D12_RANGE::default())) };
         report(&mut totals, Instant::now());
@@ -216,13 +238,18 @@ pub(crate) fn reap() {
     }
 }
 
-fn accumulate(totals: &mut Totals, labels: &[Arc<str>], stamps: &[u64], frequency: u64) {
+fn accumulate(totals: &mut Totals, labels: &[Arc<str>], groups: &[u64], stamps: &[u64], frequency: u64) {
     totals.frequency = frequency;
-    for (label, pair) in labels.iter().zip(stamps.chunks_exact(2)) {
+    for ((label, &groups), pair) in labels.iter().zip(groups).zip(stamps.chunks_exact(2)) {
         let ticks = pair[1].saturating_sub(pair[0]);
         let entry = totals.by_label.entry(label.clone()).or_default();
-        entry.0 += 1;
-        entry.1 += ticks;
+        entry.calls += 1;
+        entry.ticks += ticks;
+        if groups != 0 {
+            entry.sized += 1;
+            entry.groups += groups;
+            entry.groups_max = entry.groups_max.max(groups);
+        }
         totals.window_ticks += ticks;
     }
 }
@@ -237,13 +264,18 @@ fn format_window(totals: &Totals, seconds: f64) -> Vec<String> {
         totals.by_label.len()
     ));
     let mut ranked: Vec<_> = totals.by_label.iter().collect();
-    ranked.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.1.1));
-    for (label, &(calls, ticks)) in ranked.into_iter().take(TOP) {
-        lines.push(format!(
-            "gpu pso {label} calls={calls} total_us={} mean_us={}",
-            us(ticks),
-            us(ticks) / calls.max(1)
-        ));
+    ranked.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.1.ticks));
+    for (label, entry) in ranked.into_iter().take(TOP) {
+        let mut line = format!(
+            "gpu pso {label} calls={} total_us={} mean_us={}",
+            entry.calls,
+            us(entry.ticks),
+            us(entry.ticks) / entry.calls.max(1)
+        );
+        if let Some(mean) = entry.groups.checked_div(entry.sized) {
+            line += &format!(" groups_mean={mean} groups_max={} sized={}", entry.groups_max, entry.sized);
+        }
+        lines.push(line);
     }
     lines
 }

@@ -601,8 +601,9 @@ impl Recording {
         true
     }
 
-    /// `TUXBOX_GPU_TIMING`: open a timed call on the active native list.
-    pub(super) fn timer_begin(&mut self) -> Option<u32> {
+    /// `TUXBOX_GPU_TIMING`: open a timed call of `groups` thread groups
+    /// (zero when not known) on the active native list.
+    pub(super) fn timer_begin(&mut self, groups: u64) -> Option<u32> {
         if !crate::gpu_timing::enabled() || self.error.is_err() {
             return None;
         }
@@ -618,7 +619,7 @@ impl Recording {
             None => 0,
         };
         let label = self.bindings.trace_name.as_ref();
-        self.gpu_timer.as_mut()?.begin(&self.active.native, label, pipeline)
+        self.gpu_timer.as_mut()?.begin(&self.active.native, label, pipeline, groups)
     }
 
     pub(super) fn timer_end(&self, index: Option<u32>) {
@@ -627,8 +628,15 @@ impl Recording {
         }
     }
 
-    pub(super) fn compute_dispatch(&mut self, list: &List, dispatch: impl FnOnce(&ID3D12GraphicsCommandList)) {
-        let timed = self.timer_begin();
+    /// `groups`: the dispatch's thread groups, for GPU timing; zero when not
+    /// known (an indirect dispatch).
+    pub(super) fn compute_dispatch(
+        &mut self,
+        list: &List,
+        groups: u64,
+        dispatch: impl FnOnce(&ID3D12GraphicsCommandList),
+    ) {
+        let timed = self.timer_begin(groups);
         // The split path binds its own specialized pipeline inside the dispatch.
         let variant = if self.bindings.split_root.is_none() { self.static_view_pipeline() } else { Ok(None) };
         match variant {
@@ -813,7 +821,7 @@ impl Recording {
         if self.bindings.skip_draws {
             return;
         }
-        let timed = self.timer_begin();
+        let timed = self.timer_begin(0);
         self.draw_untimed(list, rasterizes, draw);
         self.timer_end(timed);
     }

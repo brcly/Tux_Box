@@ -83,7 +83,7 @@ pub(super) unsafe extern "system" fn dispatch(list: &List, desc: *const D3D12_DI
             desc.Width, desc.Height, desc.Depth, desc.RayGenerationShaderRecord.StartAddress
         ))
     });
-    let timed = state.timer_begin();
+    let timed = state.timer_begin(0);
     crate::diagnostics::gpu_trace::around(
         &host,
         host.as_raw().addr(),
