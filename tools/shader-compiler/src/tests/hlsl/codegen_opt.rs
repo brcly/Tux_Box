@@ -103,7 +103,7 @@ fn const_fold_vector_shifts_and_bfe() {
     ];
     let hlsl = translate_compute(words).unwrap();
     assert!(hlsl.contains("(v0 << 2u)"), "{hlsl}");
-    assert!(hlsl.contains("v3 = select(tb_p, v0, v3);"), "{hlsl}");
+    assert!(hlsl.contains("v3 = v0;"), "{hlsl}");
     assert!(hlsl.contains("((v1 >> 10u) & 0x3ffu)"), "{hlsl}");
     assert!(hlsl.contains("asuint(asint((v1) << 22u) >> 25u)"), "{hlsl}");
 }
@@ -141,8 +141,8 @@ fn structured_buffer_stride_specialization() {
 #[test]
 fn compact_select_omits_redundant_uint_cast() {
     let body = "    if (exec_lo & 1u) v1 = asuint(1.0 * asfloat(v2));\n    if (exec_lo & 1u) v4 = v1;\n    if (exec_lo & 1u) v5 = (v1 + 1u);\n";
-    let out = exec_group::predicate(&exec_group::group(body));
-    assert!(out.contains("v1 = select(tb_p, asuint(1.0 * asfloat(v2)), v1);"), "{out}");
-    assert!(out.contains("v4 = select(tb_p, v1, v4);"), "{out}");
-    assert!(out.contains("v5 = select(tb_p, (uint)((v1 + 1u)), v5);"), "{out}");
+    let out = exec_group::predicate(body);
+    assert!(out.contains("v1 = select((exec_lo & 1u) != 0u, asuint(1.0 * asfloat(v2)), v1);"), "{out}");
+    assert!(out.contains("v4 = select((exec_lo & 1u) != 0u, v1, v4);"), "{out}");
+    assert!(out.contains("v5 = select((exec_lo & 1u) != 0u, (uint)((v1 + 1u)), v5);"), "{out}");
 }

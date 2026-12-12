@@ -184,7 +184,7 @@ fn hardware_parameter_table_places_split_half_elements() {
     assert_eq!(layout[2].component(0, false), Some((3, 0)));
     assert_eq!(layout[3], params::Param::Full(4));
     let hlsl = super::translate(&ex).map(|out| out.hlsl).unwrap();
-    for read in ["v16 = select(tb_p, asuint(i.i2.w), v16);", "v17 = select(tb_p, asuint(i.i4.x), v17);"] {
+    for read in ["v16 = asuint(i.i2.w);", "v17 = asuint(i.i4.x);"] {
         assert!(hlsl.contains(read), "{read}: {hlsl}");
     }
 }

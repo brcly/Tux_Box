@@ -277,7 +277,11 @@ fn a_swizzle_reads_lanes_that_stay_together() {
         "{}",
         translated.hlsl
     );
-    assert!(!translated.hlsl.contains("if ((exec_lo & tb_lane_bit)"), "{}", translated.hlsl);
+    // Only plain register writes may sit under a lane guard, never the wave read.
+    let guarded = translated.hlsl.split("[branch] if ((exec_lo & tb_lane_bit) != 0u) {").skip(1);
+    let guarded_wave =
+        guarded.map(|rest| rest.split_once("\n        }").map_or(rest, |(b, _)| b)).any(|b| b.contains("Wave"));
+    assert!(!guarded_wave, "{}", translated.hlsl);
     assert!(
         translated.hlsl.contains("++tb_guard < 65536u") || translated.hlsl.contains("== 65536u) break; tb_g"),
         "{}",

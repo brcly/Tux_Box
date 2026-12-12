@@ -764,8 +764,8 @@ fn partial_register_write_preserves_only_the_other_snapshot_word() {
     ex.isa_preamble = [0, 7, 3, 1];
     let shader = super::super::translate(&ex).unwrap();
     assert_eq!(shader.required_wave_size, Some(32));
-    assert!(shader.hlsl.contains("v4 = select(tb_p, (uint)(saved_exec0.x), v4);"), "{}", shader.hlsl);
-    assert!(shader.hlsl.contains("v5 = select(tb_p, s29, v5);"), "{}", shader.hlsl);
+    assert!(shader.hlsl.contains("v4 = saved_exec0.x;"), "{}", shader.hlsl);
+    assert!(shader.hlsl.contains("v5 = s29;"), "{}", shader.hlsl);
     assert!(!shader.hlsl.contains("saved_exec0.y;"));
 }
 
@@ -774,10 +774,10 @@ fn compute_register_writes_share_one_exec_region() {
     // v_add_nc_u32 v1, v0, v0; v_add_nc_u32 v2, v1, v1; s_endpgm
     let ex = compute_extract(&[0x4a02_0100, 0x4a04_0301, 0xbf81_0000]);
     let hlsl = super::super::translate(&ex).unwrap().hlsl;
-    assert_eq!(hlsl.matches("bool tb_p = (exec_lo & 1u) != 0u;").count(), 1, "{hlsl}");
+    assert_eq!(hlsl.matches("[branch] if ((exec_lo & 1u) != 0u) {").count(), 1, "{hlsl}");
     assert_eq!(hlsl.matches("if (exec_lo & 1u)").count(), 0, "{hlsl}");
-    assert!(hlsl.contains("        v1 = select(tb_p, "), "{hlsl}");
-    assert!(hlsl.contains("        v2 = select(tb_p, "), "{hlsl}");
+    assert!(hlsl.contains("        v1 = "), "{hlsl}");
+    assert!(hlsl.contains("        v2 = "), "{hlsl}");
 }
 
 #[test]
@@ -852,10 +852,10 @@ fn pixel_inputs_are_coalesced_and_predicated_while_dot_methods_stay_guarded() {
 
     let predicated = super::predicate(&grouped);
     let expected_predicated = concat!(
-        "    { bool tb_p = (exec_lo & 1u) != 0u;\n",
-        "        v36 = select(tb_p, asuint(i.i18.x), v36);\n",
-        "        v37 = select(tb_p, asuint(GetAttributeAtVertex(i.i14.y, 0u)), v37);\n",
-        "        v38 = select(tb_p, (uint)(i.i18), v38);\n",
+        "    [branch] if ((exec_lo & 1u) != 0u) {\n",
+        "        v36 = asuint(i.i18.x);\n",
+        "        v37 = asuint(GetAttributeAtVertex(i.i14.y, 0u));\n",
+        "        v38 = i.i18;\n",
         "    }\n",
         "    if (exec_lo & 1u) v39 = buf.i0.x;\n",
         "    if (exec_lo & 1u) v40 = i;\n",
@@ -875,11 +875,11 @@ fn predicate_handles_blocks_absorbed_temps_single_writes_and_keeps_div_mod() {
         "    }\n",
     );
     let expected_multi = concat!(
-        "    { bool tb_p = (exec_lo & tb_lane_bit) != 0u;\n",
+        "    [branch] if ((exec_lo & tb_lane_bit) != 0u) {\n",
         "        uint t0 = v1 + 1u;\n",
         "        // keep comment\n",
-        "        v2 = select(tb_p, (uint)(t0 ^ v3), v2);\n",
-        "        tb_s0 = select(tb_p, v2, tb_s0);\n",
+        "        v2 = t0 ^ v3;\n",
+        "        tb_s0 = v2;\n",
         "    }\n",
     );
     assert_eq!(super::predicate(multi_with_temp), expected_multi);

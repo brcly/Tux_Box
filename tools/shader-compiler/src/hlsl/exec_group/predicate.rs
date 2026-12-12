@@ -109,12 +109,12 @@ fn select_rhs(expr: &str) -> String {
     if is_uint_expr(expr) { expr.to_owned() } else { format!("(uint)({expr})") }
 }
 
-/// Turn guarded groups and lines of pure VGPR writes into non-branching `select()`s:
-/// `if (exec_lo & 1u) { v = e; ... }` becomes `{ bool tb_p = ...; v = select(tb_p, (uint)(e), v); ... }`.
+/// Turn guarded single pure VGPR writes into non-branching `select()`s, and guarded
+/// groups of them into one `[branch] if ((g) != 0u) { v = e; ... }`.
 ///
-/// Every write in a grouped region observes the same EXEC bit, so evaluating pure ALU
-/// expressions in every lane and keeping the prior value when inactive preserves program
-/// semantics while removing branch diamonds that dominate DXC and `dxil-spirv` CFG passes.
+/// A lone write evaluated in every lane, keeping the prior value when inactive, is
+/// cheaper than a branch diamond. A group keeps its branch: one `v_cndmask` per write
+/// cost more GPU time than the branch saved in DXC and `dxil-spirv`.
 /// Integer `/` and `%` stay guarded so inactive lanes never trigger zero-divisor UB.
 pub(in crate::hlsl) fn predicate(body: &str) -> String {
     if body.is_empty() {
@@ -186,15 +186,16 @@ pub(in crate::hlsl) fn predicate(body: &str) -> String {
                         }
                     }
                 } else {
-                    let _ = writeln!(out, "{indent}{{ bool tb_p = ({g}) != 0u;");
+                    // A select per write costs a v_cndmask each in every lane; a
+                    // uniform-EXEC branch skips the whole group for one test (run 553).
+                    let _ = writeln!(out, "{indent}[branch] if (({g}) != 0u) {{");
                     for item in &items {
                         match item {
                             InnerItem::Comment(c) | InnerItem::TempDecl(c) => {
                                 let _ = writeln!(out, "{c}");
                             }
                             InnerItem::Write { dest, expr } => {
-                                let _ =
-                                    writeln!(out, "{indent}    {dest} = select(tb_p, {}, {dest});", select_rhs(expr));
+                                let _ = writeln!(out, "{indent}    {dest} = {expr};");
                             }
                         }
                     }
