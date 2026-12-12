@@ -515,7 +515,7 @@ def _recorded_console_code(record):
     return False
 
 
-def _rebuild_graphics(record, target, work, index, xshader, dxc, dxv):
+def _rebuild_graphics(record, target, work, index, xshader, dxc, dxv, store=None):
     """Translate each stage of a graphics record again, with this translator.
 
     The record keeps the title's bytecode and the root the pipeline used, which
@@ -525,12 +525,15 @@ def _rebuild_graphics(record, target, work, index, xshader, dxc, dxv):
     differ from the launch's, and the replay then fills a cache entry nothing
     asks for. A stage that cannot be translated at all leaves the record unable
     to fill any entry, so it is dropped instead: returning False does that.
+    A stage whose HLSL the store already holds DXIL for skips DXC, as a launch
+    does; "reused" is returned when every stage did.
     """
     from . import runtime_shaders
 
     fields = _recipe_fields(record)
     rooted = set(fields.get("rooted", [""])[0].split())
     root = record / "root.bin"
+    compiled = False
     for declaration in fields.get("stage", []):
         parts = declaration.split()
         name, file = parts[0], parts[2]
@@ -553,14 +556,21 @@ def _rebuild_graphics(record, target, work, index, xshader, dxc, dxv):
             return False
         output = work / f"{index}-{name.lower()}.cso"
         output.unlink(missing_ok=True)
-        try:
-            data = runtime_shaders.compile_dxil(dxc, dxv, target_profile, hlsl, output, None, None,
-                                                runtime_shaders.STAGE_IDS[stage])
-        except (OSError, ValueError, subprocess.SubprocessError):
-            output.unlink(missing_ok=True)
-            return False
+        stage_id = runtime_shaders.STAGE_IDS[stage]
+        content = store.key_file(hlsl, target_profile) if store else None
+        data = (store.fetch(content, output, accept=lambda blob: runtime_shaders.portable_stage(blob) == stage_id)
+                if store else None)
+        if data is None:
+            try:
+                data = runtime_shaders.compile_dxil(dxc, dxv, target_profile, hlsl, output, None, None, stage_id)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                output.unlink(missing_ok=True)
+                return False
+            if store:
+                store.save(content, data)
+            compiled = True
         (target / file).write_bytes(data)
-    return True
+    return True if compiled else "reused"
 
 
 def _current_translations(directory, work, cache=None, jobs=1):
@@ -619,8 +629,8 @@ def _current_translations(directory, work, cache=None, jobs=1):
                     or _unpatched_stage(record)):
                 shutil.rmtree(target, ignore_errors=True)
                 return "dropped"
-            if _rebuild_graphics(record, target, work, index, *tools()):
-                return "rebuilt"
+            if built := _rebuild_graphics(record, target, work, index, *tools(), store):
+                return "reused" if built == "reused" else "rebuilt"
             # The runtime grafts more into a raster stage than a command line can
             # (a stencil variant, a linked pixel program, the screen rectangle's
             # geometry). This build recorded what it produced, so replay that: it

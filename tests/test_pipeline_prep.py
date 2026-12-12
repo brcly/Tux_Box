@@ -291,6 +291,59 @@ class RecordedTranslations(unittest.TestCase):
             self.assertTrue((directory / "gfx" / "vs.bin").read_bytes() == b"DXBV",
                             "the record itself keeps the title's bytecode")
 
+    def test_a_graphics_stage_reuses_the_dxil_stored_for_its_hlsl(self):
+        # Prep 561 rebuilt 12,505 graphics records through DXC (11 minutes)
+        # although the translator was unchanged: only compute looked in the store.
+        class Store:
+            def __init__(self):
+                self.saved = {}
+
+            @staticmethod
+            def key_file(hlsl, target):
+                return f"{target}:{hlsl.read_text(encoding='utf-8')}"
+
+            def fetch(self, key, output, *, accept=None):
+                data = self.saved.get(key)
+                if data is not None and (accept is None or accept(data)):
+                    output.write_bytes(data)
+                    return data
+                return None
+
+            def save(self, key, data):
+                self.saved[key] = data
+
+        store = Store()
+        compiled = []
+
+        def translate(command, **options):
+            stage = "vs" if "vs.bin" in command[1] else "ps"
+            Path(command[command.index("--hlsl-out") + 1]).write_text(f"{stage} main", encoding="utf-8")
+            Path(command[command.index("--profile-out") + 1]).write_text(f"{stage}_6_0", encoding="utf-8")
+            return SimpleNamespace(returncode=0)
+
+        def compile_dxil(dxc, dxv, target, hlsl, output, store, request, stage):
+            compiled.append(target)
+            output.write_bytes(f"dxil-{target}".encode("ascii"))
+            return output.read_bytes()
+
+        stages = {b"dxil-vs_6_0": 1, b"dxil-ps_6_0": 0}
+        for expected in ((1, 0, 0), (0, 1, 0)):
+            with self.subTest(expected=expected), TemporaryDirectory() as temp:
+                directory, work = Path(temp) / "records", Path(temp) / "work"
+                directory.mkdir()
+                self.graphics(directory)
+                compiled.clear()
+                with patch.object(prep.subprocess, "run", side_effect=translate), \
+                     patch("project_tuxbox.shader_prep.compiler_tools", return_value=("xshader", "dxc", "dxv")), \
+                     patch("project_tuxbox.runtime_shaders.compile_dxil", side_effect=compile_dxil), \
+                     patch("project_tuxbox.runtime_shaders.DxilStore.for_cache", return_value=store), \
+                     patch("project_tuxbox.runtime_shaders.portable_stage", side_effect=stages.get):
+                    staged, rebuilt, reused, kept, dropped = prep._current_translations(directory, work, Path(temp))
+                self.assertEqual((rebuilt, reused, dropped), expected)
+                self.assertEqual(compiled, ["vs_6_0", "ps_6_0"] if expected == (1, 0, 0) else [])
+                self.assertEqual((staged / "gfx" / "vs.bin").read_bytes(), b"dxil-vs_6_0")
+                self.assertEqual((staged / "gfx" / "ps.bin").read_bytes(), b"dxil-ps_6_0")
+
     def test_linked_mesh_rebuild_uses_the_current_pixel_signature(self):
         with TemporaryDirectory() as temp:
             work = Path(temp)
