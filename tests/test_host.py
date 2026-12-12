@@ -608,7 +608,9 @@ class NvidiaShaderCache(unittest.TestCase):
         configure_nvidia_shader_cache(sized, reports.append)
         self.assertEqual(sized["__GL_SHADER_DISK_CACHE_SIZE"], "1024")
         self.assertEqual(sized["__GL_SHADER_DISK_CACHE_SKIP_CLEANUP"], "1")
-        self.assertEqual(reports, ["NVIDIA shader cache: /games/nv (path set by the environment)"])
+        self.assertEqual(sized["__GL_SHADER_DISK_CACHE_APP_NAME"], "tuxbox1")
+        self.assertEqual(reports, ["NVIDIA shader cache: /games/nv (path set by the environment; "
+                                   "writing tuxbox1, also reading 0 earlier files)"])
         disabled = {"WINEPREFIX": "/unused", "__GL_SHADER_DISK_CACHE": "0"}
         configure_nvidia_shader_cache(disabled)
         self.assertEqual(list(disabled), ["WINEPREFIX", "__GL_SHADER_DISK_CACHE"])
@@ -661,7 +663,7 @@ class NvidiaShaderCache(unittest.TestCase):
             self.assertEqual({path: (path.stat().st_size, path.stat().st_mtime_ns) for path in cache.rglob("*.*")},
                              before)
             explicit = []
-            configure_nvidia_shader_cache({"__GL_SHADER_DISK_CACHE_PATH": str(cache)}, explicit.append)
+            configure_nvidia_shader_cache({"__GL_SHADER_DISK_CACHE_PATH": str(cache), **own}, explicit.append)
             self.assertEqual(explicit[1:], reports[1:])
 
     def test_a_launch_writes_a_file_with_room_and_reads_the_rest(self):
@@ -691,6 +693,24 @@ class NvidiaShaderCache(unittest.TestCase):
             self.assertNotIn("tuxbox100", read.split(";"))
             self.assertEqual(launch(__GL_SHADER_DISK_CACHE_APP_NAME="mine"), ("mine", None))
             self.assertEqual(launch(__GL_SHADER_DISK_CACHE_READ_ONLY_APP_NAME="theirs"), (None, "theirs"))
+
+    def test_an_explicit_path_also_writes_a_file_with_room(self):
+        # Runs 554-555: a run script exported the path, the driver's own file
+        # passed 4 GiB, and every launch compiled the new pipelines again.
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp) / "nv"
+            self.driver_cache(cache, "92f74448a56b9fe8", [], 5 << 30)
+            self.driver_cache(cache, "tuxbox12", [], 1 << 30)
+            env = {"__GL_SHADER_DISK_CACHE_PATH": str(cache)}
+            reports = []
+            configure_nvidia_shader_cache(env, reports.append)
+            self.assertEqual(env["__GL_SHADER_DISK_CACHE_APP_NAME"], "tuxbox2")
+            self.assertEqual(env["__GL_SHADER_DISK_CACHE_READ_ONLY_APP_NAME"], "92f74448a56b9fe8;tuxbox12")
+            self.assertEqual(reports, [f"NVIDIA shader cache: {cache} (path set by the environment; "
+                                       "writing tuxbox2, also reading 2 earlier files)"])
+            own = {"__GL_SHADER_DISK_CACHE_PATH": str(cache), "__GL_SHADER_DISK_CACHE_APP_NAME": "mine"}
+            configure_nvidia_shader_cache(own)
+            self.assertNotIn("__GL_SHADER_DISK_CACHE_READ_ONLY_APP_NAME", own)
 
     def test_a_cache_at_the_index_limit_is_reported(self):
         with tempfile.TemporaryDirectory() as tmp:

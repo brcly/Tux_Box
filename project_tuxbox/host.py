@@ -491,9 +491,15 @@ def configure_nvidia_shader_cache(env, report=None):
     explicit = env.get("__GL_SHADER_DISK_CACHE_PATH")
     if explicit:
         keep_nvidia_shader_cache(env)
+        # An exported path fills past 4 GiB as the prefix's own does (runs 554-555).
+        rotated = rotate_nvidia_shader_cache(env, explicit)
         if report:
-            report(f"NVIDIA shader cache: {explicit} (path set by the environment)")
-            report_unindexed_nvidia_cache(explicit, report)
+            if rotated:
+                report(f"NVIDIA shader cache: {explicit} (path set by the environment; "
+                       f"writing {rotated[0]}, also reading {rotated[1]} earlier files)")
+            else:
+                report(f"NVIDIA shader cache: {explicit} (path set by the environment)")
+                report_unindexed_nvidia_cache(explicit, report)
         return
     prefix = env.get("WINEPREFIX")
     if not prefix:
