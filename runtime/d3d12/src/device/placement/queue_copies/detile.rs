@@ -45,6 +45,15 @@ pub(super) struct Table {
     /// `Some` for a separable table: the mip's offset in its plane, and the
     /// kernel's `low`, `columns`, `runBytes` and `rowBytes`.
     separable: Option<(u64, [u32; 4])>,
+    /// Bytes the runs write.
+    covered: u64,
+}
+
+impl Table {
+    /// Whether the runs write every byte of a mip `bytes` long.
+    pub(super) fn covers(&self, bytes: u64) -> bool {
+        self.covered >= bytes
+    }
 }
 
 /// A mip's column and row terms as kernel words, with the kernel constants.
@@ -65,6 +74,11 @@ pub(super) fn separable(terms: &tuxbox_xg_layout::Terms<'_>, run: u32) -> Option
     let low = u32::try_from(terms.low).ok()?;
     let columns = u32::try_from(terms.columns.len()).ok()?;
     Some((words, terms.base, [low, columns, run_bytes, row_bytes]))
+}
+
+/// The bytes a table's runs write: the third word of each triple.
+pub(super) fn covered(words: &[u32]) -> u64 {
+    words.chunks_exact(3).map(|run| u64::from(run[2])).sum()
 }
 
 #[derive(Clone)]
@@ -123,7 +137,8 @@ pub(super) fn prepare(
     let table = if let Some((words, base, shape)) = separable {
         let rows = u32::try_from(words.len()).map_err(|_| E_INVALIDARG)? - shape[1];
         let count = shape[1].checked_mul(rows).ok_or(E_INVALIDARG)?;
-        Some(Table { count, separable: Some((base, shape)), ..cache.upload(device, &words)? })
+        let covered = u64::from(count) * u64::from(shape[2]);
+        Some(Table { count, separable: Some((base, shape)), covered, ..cache.upload(device, &words)? })
     } else {
         let runs = collect()?;
         let words = enough(runs.len()).then(|| table(&runs)).flatten();
@@ -200,7 +215,7 @@ impl Cache {
         }
         self.bytes += bytes;
         let count = u32::try_from(words.len() / 3).map_err(|_| E_INVALIDARG)?;
-        Ok(Table { buffer, count, separable: None })
+        Ok(Table { buffer, count, separable: None, covered: covered(words) })
     }
 }
 

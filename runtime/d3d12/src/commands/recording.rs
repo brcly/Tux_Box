@@ -453,6 +453,17 @@ impl Recording {
         memory_wait::note_recorded_write(list, address, value);
     }
 
+    /// Whether the bound program can store to memory. One that cannot writes
+    /// no imported buffer, label or indirect argument: counting its command
+    /// as an unknown write had every texture under a writable import gathered
+    /// again on every batch (run 510). `TUXBOX_PRECISE_WRITES=0` counts every
+    /// draw and dispatch as before.
+    fn program_may_write_memory(&self) -> bool {
+        static PRECISE: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var("TUXBOX_PRECISE_WRITES").as_deref() != Ok("0"));
+        !(*PRECISE && self.bindings.writes_no_memory)
+    }
+
     pub(super) fn record_unknown_write(&mut self) {
         self.active.indirect.written();
         self.written_ranges.record_unknown();
@@ -652,7 +663,9 @@ impl Recording {
 
     fn compute_dispatch_untimed(&mut self, list: &List, dispatch: impl FnOnce(&ID3D12GraphicsCommandList)) {
         self.note_shader_buffers::<true>();
-        self.record_unknown_write();
+        if self.program_may_write_memory() {
+            self.record_unknown_write();
+        }
         let null_usage = self.bindings.null_usage.clone();
         let native = self.active.native.clone();
         let trace_name = self.bindings.trace_name.clone();
@@ -810,7 +823,9 @@ impl Recording {
         // Unlike a dispatch or a copy, a draw is not taken as a writer of
         // indirect arguments: a barrier before each indirect draw would end
         // the host's render pass every time.
-        self.written_ranges.record_unknown();
+        if self.program_may_write_memory() {
+            self.written_ranges.record_unknown();
+        }
         let null_usage = self.bindings.null_usage.clone();
         let display_bound = self.display_bound;
         let native = self.active.native.clone();

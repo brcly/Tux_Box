@@ -44,6 +44,10 @@ pub(crate) struct PipelineData {
     /// stores all trace to such descriptors. `None` when that is not known:
     /// the pipeline may then write any texture it can reach.
     pub(crate) image_writes: Option<std::sync::Arc<[tuxbox_dxbc::image_writes::TableSlot]>>,
+    /// Every stage is console code with no memory store or atomic
+    /// (`tuxbox_dxbc::memory_writes`): its draws and dispatches write no
+    /// buffer, so they need not count as writing every imported one.
+    pub(crate) writes_no_memory: bool,
     /// How a translated program runs a dispatch over 65,535 groups in a dimension.
     pub(crate) group_base: Option<std::sync::Arc<super::compute_split::GroupBase>>,
     /// Set on a stand-in whose real compile is still running (see `late_pipeline`).
@@ -632,6 +636,7 @@ unsafe fn create_pipeline_x_inner(
         sampler_root,
         trace_name: crate::diagnostics::gpu_trace::name(&label),
         image_writes: tuxbox_dxbc::image_writes::table_image_writes(bytes).map(Into::into),
+        writes_no_memory: !tuxbox_dxbc::memory_writes::may_write_memory(bytes),
         group_base,
         ..Default::default()
     };

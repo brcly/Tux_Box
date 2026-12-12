@@ -130,7 +130,9 @@ struct State {
     fixed: Vec<Weak<FixedPlacement>>,
     textures: HashMap<usize, TextureMapping>,
     windows: super::page_windows::Windows<Arc<BufferMapping>>,
-    new_textures: usize,
+    /// Buffers, fixed placements and textures added since dead ones were
+    /// last dropped (`prune_dead`).
+    added: usize,
     refresh: Vec<Range<u64>>,
     /// Live binds of pages' video-memory copies the buffers' tiles may not
     /// show yet, as they publish later (`vram`).
@@ -183,11 +185,22 @@ impl PendingBindings {
 }
 
 impl State {
-    fn prune(&mut self) {
+    /// Drop buffers, fixed placements and textures that are gone, once as
+    /// many were added as are held. Their readers skip dead ones; walking
+    /// them all at each placed image the title made cost 11% of the
+    /// submitting thread (run 392).
+    fn prune_dead(&mut self) {
+        if self.added < (self.buffers.len() + self.fixed.len() + self.textures.len()).max(64) {
+            return;
+        }
         self.buffers.retain(|weak| weak.strong_count() != 0);
         self.fixed.retain(|weak| weak.strong_count() != 0);
         self.textures.retain(|_, mapping| mapping.texture.strong_count() != 0);
-        self.new_textures = 0;
+        self.added = 0;
+    }
+
+    fn prune(&mut self) {
+        self.prune_dead();
         for table in [&mut self.reservations, &mut self.published] {
             table.retain(|&id, record| device::gpu_reservation(record.sample_address, 1) == id);
         }
@@ -636,6 +649,7 @@ impl State {
             tiles,
         });
         self.buffers.push(Arc::downgrade(&mapping));
+        self.added += 1;
         Ok(mapping)
     }
 
@@ -824,12 +838,8 @@ impl Buffers {
         }
         self.resets.get_or_init(Changes::subscribe);
         self.collect_resets(&mut state);
-        // Amortize weak cleanup when a title creates many images before its
-        // first page mapping. Every mapping also prunes these entries.
-        state.new_textures += 1;
-        if state.new_textures >= state.textures.len().max(64) {
-            state.prune();
-        }
+        state.added += 1;
+        state.prune_dead();
         let pages = (span.start & !(PAGE - 1))..span.end;
         let mut offset = 0;
         let mapping = if let Some(backing) = texture.queue_mapping.get() {
@@ -918,7 +928,7 @@ impl Buffers {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.resets.get_or_init(Changes::subscribe);
         self.collect_resets(&mut state);
-        state.prune();
+        state.prune_dead();
         let reservation = device::gpu_reservation(base, bytes);
         if bytes != 0
             && state
@@ -934,6 +944,7 @@ impl Buffers {
         let fixed = Arc::new(FixedPlacement { range: base..end, reservation });
         if reservation != 0 {
             state.fixed.push(Arc::downgrade(&fixed));
+            state.added += 1;
         }
         Ok(fixed)
     }

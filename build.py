@@ -93,6 +93,16 @@ class Toolchain:
                        cwd=ROOT, check=True)
         return directory / target / "release" / (package.replace("-", "_") + ".lib")
 
+    def host_library(self, package, output):
+        """Build a Rust cdylib for the Linux host and copy it to `output`."""
+        host = "x86_64-unknown-linux-gnu"
+        directory = (OUTPUT / "cargo").resolve()
+        subprocess.run([require_tool("cargo"), "build", "--locked", "--release", "--target", host,
+                        "--target-dir", str(directory), "--package", package],
+                       cwd=ROOT, check=True)
+        shutil.copyfile(directory / host / "release" / f"lib{package.replace('-', '_')}.so", output)
+        print(output, flush=True)
+
     def link(self, output, *inputs, exports=None):
         flags = ["/subsystem:console"]
         if exports is not None:
@@ -239,6 +249,9 @@ def build_target(tools, target, dxc, d3d12_reference=None):
         tools.link(out / "xmem-smoke.exe", guest, "xmem.lib", "kernel32.lib")
         partitions = tools.compile(src / "partition_control.c", out, "/W4", "/WX")
         tools.link(out / "xmem-partitions.exe", partitions, "xmem.lib", "kernel32.lib")
+        if sys.platform.startswith("linux"):
+            # The unix library XMem loads beside itself under Wine (runtime/unix), built for the host.
+            tools.host_library("tuxbox-unix", out / "tuxbox_unix.so")
     elif target in ("xgameruntime", "xcrdapi"):
         src, out = ROOT / "runtime" / target, OUTPUT / target
         out.mkdir(parents=True, exist_ok=True)

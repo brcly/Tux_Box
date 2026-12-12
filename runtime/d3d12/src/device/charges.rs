@@ -45,13 +45,19 @@ pub(crate) enum Category {
     Mirror,
     /// Staging for copies through title memory.
     Staging,
+    /// Each queue's scratch for texture copies, as large as its largest copy.
+    Scratch,
+    /// Heap write bitmaps of command lists, and the zeros that clear them.
+    Bitmaps,
+    /// Video-memory copies of title pages the GPU reads through tiles.
+    TileCopies,
     /// Presentation and the overlay.
     Present,
     /// Diagnostics and probes.
     Diagnostics,
 }
 
-const CATEGORIES: usize = 15;
+const CATEGORIES: usize = 18;
 
 impl Category {
     const ALL: [Category; CATEGORIES] = [
@@ -68,6 +74,9 @@ impl Category {
         Category::Blas,
         Category::Mirror,
         Category::Staging,
+        Category::Scratch,
+        Category::Bitmaps,
+        Category::TileCopies,
         Category::Present,
         Category::Diagnostics,
     ];
@@ -87,6 +96,9 @@ impl Category {
             Category::Blas => "BLAS",
             Category::Mirror => "mirrors",
             Category::Staging => "staging",
+            Category::Scratch => "copy scratch",
+            Category::Bitmaps => "write bitmaps",
+            Category::TileCopies => "tile copies",
             Category::Present => "present",
             Category::Diagnostics => "diagnostics",
         }

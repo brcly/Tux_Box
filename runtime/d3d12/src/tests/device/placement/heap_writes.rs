@@ -98,3 +98,18 @@ fn a_candidate_is_gated_on_its_guest_slots_bit_in_each_list_that_indexes_its_hea
     let far = |_: usize, _: usize, _: u32| Some(tuxbox_dxbc::heap_writes::SLOTS);
     assert_eq!(bits_naming(0x1000, &lists[..1], far), Some(vec![(0, 0)]));
 }
+
+#[test]
+fn a_writer_is_gated_on_the_bits_of_all_its_handles_or_not_at_all() {
+    use super::gate_bits;
+    let heap = 0x1000..0x1000 + 16 * STRIDE;
+    let lists: [&[_]; 1] = [&[(heap, STRIDE)]];
+    let same = |_: usize, _: usize, position: u32| Some(position);
+    // Two views of the image: the bits of both.
+    assert_eq!(gate_bits(&[0x1000 + 3 * STRIDE, 0x1000 + 5 * STRIDE], &lists, same), Some(vec![(0, 4), (0, 6)]));
+    // One handle no bit can name leaves the image ungated: it scatters as before.
+    assert_eq!(gate_bits(&[0x1000 + 3 * STRIDE, 0x1000 + 3 * STRIDE + 4], &lists, same), None);
+    // As does an image no list's heaps reach, or one with no views.
+    assert_eq!(gate_bits(&[0x5000], &lists, same), None);
+    assert_eq!(gate_bits(&[], &lists, same), None);
+}

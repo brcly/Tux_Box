@@ -95,7 +95,7 @@ fn passed_signals_are_forgotten() {
 }
 
 mod gpu {
-    use super::super::{bind, bind_after, execute, finish, queue_signal, queue_wait};
+    use super::super::{bind, bind_after, execute, finish, queue_signal, queue_wait, report};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
@@ -434,5 +434,56 @@ mod gpu {
         assert!(reached(&bound.0, bound.1), "the binding waited behind the held queue");
         assert!(reached(&done, 1), "the held queue never ran");
         assert!(bind_after(&device, &held, |_| Ok(())).unwrap().is_some(), "the queue is past its wait");
+    }
+
+    /// A stall dump names each binding not yet done and the queue work it
+    /// waits for, and forgets it once it is done.
+    #[test]
+    #[cfg_attr(miri, ignore = "calls CreateDXGIFactory1, which Miri cannot emulate")]
+    fn the_report_names_a_binding_still_waiting_and_what_it_waits_for() {
+        use windows::core::Interface;
+        let Some(device) = hardware_device() else { return };
+        let held = queue(&device);
+        let gate: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        // Outside the order, so no gate keeps the binding from waiting for what follows.
+        unsafe { held.Wait(&gate, 1) }.unwrap();
+        execute(&held, || ()).unwrap();
+        let bound = bind(&device, |_| Ok(())).unwrap();
+        let queue_key = format!("queue {:#x}", held.as_raw().addr());
+        let lines = report();
+        let line = lines.iter().find(|line| line.contains(&format!("binding {} ", bound.1)));
+        assert!(line.is_some_and(|line| line.contains(&queue_key) && line.contains("(now 0)")), "{lines:?}");
+        unsafe { gate.Signal(1) }.unwrap();
+        finish(&bound.0, bound.1).unwrap();
+        let lines = report();
+        assert!(!lines.iter().any(|line| line.contains(&format!("binding {} ", bound.1))), "{lines:?}");
+    }
+
+    /// While a thread holds the order's lock, the report says which one and for how long.
+    #[test]
+    #[cfg_attr(miri, ignore = "calls CreateDXGIFactory1, which Miri cannot emulate")]
+    fn the_report_names_the_thread_holding_the_order() {
+        let Some(device) = hardware_device() else { return };
+        let busy = Shared(queue(&device));
+        let busy = &busy;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                let id = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+                execute(&busy.0, || {
+                    tx.send(id).unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                })
+                .unwrap();
+            });
+            let id = rx.recv().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let lines = report();
+            let held = lines.iter().find(|line| line.contains(&format!("held by tid {id:04x}")));
+            let ms = held
+                .and_then(|line| line.split(" for ").nth(1))
+                .and_then(|rest| rest.split(' ').next()?.parse::<u64>().ok());
+            assert!(ms.is_some_and(|ms| (90..1000).contains(&ms)), "{lines:?}");
+        });
     }
 }

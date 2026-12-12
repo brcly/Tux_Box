@@ -106,6 +106,16 @@ static POOLS: LazyLock<[Mutex<Pool>; 32]> = LazyLock::new(|| {
     })
 });
 
+/// The reservation base of every pool arena the title has used.
+pub(crate) fn bases(out: &mut Vec<usize>) {
+    for pool in POOLS.iter() {
+        let base = pool.lock().unwrap_or_else(|e| e.into_inner()).base;
+        if base != 0 {
+            out.push(base);
+        }
+    }
+}
+
 // Free template pools on explicit DLL unload. At this point there are no
 // in-flight XMem API calls and allocation ownership has returned to the DLL.
 pub(super) fn unload() {

@@ -9,7 +9,7 @@ fn test_arena(count: u32, limit: u32) -> Arc<Arena> {
         count,
         limit,
         inline: false,
-        authored: Mutex::default(),
+        authored: authored::Authored::default(),
         tables: RwLock::new(Tables::default()),
         strides: Mutex::default(),
         in_flight: Mutex::default(),
@@ -257,7 +257,7 @@ fn inline_stride_mismatch_eviction_cleans_only_evicted_resident_records() {
         count: 64,
         limit: 6,
         inline: true,
-        authored: Mutex::default(),
+        authored: authored::Authored::default(),
         tables: RwLock::new(Tables::default()),
         strides: Mutex::default(),
         in_flight: Mutex::default(),
@@ -349,14 +349,14 @@ fn inline_arena_uses_32_byte_guest_stride_on_64_byte_native_heap() {
             count: 64,
             limit: 16,
             inline: true,
-            authored: Mutex::default(),
+            authored: authored::Authored::default(),
             tables: RwLock::new(Tables::default()),
             strides: Mutex::default(),
             in_flight: Mutex::default(),
             pins: Mutex::default(),
         });
         {
-            let mut entries = registry.arenas.lock().unwrap();
+            let mut entries = registry.arenas.write().unwrap();
             entries.insert(base, Arc::downgrade(&arena));
             registry.count.store(entries.len(), Ordering::Release);
         }
@@ -616,14 +616,14 @@ fn index_map_follows_records_the_title_copies_with_ordinary_stores() {
             count: 16,
             limit: 16,
             inline: true,
-            authored: Mutex::default(),
+            authored: authored::Authored::default(),
             tables: RwLock::new(Tables::default()),
             strides: Mutex::default(),
             in_flight: Mutex::default(),
             pins: Mutex::default(),
         });
         {
-            let mut entries = registry.arenas.lock().unwrap();
+            let mut entries = registry.arenas.write().unwrap();
             entries.insert(base, Arc::downgrade(&arena));
             registry.count.store(entries.len(), Ordering::Release);
         }
@@ -737,13 +737,13 @@ fn inline_arena(backing: &mut [u8], registry: &Arc<Registry>) -> Arc<Arena> {
         count,
         limit: count,
         inline: true,
-        authored: Mutex::default(),
+        authored: authored::Authored::default(),
         tables: RwLock::new(Tables::default()),
         strides: Mutex::default(),
         in_flight: Mutex::default(),
         pins: Mutex::default(),
     });
-    let mut entries = registry.arenas.lock().unwrap();
+    let mut entries = registry.arenas.write().unwrap();
     entries.insert(base, Arc::downgrade(&arena));
     registry.count.store(entries.len(), Ordering::Release);
     arena
@@ -784,11 +784,39 @@ fn a_view_in_its_slot_is_not_replaced_during_its_copy() {
     let mut sources = Vec::new();
     let copied = arena.copy_record(record, |from| {
         // `preserve` would wait here before another thread wrote the slot.
-        assert!(arena.authored.try_lock().is_err(), "the slot could be reused during its copy");
+        assert!(arena.authored.try_slot(at).is_none(), "the slot could be reused during its copy");
         sources.push(from);
     });
     assert!(copied);
     assert_eq!(sources, [arena.cpu(at)]);
+}
+
+#[test]
+fn a_copy_from_one_slot_does_not_hold_back_writes_to_the_next() {
+    let mut backing = vec![0u8; 16 * INLINE_BYTES];
+    let registry = Arc::new(Registry::default());
+    let _ = registry.history.set(Some(history::History::at(None, KEPT_AT, 32)));
+    let arena = inline_arena(&mut backing, &registry);
+    let at = arena.base();
+    let next = at + INLINE_BYTES;
+    arena.author(at, 2);
+    let record = arena.inline_record(at);
+    let copied = arena.copy_record(record, |_| {
+        // Another thread may replace, resolve or copy the next slot meanwhile.
+        assert!(arena.authored.try_slot(next).is_some(), "a copy held back every slot of its heap");
+    });
+    assert!(copied);
+}
+
+#[test]
+fn heaps_are_found_while_another_thread_finds_one() {
+    let mut backing = vec![0u8; 16 * INLINE_BYTES];
+    let registry = Arc::new(Registry::default());
+    let arena = inline_arena(&mut backing, &registry);
+    // Every descriptor copy finds its source's heap.
+    let finding = registry.arenas.read().unwrap();
+    assert!(registry.find(arena.base()).is_some_and(|found| Arc::ptr_eq(&found, &arena)));
+    drop(finding);
 }
 
 #[test]
@@ -807,11 +835,43 @@ fn a_kept_view_is_not_replaced_during_its_copy() {
     let mut sources = Vec::new();
     let copied = arena.copy_record(record, |from| {
         // The ring wraps within a second: another write could take this entry.
-        assert!(!history.replaceable(), "the kept view could be replaced during its copy");
+        assert!(!history.replaceable(record.version), "the kept view could be replaced during its copy");
         sources.push(from);
     });
     assert!(copied);
     assert_eq!(sources, [kept]);
+}
+
+/// Every descriptor write keeps the view it replaces, and every new table
+/// that names a replaced view copies it from the ring: one lock for the whole
+/// ring held each while it copied (run 526). Only the entry being copied waits.
+#[test]
+fn a_view_is_kept_while_another_kept_view_is_copied() {
+    let mut backing = vec![0u8; 16 * INLINE_BYTES];
+    let registry = Arc::new(Registry::default());
+    let _ = registry.history.set(Some(history::History::at(None, KEPT_AT, 32)));
+    let arena = inline_arena(&mut backing, &registry);
+    let at = arena.base();
+    let next = at + INLINE_BYTES;
+    arena.author(at, 2);
+    let record = arena.inline_record(at);
+    arena.preserve(at, 1);
+    arena.author(at, 1);
+    let address = arena.base();
+    let (done, finished) = std::sync::mpsc::channel();
+    let mut kept = None;
+    let copied = arena.copy_record(record, |_| {
+        // Another thread writes the next slot meanwhile.
+        let other = registry.find(address).unwrap();
+        let writer = std::thread::spawn(move || {
+            other.preserve(next, 1);
+            done.send(()).unwrap();
+        });
+        kept = Some(finished.recv_timeout(Duration::from_secs(5)));
+        writer.join().unwrap();
+    });
+    assert!(copied);
+    assert!(kept.unwrap().is_ok(), "keeping one view waited for the copy of another");
 }
 
 #[test]
@@ -833,7 +893,7 @@ fn a_kept_view_the_title_copies_is_not_replaced_during_the_copy() {
     let kept = arena.resolve_inline(record).expect("the replaced view is kept");
     // CopyDescriptors from the copied record reads the kept view.
     let from = registry.with_copy_source(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: copy }, |from| {
-        assert!(!history.replaceable(), "the kept view could be replaced during the title's copy");
+        assert!(!history.replaceable(record.version), "the kept view could be replaced during the title's copy");
         from
     });
     assert_eq!(from, kept);
@@ -906,4 +966,196 @@ fn a_kept_slot_zero_is_never_given_out() {
     let map = indices.tables.read().unwrap();
     given.extend([20, 21, 24].map(|index| map.map_word(index)));
     assert!(given.iter().all(|&slot| slot != 0), "slot 0 was given out: {given:?}");
+}
+
+/// A guest device and an inline arena of 64 views on its hardware device, or
+/// `None` (and why) where the host cannot make one.
+fn inline_native_arena() -> Option<(windows::core::IUnknown, Arc<Arena>)> {
+    use windows::core::Interface;
+    let mut raw = core::ptr::null_mut();
+    // SAFETY: the profile and IID are valid and the factory initializes the output.
+    let status = unsafe {
+        crate::create_device(
+            core::ptr::null_mut(),
+            crate::PROFILE_20004_DEFAULT.as_ptr().cast(),
+            &ID3D12Device11::IID,
+            &mut raw,
+        )
+    };
+    if status.is_err() {
+        eprintln!("skipped: creating the hardware device failed: {status:?}");
+        return None;
+    }
+    // SAFETY: the factory returns a guest device proxy with one owned COM reference.
+    let owner = unsafe { windows::core::IUnknown::from_raw(raw) };
+    // SAFETY: the factory allocated this exact device proxy and the owner keeps it live.
+    let device = unsafe { &*owner.as_raw().cast::<crate::device::Device>() };
+    let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        NumDescriptors: 64,
+        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        NodeMask: 0,
+    };
+    let arena = Arena::create(device, &desc, 64).unwrap();
+    if !arena.inline {
+        eprintln!("skipped: the host's descriptors are too small for inline records");
+        return None;
+    }
+    Some((owner, arena))
+}
+
+thread_local! {
+    static TABLES_FREE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run 500: new tables copied their records under the tables write lock, held
+/// half of all wall time, so the title's recording threads waited on each
+/// other. A new inline table copies its records with the lock free.
+#[cfg_attr(miri, ignore = "creates a hardware device")]
+#[test]
+fn gpu_a_new_inline_table_copies_its_records_without_the_tables_lock() {
+    let Some((_owner, arena)) = inline_native_arena() else { return };
+    lookup::ON_COPY.set(Some(|arena| TABLES_FREE.set(Some(arena.tables.try_write().is_ok()))));
+    let mut leases = DescriptorLeases::default();
+    let handle = arena.gpu_table(addr_of(&arena, 4), 3, &[0..3], &mut leases);
+    lookup::ON_COPY.set(None);
+    handle.unwrap();
+    assert_eq!(TABLES_FREE.get(), Some(true), "the records were copied with the tables lock free");
+    // The table is resident now: a second use finds it and copies nothing.
+    TABLES_FREE.set(None);
+    lookup::ON_COPY.set(Some(|_| TABLES_FREE.set(Some(false))));
+    arena.gpu_table(addr_of(&arena, 4), 3, &[0..3], &mut leases).unwrap();
+    lookup::ON_COPY.set(None);
+    assert_eq!(TABLES_FREE.get(), None, "a resident table copies nothing");
+}
+
+/// Two threads that make the same new table at once: the one that publishes
+/// second gives its slots back and uses the first one's table.
+#[cfg_attr(miri, ignore = "creates a hardware device")]
+#[test]
+fn gpu_a_table_another_thread_published_during_the_copy_is_used_and_the_copy_freed() {
+    let Some((_owner, arena)) = inline_native_arena() else { return };
+    thread_local! {
+        static OTHER: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    }
+    lookup::ON_COPY.set(Some(|arena| {
+        if OTHER.get().is_some() {
+            return;
+        }
+        let arena = arena.clone();
+        // The other thread has no hook, so it publishes the table at once.
+        let handle = std::thread::spawn(move || {
+            let mut leases = DescriptorLeases::default();
+            arena.gpu_table(addr_of(&arena, 8), 2, &[0..2], &mut leases).unwrap().ptr
+        });
+        OTHER.set(Some(handle.join().unwrap()));
+    }));
+    let room = arena.tables.read().unwrap().room(&arena);
+    let mut leases = DescriptorLeases::default();
+    let handle = arena.gpu_table(addr_of(&arena, 8), 2, &[0..2], &mut leases);
+    lookup::ON_COPY.set(None);
+    assert_eq!(Some(handle.unwrap().ptr), OTHER.get(), "both threads use one table");
+    let tables = arena.tables.read().unwrap();
+    assert_eq!(tables.ranges.len(), 1);
+    assert_eq!(tables.room(&arena), room - 2, "the second copy's slots went back");
+}
+
+/// The title writes descriptors into heap ranges that inline tables it used
+/// before still cover. A slot such a table resolved from a record keeps the
+/// view that record names: the write gave the cell a new version, so the
+/// table's next lookup sees the change and resolves it again. The write must
+/// not wait for threads looking up tables, as it did for most descriptor
+/// writes (run 523).
+#[test]
+fn a_write_under_a_resolved_inline_table_is_published_while_another_thread_reads_the_tables() {
+    let mut backing = vec![0u8; 16 * INLINE_BYTES];
+    let registry = Arc::new(Registry::default());
+    let arena = inline_arena(&mut backing, &registry);
+    let at = |index: usize| arena.base() + index * INLINE_BYTES;
+    {
+        let mut tables = arena.tables.write().unwrap();
+        let mut retired = RetiredViews::default();
+        index_map::activate_for_test(&arena, &mut tables, &mut retired).unwrap();
+    }
+    // The indices get slots of their own in the map, then a table covers them.
+    arena.author(at(2), 3);
+    arena.publish(at(2), 3);
+    let mut leases = DescriptorLeases::default();
+    let gpu = arena.gpu_table(at(2) as u64, 3, &[], &mut leases).unwrap();
+    let slot = slot_of(&arena, gpu) as usize;
+    {
+        let mut tables = arena.tables.write().unwrap();
+        for index in 0..3 {
+            let record = arena.inline_record(at(2 + index));
+            tables.resident_records.insert(slot + index, record);
+        }
+    }
+    let resolved = arena.tables.read().unwrap().resident_records.clone();
+    arena.author(at(3), 1);
+    let reading = arena.tables.read().unwrap();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let other = Arc::clone(&arena);
+    let address = at(3);
+    let writer = std::thread::spawn(move || {
+        other.publish(address, 1);
+        sender.send(()).unwrap();
+    });
+    let published = receiver.recv_timeout(Duration::from_secs(5));
+    drop(reading);
+    writer.join().unwrap();
+    assert!(published.is_ok(), "the write waited for a reader");
+    let tables = arena.tables.read().unwrap();
+    assert!(tables.resident_records == resolved, "each resolved slot keeps its record");
+    drop(tables);
+    drop(backing);
+}
+
+/// Every command list that binds the heap asks for its index map, ~120k
+/// times a window in run 523, each under the tables write lock though the map
+/// was made long before. A made map is found under the read lock.
+#[cfg_attr(miri, ignore = "creates a hardware device")]
+#[test]
+fn gpu_a_made_index_map_is_found_while_another_thread_reads_the_tables() {
+    use windows::core::Interface;
+    let Some((owner, arena)) = inline_native_arena() else { return };
+    // SAFETY: `owner` is the live guest device the arena belongs to.
+    let made = unsafe { index_map::index_map(&owner, Some(&arena)) }.unwrap();
+    let reading = arena.tables.read().unwrap();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let other = Arc::clone(&arena);
+    let device = owner.as_raw() as usize;
+    let finder = std::thread::spawn(move || {
+        let device = device as *mut core::ffi::c_void;
+        // SAFETY: `owner` keeps the device live until this thread is joined.
+        let device = unsafe { windows::core::IUnknown::from_raw_borrowed(&device) }.unwrap();
+        // SAFETY: `device` is the live guest device the arena belongs to.
+        let found = unsafe { index_map::index_map(device, Some(&other)) }.unwrap();
+        sender.send(found.as_raw() as usize).unwrap();
+    });
+    let found = receiver.recv_timeout(Duration::from_secs(5));
+    drop(reading);
+    finder.join().unwrap();
+    assert_eq!(found.ok(), Some(made.as_raw() as usize), "the map was found without waiting for the reader");
+}
+
+/// An eviction pass for a new table clears the evicted slots' view tracking
+/// with the tables lock free, then frees the slots: ~385 ms per 5 s under
+/// the write lock in run 524, with every recording thread waiting.
+#[test]
+fn an_eviction_pass_clears_view_tracking_with_the_tables_lock_free() {
+    let arena = test_arena(64, 16);
+    for logical in 0..16 {
+        let mut leases = DescriptorLeases::default();
+        arena.gpu_table(addr_of(&arena, logical), 1, &[], &mut leases).unwrap();
+    }
+    detached::ON_CLEAR.set(Some(|arena| TABLES_FREE.set(Some(arena.tables.try_write().is_ok()))));
+    let mut retired = RetiredViews::default();
+    let slot = arena.fresh_slots(4, &mut retired);
+    detached::ON_CLEAR.set(None);
+    let slot = slot.unwrap();
+    assert_eq!(TABLES_FREE.get(), Some(true), "the tracking was cleared with the tables lock free");
+    let tables = arena.tables.read().unwrap();
+    assert_eq!(tables.ranges.len(), 12, "the four oldest tables went");
+    assert!((0..4).all(|logical| !tables.ranges.contains_key(&(logical, 1))));
+    assert!(tables.ranges.values().all(|entry| entry.slot < slot || entry.slot >= slot + 4));
 }

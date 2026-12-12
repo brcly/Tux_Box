@@ -229,11 +229,15 @@ impl State {
             }
         }
         let back = vram_tiles::copies_back(native, &demotion)?;
+        let merge = demotion.merges().map(|(finish, hosts)| Merge::new(native, finish, hosts)).transpose()?;
         let bound = crate::device::gpu_order::bind(native, |queue| {
             if let Some(vram_tiles::CopiesBack { list, .. }) = &back {
                 let lists = [Some(windows::core::Interface::cast::<ID3D12CommandList>(list)?)];
                 // SAFETY: the closed list runs once, on a queue of its type.
                 unsafe { queue.ExecuteCommandLists(&lists) };
+            }
+            if let Some(merge) = &merge {
+                merge.order(queue)?;
             }
             for (resource, binds) in &rebinds {
                 let binds: Vec<_> = binds.iter().map(|(index, tile)| (*index, Some(tile))).collect();
@@ -241,6 +245,10 @@ impl State {
             }
             Ok(())
         });
+        // The queue may wait for the merge whether or not the rest ran.
+        if let Some(merge) = merge {
+            merge.start();
+        }
         // No `tiles_changed`: each tile still shows the same host page, and
         // what keys on the generation caches host pages, not bound heaps.
         let (fence, value) = match bound {
@@ -266,6 +274,89 @@ impl State {
             _back: back,
         });
         Ok(())
+    }
+}
+
+/// The merge of copies that end with no copy back, ordered in a binding.
+///
+/// XMem merges such a copy into its page on the CPU (`TuxBoxVramFinish`)
+/// once the GPU is done with the copy. Work after the binding reads the
+/// page, through the rebound tiles or a host import, so the merge must land
+/// first: the binding signals `ready` when the GPU work before it is done,
+/// then waits for `merged`, which a worker signals from the CPU after the
+/// merge. Merging at the demotion's reap instead left a window in which GPU
+/// work read the page without the GPU's writes (runs 427–444).
+struct Merge {
+    ready: ID3D12Fence,
+    merged: ID3D12Fence,
+    finish: vram_tiles::Finish,
+    hosts: Vec<u64>,
+    /// Whether the binding queue signals `ready` and waits for `merged`.
+    ordered: core::cell::Cell<bool>,
+}
+
+// SAFETY: D3D12 fences are free-threaded; the export takes plain integers.
+unsafe impl Send for Merge {}
+
+impl Merge {
+    fn new(native: &ID3D12Device, finish: vram_tiles::Finish, hosts: Vec<u64>) -> Result<Self> {
+        // SAFETY: the device is live, and the calls take values only.
+        let (ready, merged) =
+            unsafe { (native.CreateFence(0, D3D12_FENCE_FLAG_NONE)?, native.CreateFence(0, D3D12_FENCE_FLAG_NONE)?) };
+        Ok(Self { ready, merged, finish, hosts, ordered: core::cell::Cell::new(false) })
+    }
+
+    /// On the binding queue, before the tiles bind the host pages again.
+    fn order(&self, queue: &ID3D12CommandQueue) -> Result<()> {
+        // SAFETY: the queue and fences are live; the calls take values.
+        unsafe {
+            queue.Signal(&self.ready, 1)?;
+            queue.Wait(&self.merged, 1)?;
+        }
+        self.ordered.set(true);
+        Ok(())
+    }
+
+    /// Hands the merge to the worker, which signals `merged` in every case.
+    /// A merge the binding does not wait for is left to the reap.
+    fn start(self) {
+        if !self.ordered.get() {
+            // SAFETY: the fence is live; the CPU signal takes a value.
+            let _ = unsafe { self.merged.Signal(1) };
+            return;
+        }
+        static WORKER: std::sync::OnceLock<Mutex<std::sync::mpsc::Sender<Merge>>> = std::sync::OnceLock::new();
+        let sender = WORKER.get_or_init(|| {
+            let (sender, receiver) = std::sync::mpsc::channel::<Merge>();
+            let spawned = std::thread::Builder::new().name("tuxbox-vram-merge".into()).spawn(move || {
+                for merge in receiver {
+                    merge.run();
+                }
+            });
+            if let Err(error) = spawned {
+                crate::diagnostics::log(&format!("video-memory tiles: no merge thread: {error}"));
+            }
+            Mutex::new(sender)
+        });
+        if let Err(std::sync::mpsc::SendError(merge)) = sender.lock().unwrap_or_else(|e| e.into_inner()).send(self) {
+            merge.run();
+        }
+    }
+
+    fn run(self) {
+        match crate::device::gpu_order::finish(&self.ready, 1) {
+            Ok(()) => {
+                for &host in &self.hosts {
+                    // SAFETY: XMem's export, with a tile host address.
+                    unsafe { (self.finish)(host) };
+                }
+            }
+            Err(error) => crate::diagnostics::log(&format!("video-memory tiles: merge wait failed: {error}")),
+        }
+        // SAFETY: the fence is live; the CPU signal takes a value.
+        if let Err(error) = unsafe { self.merged.Signal(1) } {
+            crate::diagnostics::log(&format!("video-memory tiles: merge signal failed: {error}"));
+        }
     }
 }
 

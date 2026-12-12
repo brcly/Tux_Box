@@ -74,3 +74,41 @@ fn ending_a_copy_leaves_what_each_tile_shows_and_its_generation() {
     reap();
     TEST_EXPORTS.set(None);
 }
+
+/// Pages the stand-in XMem merged (`TuxBoxVramFinish`).
+static MERGED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+unsafe extern "system" fn noting_finish(host: u64) {
+    MERGED.lock().unwrap().push(host);
+}
+
+/// A copy whose page the CPU wrote ends with no copy back (`demote` 0):
+/// XMem merges it into the page. GPU work after the binding reads the page,
+/// so the merge must come before the binding completes, not at a later reap
+/// (heaps + tiles hung the GPU on stale bytes, runs 427–444).
+#[test]
+#[cfg_attr(miri, ignore = "calls CreateDXGIFactory1, which Miri cannot emulate")]
+fn a_copy_ended_without_a_copy_back_is_merged_before_its_binding_completes() {
+    let Some(device) = hardware_device() else { return };
+    TEST_EXPORTS.set(Some(Exports::new(guard, pending, touched, demote, noting_finish)));
+    let page = unsafe { VirtualAlloc(None, TILE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+    assert!(!page.is_null());
+    let host: ID3D12Heap =
+        unsafe { device.cast::<ID3D12Device13>().unwrap().OpenExistingHeapFromAddress1(page, TILE) }.unwrap();
+    let tile = vram_tiles::attach(&device, GpuTile::for_test(host, 0, page as u64));
+    assert!(tile.page_slot().and_then(|slot| slot.copy()).is_some(), "the page has a copy");
+    MERGED.lock().unwrap().clear();
+    TOUCHED.lock().unwrap().push(page as u64);
+    State::default().demote_vram(&device).unwrap();
+    let (fence, value) = {
+        let running = RUNNING.lock().unwrap();
+        let last = running.last().expect("the demotion runs");
+        (last.fence.clone(), last.value)
+    };
+    // No reap: the binding completes only after the merge.
+    crate::device::gpu_order::finish(&fence, value).unwrap();
+    assert_eq!(*MERGED.lock().unwrap(), [page as u64], "merged before the binding completed");
+    drop(tile);
+    reap();
+    TEST_EXPORTS.set(None);
+}

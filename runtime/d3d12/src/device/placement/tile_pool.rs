@@ -11,6 +11,16 @@
 //! which vkd3d allocates on their own and frees at once. A mapping's tiles go
 //! back to the pool when the last holder of them drops, after any queued work
 //! that names the image has let go (`Held`).
+//!
+//! A heap goes back only once all its tiles are free, and the images left
+//! spread over most heaps: after idle images let go of theirs, ProjectScarlett
+//! held 753 MiB of card tiles in 93 heaps, 2.2 GB of them free (run 400). So
+//! each sweep marks the emptiest heaps past what the used tiles need, and one
+//! spare, as draining (`drain`): new mappings take no tiles from them while
+//! another heap has room, and the sweep lets go of the images in them that it
+//! can fill again from title memory (`read_residency::idle`). A draining heap
+//! goes back as soon as its last tiles do.
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Heap};
 use windows::core::Result;
@@ -110,6 +120,8 @@ struct Slot {
     id: u64,
     heap: ID3D12Heap,
     free: FreeTiles,
+    /// Shared with the `Tiles` taken from it.
+    draining: Arc<AtomicBool>,
 }
 
 /// The pool heaps of one kind of memory.
@@ -124,6 +136,64 @@ impl Pool {
     }
 }
 
+/// Heaps in a pool, their tiles, and the tiles no mapping holds.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Usage {
+    heaps: u64,
+    tiles: u64,
+    free: u64,
+}
+
+impl Usage {
+    fn of<'a>(heaps: impl IntoIterator<Item = &'a FreeTiles>) -> Self {
+        heaps.into_iter().fold(Self::default(), |usage, heap| Self {
+            heaps: usage.heaps + 1,
+            tiles: usage.tiles + u64::from(heap.total),
+            free: usage.free + u64::from(heap.free),
+        })
+    }
+
+    fn text(&self) -> String {
+        let mib = |tiles: u64| (tiles * super::residency::TILE) >> 20;
+        format!("{} heaps {} MiB, {} MiB free", self.heaps, mib(self.tiles), mib(self.free))
+    }
+}
+
+/// Which heaps to drain, given the tiles each has in use: all but the fullest
+/// that hold every used tile, and one spare for the next mappings.
+pub(super) fn draining(used: &[u32]) -> Vec<bool> {
+    let total: u32 = used.iter().sum();
+    let keep = total.div_ceil(HEAP_TILES) as usize + 1;
+    let mut order: Vec<usize> = (0..used.len()).collect();
+    order.sort_by_key(|&index| std::cmp::Reverse(used[index]));
+    let mut draining = vec![false; used.len()];
+    for &index in order.iter().skip(keep) {
+        draining[index] = true;
+    }
+    draining
+}
+
+/// Mark the heaps each pool should drain, and clear the others.
+pub(super) fn drain() {
+    for pool in [&CARD, &SYSTEM] {
+        let pool = super::lock(pool);
+        let used: Vec<u32> = pool.slots.iter().map(|slot| slot.free.total - slot.free.free()).collect();
+        for (slot, draining) in pool.slots.iter().zip(draining(&used)) {
+            slot.draining.store(draining, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The ledger's pool line: card, then system memory.
+pub(super) fn text() -> String {
+    let usage = |pool: &Mutex<Pool>| {
+        let pool = super::lock(pool);
+        let draining = pool.slots.iter().filter(|slot| slot.draining.load(Ordering::Relaxed)).count();
+        format!("{}, {draining} draining", Usage::of(pool.slots.iter().map(|slot| &slot.free)).text())
+    };
+    format!("tile pools: card {}; system {}", usage(&CARD), usage(&SYSTEM))
+}
+
 static CARD: Mutex<Pool> = Mutex::new(Pool::new());
 static SYSTEM: Mutex<Pool> = Mutex::new(Pool::new());
 
@@ -133,9 +203,15 @@ pub(super) struct Tiles {
     id: u64,
     heap: ID3D12Heap,
     runs: Vec<(u32, u32)>,
+    draining: Arc<AtomicBool>,
 }
 
 impl Tiles {
+    /// Whether the heap they are in is draining.
+    pub(super) fn draining(&self) -> bool {
+        self.draining.load(Ordering::Relaxed)
+    }
+
     pub(super) fn heap(&self) -> &ID3D12Heap {
         &self.heap
     }
@@ -150,8 +226,13 @@ impl Drop for Tiles {
         let mut pool = super::lock(self.pool);
         let Some(index) = pool.slots.iter().position(|slot| slot.id == self.id) else { return };
         pool.slots[index].free.give(&self.runs);
-        // Keep one empty heap for the next textures; give the others back.
-        if pool.slots[index].free.all_free() && pool.slots.iter().filter(|slot| slot.free.all_free()).count() > 1 {
+        // Keep one empty heap for the next textures; give the others back,
+        // and a draining one at once.
+        let slot = &pool.slots[index];
+        if slot.free.all_free()
+            && (slot.draining.load(Ordering::Relaxed)
+                || pool.slots.iter().filter(|slot| slot.free.all_free()).count() > 1)
+        {
             pool.slots.remove(index);
         }
     }
@@ -167,27 +248,57 @@ pub(super) fn take(
 ) -> Result<Arc<Tiles>> {
     let source = if system { &SYSTEM } else { &CARD };
     let mut pool = super::lock(source);
-    // The fullest heap that fits, so emptier heaps can drain and go back.
-    let found = pool
-        .slots
-        .iter()
-        .enumerate()
-        .filter(|(_, slot)| slot.free.free() >= count)
-        .min_by_key(|(_, slot)| slot.free.free())
-        .map(|(index, _)| index);
-    let index = match found {
+    let index = match fullest(&pool, count) {
         Some(index) => index,
         None => {
             let heap = make(device, u64::from(HEAP_TILES) * super::residency::TILE, system)?;
             let id = pool.next;
             pool.next += 1;
-            pool.slots.push(Slot { id, heap, free: FreeTiles::new(HEAP_TILES) });
+            let draining = Arc::default();
+            pool.slots.push(Slot { id, heap, free: FreeTiles::new(HEAP_TILES), draining });
             pool.slots.len() - 1
         }
     };
-    let slot = &mut pool.slots[index];
-    let runs = slot.free.take(count).ok_or(windows::Win32::Foundation::E_OUTOFMEMORY)?;
-    Ok(Arc::new(Tiles { pool: source, id: slot.id, heap: slot.heap.clone(), runs }))
+    let runs = pool.slots[index].free.take(count).ok_or(windows::Win32::Foundation::E_OUTOFMEMORY)?;
+    Ok(Arc::new(Tiles::of(source, &pool.slots[index], runs)))
+}
+
+impl Tiles {
+    fn of(pool: &'static Mutex<Pool>, slot: &Slot, runs: Vec<(u32, u32)>) -> Self {
+        Self { pool, id: slot.id, heap: slot.heap.clone(), runs, draining: slot.draining.clone() }
+    }
+}
+
+/// Tiles of `heap` no pool slot holds, draining or not, for tests that must
+/// not race a sweep's `drain`.
+#[cfg(test)]
+pub(super) fn detached(heap: ID3D12Heap, runs: Vec<(u32, u32)>, draining: bool) -> Arc<Tiles> {
+    Arc::new(Tiles { pool: &CARD, id: u64::MAX, heap, runs, draining: Arc::new(AtomicBool::new(draining)) })
+}
+
+/// `count` free tiles of a card heap the pool already holds, or `None`. They
+/// are card memory taken before, so using them leaves the card no fuller.
+pub(super) fn take_held(count: u32) -> Option<Arc<Tiles>> {
+    let mut pool = super::lock(&CARD);
+    let index = fullest(&pool, count)?;
+    let runs = pool.slots[index].free.take(count)?;
+    Some(Arc::new(Tiles::of(&CARD, &pool.slots[index], runs)))
+}
+
+/// The fullest heap with `count` free tiles, so emptier heaps can drain and
+/// go back: one not draining, or else the fullest draining one, which stops
+/// draining rather than a new heap being made beside it.
+fn fullest(pool: &Pool, count: u32) -> Option<usize> {
+    let heaps = pool.slots.iter().map(|slot| (slot.draining.load(Ordering::Relaxed), slot.free.free()));
+    let index = pick(heaps, count)?;
+    pool.slots[index].draining.store(false, Ordering::Relaxed);
+    Some(index)
+}
+
+/// Of heaps given as whether each drains and its free tiles, the one `fullest`
+/// takes `count` tiles from.
+pub(super) fn pick(heaps: impl Iterator<Item = (bool, u32)>, count: u32) -> Option<usize> {
+    heaps.enumerate().filter(|(_, (_, free))| *free >= count).min_by_key(|(_, heap)| *heap).map(|(index, _)| index)
 }
 
 #[cfg(test)]

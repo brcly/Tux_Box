@@ -1,5 +1,6 @@
 //! Views of buffers and textures named by guest address.
 use super::*;
+use crate::device::Access;
 
 #[repr(C)]
 pub(in super::super) struct AddressSrv {
@@ -44,13 +45,31 @@ pub(super) fn buffer_at(
     flags: D3D12_RESOURCE_FLAGS,
     read_only: bool,
 ) -> windows::core::Result<Option<std::sync::Arc<TextureAddress>>> {
+    located_buffer(device, address, bytes, stride, required, flags, read_only, Access::Gpu)
+}
+
+/// `buffer_at` for `access`: a buffer the CPU maps is an import of committed
+/// memory wherever XMem mapped it (`gpu_page_for`).
+#[allow(clippy::too_many_arguments)]
+fn located_buffer(
+    device: &Device,
+    address: u64,
+    bytes: u64,
+    stride: u32,
+    required: bool,
+    flags: D3D12_RESOURCE_FLAGS,
+    read_only: bool,
+    access: Access,
+) -> windows::core::Result<Option<std::sync::Arc<TextureAddress>>> {
     use windows::Win32::Foundation::E_INVALIDARG;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
     // An address view of no elements still names a buffer. At a page start no
     // import covers, 0 bytes made a buffer of width 0, which the host refuses,
     // and the view's creation failed. One byte imports one 64 KiB page.
     let bytes = bytes.max(1);
-    if let Some(entry) = covering_buffer(device, address, bytes, stride, flags) {
+    // Only an import has a CPU mapping.
+    let reachable = |entry: &std::sync::Arc<TextureAddress>| access == Access::Gpu || entry.buffer_heap.is_some();
+    if let Some(entry) = covering_buffer(device, address, bytes, stride, flags).filter(reachable) {
         return Ok(Some(entry));
     }
     // FirstElement is measured in whole records. If the guest's suballocation
@@ -58,7 +77,7 @@ pub(super) fn buffer_at(
     // the guest byte offset using the adapter's tight buffer alignment.
     let nearest = address & !0xffff;
     let tight = !(address - nearest).is_multiple_of(u64::from(stride));
-    let Some(region) = committed_region(address, super::super::unmapped_gpu_page, query_region) else {
+    let Some(region) = committed_region(address, |at| super::super::gpu_page_for(at, access), query_region) else {
         if super::super::gpu_reservation(address, bytes) != 0 {
             // A guest GPU-only VA cannot be sent directly to a desktop GPU. A
             // sparse buffer over the reservation follows its page mappings.
@@ -176,16 +195,18 @@ fn query_region(at: u64) -> Option<windows::Win32::System::Memory::MEMORY_BASIC_
     (unsafe { VirtualQuery(Some(at as _), &mut region, size_of_val(&region)) } != 0).then_some(region)
 }
 
-/// The region at `at` when it is committed memory. A page XMem keeps in a
-/// graphics reservation without mapping it (`unmapped_gpu_page`) is not, and
-/// is answered without `query`, which is slow there (see `unmapped_gpu_page`
-/// in the heap module).
+/// The region at `at` when it is committed memory to import. A page XMem
+/// keeps in a graphics reservation without mapping it (`unmapped_gpu_page`)
+/// is not, and is answered without `query`, which is slow there (see
+/// `unmapped_gpu_page` in the heap module). Nor is a page of a graphics heap
+/// XMem made of its own pages (`gpu_page`): a view there takes the
+/// reservation's page-mapped buffer, as its textures do.
 pub(super) fn committed_region(
     at: u64,
-    unmapped_gpu_page: impl FnOnce(u64) -> bool,
+    gpu_page: impl FnOnce(u64) -> bool,
     query: impl FnOnce(u64) -> Option<windows::Win32::System::Memory::MEMORY_BASIC_INFORMATION>,
 ) -> Option<windows::Win32::System::Memory::MEMORY_BASIC_INFORMATION> {
-    if unmapped_gpu_page(at) {
+    if gpu_page(at) {
         return None;
     }
     query(at).filter(|region| region.State == windows::Win32::System::Memory::MEM_COMMIT)
@@ -207,7 +228,7 @@ pub(super) fn committed_region(
 /// not shrink with it.
 pub(super) fn committed_run(at: u64, limit: u64) -> Option<(u64, u64)> {
     use windows::Win32::System::Memory::MEMORY_BASIC_INFORMATION;
-    let committed = |at: u64| committed_region(at, super::super::unmapped_gpu_page, query_region);
+    let committed = |at: u64| committed_region(at, |at| super::super::gpu_page_for(at, Access::Gpu), query_region);
     // `BaseAddress` is the queried page; the region continues for `RegionSize`.
     let region_end =
         |region: &MEMORY_BASIC_INFORMATION| (region.BaseAddress.addr() as u64).checked_add(region.RegionSize as u64);
@@ -361,6 +382,30 @@ pub(crate) unsafe fn command_buffer_address_flags(
 ) -> windows::core::Result<(Option<ID3D12Resource>, u64)> {
     // SAFETY: the caller passes a live guest `Device` (`# Safety`).
     imported(unsafe { &*device.cast::<Device>() }, address, bytes, flags, false)
+}
+
+/// As `command_buffer_address`, for a buffer the CPU reads through its own
+/// mapping (`Map`), such as the word a memory wait compares.
+///
+/// # Safety
+///
+/// `device` must point to a live guest `Device`.
+pub(crate) unsafe fn mapped_buffer_address(
+    device: *mut c_void,
+    address: u64,
+    bytes: u64,
+) -> windows::core::Result<(Option<ID3D12Resource>, u64)> {
+    // SAFETY: the caller passes a live guest `Device` (`# Safety`).
+    let device = unsafe { &*device.cast::<Device>() };
+    let Some(buffer) =
+        located_buffer(device, address, bytes, 1, false, D3D12_RESOURCE_FLAG_NONE, false, Access::Mapped)?
+    else {
+        return Ok((None, address));
+    };
+    // SAFETY: the resource is live; the call only reads its GPU address.
+    let host = unsafe { buffer.native.GetGPUVirtualAddress() } + buffer.offset(address);
+    device.state.command_imports.lock().unwrap_or_else(|e| e.into_inner()).keep(&buffer);
+    Ok((Some(buffer.native.clone()), host))
 }
 
 fn imported(

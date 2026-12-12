@@ -20,7 +20,7 @@ pub(super) const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 /// heap, so queued work that names a reserved image has to hold both.
 pub(super) struct Held {
     _image: ID3D12Resource,
-    _heaps: Vec<Piece>,
+    _heaps: Option<Arc<Vec<Piece>>>,
 }
 
 /// Memory under part of a reserved image: a heap of its own, or tiles from a
@@ -30,6 +30,9 @@ pub(super) struct Held {
 pub(super) enum Piece {
     Own(ID3D12Heap),
     Pooled(Arc<super::tile_pool::Tiles>),
+    /// The tile of one physical page, which images over that page share
+    /// (`shared_tiles`).
+    Shared(Arc<super::shared_tiles::Shared>),
 }
 
 impl Piece {
@@ -37,6 +40,7 @@ impl Piece {
         match self {
             Self::Own(heap) => heap,
             Self::Pooled(tiles) => tiles.heap(),
+            Self::Shared(tile) => tile.heap(),
         }
     }
 }
@@ -58,18 +62,32 @@ pub(super) enum Residency {
         checked_gen: Arc<AtomicU64>,
         /// The image's description, where the next texture of it may take it.
         recycle: Option<super::recycle::Key>,
+        /// Set once a batch may have written the image, whose contents title
+        /// memory may then not hold.
+        written: Arc<AtomicBool>,
     },
 }
 
 /// The heaps under a reserved image: one, and one more each time larger mips
 /// are mapped later.
 pub(super) struct Backing {
-    heaps: Vec<Piece>,
+    /// Shared with the work that holds them (`hold`), which takes them all
+    /// for every image a batch reads.
+    heaps: Arc<Vec<Piece>>,
     /// The first mip with memory.
     first: u32,
     /// Tiles with memory.
     tiles: u32,
     system: bool,
+    /// The pages an image mapped through shared tiles was mapped over.
+    pages: Option<Vec<Option<u64>>>,
+}
+
+impl Backing {
+    /// The bytes mapped, and whether any of them are in system memory.
+    pub(super) fn bytes(&self) -> (u64, bool) {
+        (u64::from(self.tiles) * TILE, self.system)
+    }
 }
 
 /// One run of tiles to map: a standard mip as a box, or the packed tail.
@@ -100,6 +118,13 @@ pub(super) fn regions(standard: &[(u32, u16, u16)], tail: u32, first: u32, mappe
         regions.push(Region { subresource: count, tiles: tail, shape: None });
     }
     regions
+}
+
+/// The card memory mapping `tiles` adds when the card pool holds no free tiles
+/// for them: a heap of their own, or a whole new pool heap, whose other tiles
+/// later images take without a charge.
+pub(super) fn card_charge(tiles: u32, pooled: bool) -> u64 {
+    if pooled { u64::from(super::tile_pool::HEAP_TILES) * TILE } else { u64::from(tiles) * TILE }
 }
 
 /// Where an image's memory is, with its size where the image was reserved.
@@ -195,7 +220,7 @@ pub(super) fn reserve(
 }
 
 /// A heap of `bytes` for a reserved image, on the card or in system memory.
-fn heap(device: &ID3D12Device, bytes: u64, system: bool) -> Result<ID3D12Heap> {
+pub(super) fn heap(device: &ID3D12Device, bytes: u64, system: bool) -> Result<ID3D12Heap> {
     let properties = if system {
         // vkd3d-proton puts a system-pool heap on the card all the same when
         // it has no CPU access, so this one asks for write-combined access.
@@ -226,7 +251,7 @@ fn heap(device: &ID3D12Device, bytes: u64, system: bool) -> Result<ID3D12Heap> {
 }
 
 /// The tile shapes of an image's unpacked mips and the packed tail's tiles.
-fn tiling(device: &ID3D12Device, native: &ID3D12Resource) -> (Vec<(u32, u16, u16)>, u32) {
+pub(super) fn tiling(device: &ID3D12Device, native: &ID3D12Resource) -> (Vec<(u32, u16, u16)>, u32) {
     let mut packed = D3D12_PACKED_MIP_INFO::default();
     // SAFETY: the description is a COM result of a live resource.
     let mut count = u32::from(unsafe { native.GetDesc() }.MipLevels);
@@ -250,7 +275,54 @@ impl Residency {
             mapped_first: Arc::new(AtomicU32::new(u32::MAX)),
             checked_gen: Arc::new(AtomicU64::new(u64::MAX)),
             recycle,
+            written: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Note that a batch may write the image.
+    pub(super) fn note_written(&self) {
+        if let Self::Reserved { written, .. } = self {
+            written.store(true, Ordering::Release);
+        }
+    }
+
+    /// Whether `let_go` may take the memory from under the image: a backed
+    /// reserved image only one texture holds, which nothing renders to or
+    /// writes through a view (it has a `recycle` key) and no batch wrote.
+    pub(super) fn may_let_go(&self) -> bool {
+        matches!(self, Self::Reserved { backing, mapped_first, written, recycle: Some(_), .. }
+            if Arc::strong_count(backing) == 1
+                && !written.load(Ordering::Acquire)
+                && mapped_first.load(Ordering::Acquire) != u32::MAX)
+    }
+
+    /// Whether any of the image's memory is in a draining pool heap
+    /// (`tile_pool::drain`).
+    pub(super) fn draining(&self) -> bool {
+        let Self::Reserved { backing, .. } = self else { return false };
+        lock(backing).as_ref().is_some_and(|backing| {
+            backing.heaps.iter().any(|piece| match piece {
+                Piece::Pooled(tiles) => tiles.draining(),
+                Piece::Shared(tile) => tile.draining(),
+                Piece::Own(_) => false,
+            })
+        })
+    }
+
+    /// Take the memory from under an image `may_let_go` allows, leaving it
+    /// unbacked as before its first use. Returns its tile count and the
+    /// memory. The caller maps the tiles to NULL ahead of any later work and
+    /// keeps the memory until that binding has run.
+    pub(super) fn let_go(&self) -> Option<(u32, Backing)> {
+        if !self.may_let_go() {
+            return None;
+        }
+        let Self::Reserved { tiles, backing, mapped_first, checked_gen, .. } = self else { return None };
+        let taken = lock(backing).take()?;
+        mapped_first.store(u32::MAX, Ordering::Release);
+        checked_gen.store(u64::MAX, Ordering::Release);
+        BACKED_BYTES.fetch_sub(taken.bytes().0, Ordering::Relaxed);
+        Some((*tiles, taken))
     }
 
     /// For the last texture holding a reserved image that can be handed on:
@@ -396,8 +468,13 @@ impl Residency {
             return Ok(false);
         }
         let bytes = u64::from(tiles) * TILE;
-        let mut system = room.spill(bytes, flags);
-        let piece = if tiles < super::tile_pool::POOLED_BELOW && super::tile_pool::enabled() {
+        let pooled = tiles < super::tile_pool::POOLED_BELOW && super::tile_pool::enabled();
+        // Free tiles the card pool holds cost no room.
+        let held = pooled.then(|| super::tile_pool::take_held(tiles)).flatten();
+        let mut system = held.is_none() && room.spill(card_charge(tiles, pooled), flags);
+        let piece = if let Some(held) = held {
+            Piece::Pooled(held)
+        } else if pooled {
             match super::tile_pool::take(device, tiles, system, heap) {
                 Ok(tiles) => Piece::Pooled(tiles),
                 // A driver that refuses the system heap keeps the image on the card.
@@ -439,6 +516,8 @@ impl Residency {
         let runs = match &piece {
             Piece::Own(_) => vec![(0, tiles)],
             Piece::Pooled(pooled) => pooled.runs().to_vec(),
+            // `map_shared` alone maps shared tiles.
+            Piece::Shared(_) => return Err(windows::Win32::Foundation::E_UNEXPECTED.into()),
         };
         let range_flags = vec![D3D12_TILE_RANGE_FLAG_NONE; runs.len()];
         let offsets: Vec<u32> = runs.iter().map(|run| run.0).collect();
@@ -464,13 +543,13 @@ impl Residency {
         });
         match backing.as_mut() {
             Some(backing) => {
-                backing.heaps.push(piece);
+                Arc::make_mut(&mut backing.heaps).push(piece);
                 backing.first = first;
                 backing.tiles += tiles;
                 backing.system |= system;
             }
             None => {
-                *backing = Some(Backing { heaps: vec![piece], first, tiles, system });
+                *backing = Some(Backing { heaps: Arc::new(vec![piece]), first, tiles, system, pages: None });
                 report("first use", BACKED.fetch_add(1, Ordering::Relaxed) + 1);
             }
         }
@@ -485,14 +564,116 @@ impl Residency {
     }
 }
 
+impl Residency {
+    /// The shared tiles under the image, and whether it has tiles of its own
+    /// too. `None` when it maps no shared tile.
+    /// The pieces under a backed reserved image, looked at under its lock.
+    pub(super) fn with_pieces<R>(&self, look: impl FnOnce(&[Piece]) -> R) -> Option<R> {
+        let Self::Reserved { backing, .. } = self else { return None };
+        lock(backing).as_ref().map(|backing| look(&backing.heaps))
+    }
+
+    pub(super) fn shared_tiles(&self) -> Option<(Vec<Arc<super::shared_tiles::Shared>>, bool)> {
+        let Self::Reserved { backing, .. } = self else { return None };
+        let backing = lock(backing);
+        let heaps = &backing.as_ref()?.heaps;
+        let shared: Vec<_> = heaps
+            .iter()
+            .filter_map(|piece| if let Piece::Shared(tile) = piece { Some(tile.clone()) } else { None })
+            .collect();
+        let private = heaps.iter().any(|piece| !matches!(piece, Piece::Shared(_)));
+        (!shared.is_empty()).then_some((shared, private))
+    }
+
+    /// Whether the image maps shared tiles over pages other than `pages`: the
+    /// title has mapped other pages under it since.
+    pub(super) fn shared_over_other_pages(&self, pages: &[Option<u64>]) -> bool {
+        let Self::Reserved { backing, .. } = self else { return false };
+        lock(backing).as_ref().and_then(|backing| backing.pages.as_deref()).is_some_and(|mapped| mapped != pages)
+    }
+
+    /// Take an image's shared mapping from under it, leaving it unbacked, so
+    /// that its next backing maps the tiles of the pages under it now. Its
+    /// next binding is ordered after all work queued before, and queued work
+    /// that names the image holds what it mapped (`Held`).
+    pub(super) fn release_shared(&self) {
+        let Self::Reserved { backing, mapped_first, checked_gen, .. } = self else { return };
+        let mut backing = lock(backing);
+        if backing.as_ref().is_some_and(|backing| backing.pages.is_some())
+            && let Some(taken) = backing.take()
+        {
+            mapped_first.store(u32::MAX, Ordering::Release);
+            checked_gen.store(u64::MAX, Ordering::Release);
+            BACKED_BYTES.fetch_sub(taken.bytes().0, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether a batch may have written the image (`note_written`).
+    pub(super) fn was_written(&self) -> bool {
+        matches!(self, Self::Reserved { written, .. } if written.load(Ordering::Acquire))
+    }
+
+    /// Map a whole reserved image through shared tiles (`shared_tiles`): tile
+    /// *t* on the tile of `pages[t]`, the page under console byte offset *t* ×
+    /// 64 KiB, and the rest on tiles of its own. `None` when the image cannot
+    /// take them: not reserved, already mapped, of several array slices or
+    /// samples, with more tiles of its own than one pool heap holds, or a
+    /// sampled image the card has no `room` for. The caller then maps it as
+    /// before, which puts such an image in system memory.
+    pub(super) fn map_shared(
+        &self,
+        device: &ID3D12Device,
+        native: &ID3D12Resource,
+        desc: &D3D12_RESOURCE_DESC,
+        pages: &[Option<u64>],
+        room: &mut budget::Room,
+    ) -> Result<Option<()>> {
+        use super::shared_tiles::{self, Slot};
+        let Self::Reserved { tiles: total, backing, whole, mapped_first, checked_gen, .. } = self else {
+            return Ok(None);
+        };
+        let one_slice = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D || desc.DepthOrArraySize == 1;
+        if !one_slice || desc.SampleDesc.Count != 1 {
+            return Ok(None);
+        }
+        let mut backing = lock(backing);
+        if backing.is_some() {
+            return Ok(None);
+        }
+        let slots = shared_tiles::slots(*total, pages);
+        let own = u32::try_from(slots.iter().filter(|slot| **slot == Slot::Private).count()).unwrap_or(u32::MAX);
+        if own >= super::tile_pool::HEAP_TILES || room.spill(card_charge(*total, false), desc.Flags) {
+            return Ok(None);
+        }
+        let (standard, tail) = tiling(device, native);
+        let private = (own != 0).then(|| super::tile_pool::take(device, own, false, heap)).transpose()?;
+        let make = || super::tile_pool::take(device, 1, false, heap);
+        let store = shared_tiles::store(device);
+        let mapped = shared_tiles::map(device, native, (&standard, tail), &slots, store, make, private)?;
+        let mut heaps: Vec<Piece> = mapped.shared.into_iter().map(Piece::Shared).collect();
+        heaps.extend(mapped.private.map(Piece::Pooled));
+        *backing = Some(Backing {
+            heaps: Arc::new(heaps),
+            first: 0,
+            tiles: *total,
+            system: false,
+            pages: Some(pages.to_vec()),
+        });
+        whole.store(true, Ordering::Release);
+        mapped_first.store(0, Ordering::Release);
+        checked_gen.store(u64::MAX, Ordering::Release);
+        report("first use", BACKED.fetch_add(1, Ordering::Relaxed) + 1);
+        BACKED_BYTES.fetch_add(u64::from(*total) * TILE, Ordering::Relaxed);
+        Ok(Some(()))
+    }
+}
+
 impl Texture {
     /// What queued work must keep until the GPU has finished with this image.
     pub(super) fn hold(&self) -> Held {
         let heaps = match &self.residency {
-            Residency::Committed => Vec::new(),
-            Residency::Reserved { backing, .. } => {
-                lock(backing).as_ref().map_or_else(Vec::new, |backing| backing.heaps.clone())
-            }
+            Residency::Committed => None,
+            Residency::Reserved { backing, .. } => lock(backing).as_ref().map(|backing| backing.heaps.clone()),
         };
         Held { _image: self.native.clone(), _heaps: heaps }
     }
@@ -509,6 +690,16 @@ impl super::upload::Transfer {
     ) -> Result<()> {
         if let Some(error) = self.failed {
             return Err(error.into());
+        }
+        // An image whose pages the title remapped takes the tiles of the new
+        // pages (`shared_tiles`).
+        for texture in textures {
+            if texture.residency.shared_tiles().is_some()
+                && super::shared_tiles::pages_of(texture)
+                    .is_some_and(|pages| texture.residency.shared_over_other_pages(&pages))
+            {
+                texture.residency.release_shared();
+            }
         }
         let generation = images.generation.load(Ordering::Acquire);
         if !textures.iter().any(|texture| texture.residency.needs_check(generation)) {
@@ -541,7 +732,13 @@ impl super::upload::Transfer {
         // A failure still has to cover the mappings queued before it.
         let result = wanted.into_iter().try_for_each(|(texture, first)| {
             let flags = texture.desc.Flags;
-            if texture.residency.map(device, &texture.native, flags, first, &mut room)? {
+            let shared = match super::shared_tiles::pages_of(texture) {
+                Some(pages) => {
+                    texture.residency.map_shared(device, &texture.native, &texture.desc, &pages, &mut room)?.is_some()
+                }
+                None => false,
+            };
+            if shared || texture.residency.map(device, &texture.native, flags, first, &mut room)? {
                 // Newly mapped mips hold nothing yet, whatever the write watch says.
                 texture.noted.store(true, Ordering::Release);
                 mapped.push(texture);

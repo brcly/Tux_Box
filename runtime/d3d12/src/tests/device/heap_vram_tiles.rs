@@ -143,6 +143,8 @@ fn a_page_with_a_copy_keeps_gpu_writes_in_video_memory_until_its_copy_ends() {
     assert_ne!(heap.as_raw(), host.as_raw(), "a new page's tiles bind its copy");
     let again = attach(&device, GpuTile::for_test(host.clone(), 0, page.0 as u64));
     assert_eq!(again.bound().0.as_raw(), heap.as_raw(), "every tile of the page binds the same copy");
+    let pages: std::collections::HashSet<u64> = [page.0 as u64, page.0 as u64 + TILE_BYTES].into();
+    assert_eq!(copied_among(&pages), 1, "the ledger finds the page's copy and no other");
 
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -192,6 +194,7 @@ fn a_page_with_a_copy_keeps_gpu_writes_in_video_memory_until_its_copy_ends() {
     let demotion = take_demotions().unwrap().expect("the touched page's copy ends");
     assert_eq!(demotion.copies.len(), 1);
     assert_eq!(tile.bound().0.as_raw(), host.as_raw(), "from now on the tile binds the host page");
+    assert_eq!(copied_among(&pages), 0, "an ended copy is not counted");
     let back = copies_back(&device, &demotion).unwrap().expect("an untouched copy goes back");
     let copy_back = |queue: &ID3D12CommandQueue| {
         unsafe { queue.ExecuteCommandLists(&[Some(back.list.cast().unwrap())]) };
@@ -318,6 +321,93 @@ fn a_page_the_cpu_writes_often_goes_back_to_host_memory() {
     drop(demotion);
     drop(tile);
     // The registry remembers the page's address; no other test's page gets it.
+    core::mem::forget(page);
+    TEST_EXPORTS.set(None);
+}
+
+/// The copies' heaps are video memory the ledger has to show: run 377 held
+/// 2 GiB of them, outside every category.
+#[test]
+#[cfg_attr(miri, ignore = "Miri cannot call D3D12CreateDevice")]
+fn a_slab_of_copies_is_charged_to_the_ledger() {
+    let Some(device) = hardware_device() else {
+        println!("no hardware adapter");
+        return;
+    };
+    let slab = Slab::new(&device).unwrap();
+    let text = crate::device::charges::text();
+    assert!(text.contains("tile copies"), "{text}");
+    drop(slab);
+}
+
+/// Where the stand-in XMem put the home copy: a page standing for the
+/// title's address.
+/// Forget what earlier tests left in the registry for `host`.
+fn forget_address(host: u64) {
+    let mut registry = registry();
+    registry.never.remove(&host);
+    registry.slots.remove(&host);
+}
+
+static HOME_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+unsafe extern "system" fn home(host: u64, copy: u64) -> i32 {
+    // As XMem: fill the copy, then its mapping moves to the title's address.
+    unsafe { guard(host, copy) };
+    let title = HOME_AT.load(std::sync::atomic::Ordering::Acquire);
+    unsafe { core::ptr::copy_nonoverlapping(copy as *const u8, title as *mut u8, TILE_BYTES as usize) };
+    unsafe { core::ptr::write_bytes(copy as *mut u8, 0xee, TILE_BYTES as usize) };
+    2
+}
+
+unsafe extern "system" fn copy_access(_: u64, offset: u64, buffer: *mut u8, bytes: u64, write: i32) -> i32 {
+    let at = (HOME_AT.load(std::sync::atomic::Ordering::Acquire) + offset) as *mut u8;
+    let bytes = bytes as usize;
+    unsafe {
+        if write != 0 {
+            core::ptr::copy_nonoverlapping(buffer.cast_const(), at, bytes);
+        } else {
+            core::ptr::copy_nonoverlapping(at.cast_const(), buffer, bytes);
+        }
+    }
+    2
+}
+
+unsafe extern "system" fn home_counts(out: *mut [u64; 4]) {
+    unsafe { out.write([0; 4]) };
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "calls CreateDXGIFactory1, which Miri cannot emulate")]
+fn a_tile_on_a_home_copy_reads_and_writes_it_at_the_title_address() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(device) = hardware_device() else { return };
+    let title = HostPage::new(0);
+    HOME_AT.store(title.0 as u64, std::sync::atomic::Ordering::Release);
+    TEST_EXPORTS.set(Some(Exports {
+        home: Some((home, copy_access, home_counts)),
+        ..Exports::new(guard, pending, touched, demote, finish)
+    }));
+    let page = HostPage::new(0xaa);
+    let host: ID3D12Heap = unsafe {
+        device.cast::<ID3D12Device13>().unwrap().OpenExistingHeapFromAddress1(page.0.cast(), TILE_BYTES as usize)
+    }
+    .unwrap();
+    // The registry is the process's, and outlives pages earlier tests gave
+    // back: one of them may have left this address refused.
+    forget_address(page.0 as u64);
+    let tile = attach(&device, GpuTile::for_test(host.clone(), 0, page.0 as u64));
+    assert_ne!(tile.bound().0.as_raw(), host.as_raw(), "the page has a copy");
+    let mut seen = [0u8; 1];
+    assert!(tile.read(4, &mut seen));
+    assert_eq!(seen, [0xaa], "the copy's bytes, read where the copy now is");
+    tile.write(8, &[0x5c]).unwrap();
+    assert_eq!(title.bytes()[8], 0x5c, "a write reaches the copy at the title's address");
+    assert_eq!(page.bytes()[8], 0xaa, "and not the host page, out of date while the copy is its home");
+    // End the copy before its page goes, as a touch would.
+    TOUCHED.lock().unwrap().push(page.0 as u64);
+    drop(take_demotions().unwrap().expect("the page's copy ends"));
+    drop(tile);
     core::mem::forget(page);
     TEST_EXPORTS.set(None);
 }

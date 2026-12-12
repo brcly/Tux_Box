@@ -28,6 +28,7 @@ pub(super) unsafe extern "system" fn pipeline(list: &List, object: *mut c_void) 
     state.bindings.draw_trace = None;
     state.bindings.null_usage = None;
     state.bindings.trace_name = None;
+    state.bindings.writes_no_memory = false;
     state.bindings.skip_draws = false;
     // SAFETY: `native` is a live state object this list keeps in its bindings, and `host` is open.
     unsafe {

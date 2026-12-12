@@ -23,13 +23,14 @@ mod backing;
 mod classes;
 mod copy_mappings;
 mod cpu_guard;
-mod kernel_io;
+pub(crate) mod kernel_io;
 mod private_alias_veh;
 mod private_views;
 mod reservations;
 mod vram_guard;
 pub(super) use allocation::{mapped_tag, physical_bounds};
-pub(super) use reservations::record_allocation;
+pub(super) use reservations::{graphics_heaps, record_allocation};
+pub(crate) use vram_guard::before_unmap;
 
 pub(super) fn is_live_aperture(at: usize) -> bool {
     POOL.lock().unwrap_or_else(|e| e.into_inner()).aperture_kind(at).is_some()
@@ -153,15 +154,8 @@ static POOL: LazyLock<Mutex<Pool>> = LazyLock::new(|| Mutex::new(Pool::default()
 static RETURNED_TO_SYSTEM: AtomicU64 = AtomicU64::new(0);
 
 fn available_memory() -> Result<u64, u32> {
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    let mut info = MEMORYSTATUSEX {
-        dwLength: u32::try_from(size_of::<MEMORYSTATUSEX>()).expect("a small record"),
-        ..Default::default()
-    };
-    // SAFETY: `info` is a local `MEMORYSTATUSEX` with its length field set, as the call requires.
-    if unsafe { GlobalMemoryStatusEx(&mut info) } == 0 {
-        return Err(crate::last_error());
-    }
+    // The PC's figures: the title may be shown only its partition (`console_memory`).
+    let info = crate::console_memory::host_status().ok_or(windows_sys::Win32::Foundation::ERROR_NOT_SUPPORTED)?;
     Ok(info.ullAvailPhys.min(info.ullAvailPageFile))
 }
 
@@ -703,18 +697,39 @@ pub unsafe extern "system" fn write_pages(
     // copy is not refreshed until the write has landed.
     let written = &tokens[offset / PAGE..(offset + len).div_ceil(PAGE)];
     vram_guard::kernel_write(written, true);
-    vram_guard::kernel_access(written.to_vec(), false);
-    // SAFETY: the caller's contract (`# Safety`), and `tokens` covers the range (checked above).
-    let result = unsafe { write_pages_locked(tokens, offset, data, len) };
+    // A page at home takes the write in its copy (`write_pages_locked`).
+    let reaches = written.iter().map(|&token| vram_guard::Reach { token, title_view: true }).collect();
+    vram_guard::kernel_access(reaches, false);
+    let (mut offset, mut done) = (offset, 0);
+    let result = loop {
+        // SAFETY: the caller's contract (`# Safety`), and `tokens` covers the range (checked above).
+        match unsafe { write_pages_locked(tokens, offset, data.add(done), len - done) } {
+            Ok(result) => break result,
+            // A page left its home since the look above: its copy's bytes come in, without the pool's lock,
+            // and the write goes on from that page.
+            Err(Partial { done: more, token }) => {
+                vram_guard::kernel_access(vec![vram_guard::Reach { token, title_view: false }], false);
+                offset += more;
+                done += more;
+            }
+        }
+    };
     vram_guard::kernel_write(written, false);
     result
+}
+
+/// How far `write_pages_locked` got before a page whose bytes are in a GPU
+/// copy, not in the page: `token`, at `done` bytes into the write.
+struct Partial {
+    done: usize,
+    token: u64,
 }
 
 /// `write_pages` once any copy of the pages has come back.
 ///
 /// # Safety
 /// As `write_pages`, with `tokens` covering `offset..offset + len`.
-unsafe fn write_pages_locked(tokens: &[u64], offset: usize, data: *const u8, len: usize) -> i32 {
+unsafe fn write_pages_locked(tokens: &[u64], offset: usize, data: *const u8, len: usize) -> Result<i32, Partial> {
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     let (mut index, mut within, mut done) = (offset / PAGE, offset % PAGE, 0usize);
     while done < len {
@@ -724,7 +739,7 @@ unsafe fn write_pages_locked(tokens: &[u64], offset: usize, data: *const u8, len
         // private committed copy, not in its section. Write there, or the next
         // unmap saves the stale copy over this write.
         let Some(page) = pool.pages.get_mut(&token) else {
-            return failure(ERROR_INVALID_ADDRESS);
+            return Ok(failure(ERROR_INVALID_ADDRESS));
         };
         let dst = match &page.backing {
             PageBacking::PrivateView(at) => Some(*at),
@@ -733,20 +748,31 @@ unsafe fn write_pages_locked(tokens: &[u64], offset: usize, data: *const u8, len
         };
         // SAFETY: `data` has `len` bytes; `chunk` stays inside one page.
         let src = unsafe { data.add(done) };
-        if let Some(at) = dst {
-            // SAFETY: the live private page/arena is committed read-write.
-            unsafe { ptr::copy_nonoverlapping(src, (at + within) as *mut u8, chunk) };
-        } else if !page.saved.is_empty() {
-            // SAFETY: `saved` holds `PAGE` bytes (the pool invariants) and `within + chunk <= PAGE`; `src`
-            // holds `chunk` readable bytes (above).
-            unsafe { ptr::copy_nonoverlapping(src, page.saved.as_mut_ptr().add(within), chunk) };
-        } else {
-            // SAFETY: `src` holds `chunk` readable bytes: `data` holds `len` (`# Safety`) and `done + chunk
-            // <= len`.
-            if let Err(e) = unsafe { page.section.write_at(page.offset + within as u64, src, chunk) } {
-                return failure(e);
+        let section = matches!(page.backing, PageBacking::SharedSection);
+        // SAFETY: `src` holds `chunk` bytes and `within + chunk <= PAGE`.
+        let home = section && unsafe { vram_guard::write_home(token, within, src, chunk) };
+        if section && !home && vram_guard::copy_holds_bytes(token) {
+            return Err(Partial { done, token });
+        }
+        let Some(page) = pool.pages.get_mut(&token) else {
+            return Ok(failure(ERROR_INVALID_ADDRESS));
+        };
+        if !home {
+            if let Some(at) = dst {
+                // SAFETY: the live private page/arena is committed read-write.
+                unsafe { ptr::copy_nonoverlapping(src, (at + within) as *mut u8, chunk) };
+            } else if !page.saved.is_empty() {
+                // SAFETY: `saved` holds `PAGE` bytes (the pool invariants) and `within + chunk <= PAGE`;
+                // `src` holds `chunk` readable bytes (above).
+                unsafe { ptr::copy_nonoverlapping(src, page.saved.as_mut_ptr().add(within), chunk) };
+            } else {
+                // SAFETY: `src` holds `chunk` readable bytes: `data` holds `len` (`# Safety`) and `done +
+                // chunk <= len`.
+                if let Err(e) = unsafe { page.section.write_at(page.offset + within as u64, src, chunk) } {
+                    return Ok(failure(e));
+                }
+                page.has_section_data = true;
             }
-            page.has_section_data = true;
         }
         // Wherever the bytes went, every watch over this page must look again.
         pool.note_write(token);
@@ -754,7 +780,7 @@ unsafe fn write_pages_locked(tokens: &[u64], offset: usize, data: *const u8, len
         index += 1;
         within = 0;
     }
-    1
+    Ok(1)
 }
 
 /// # Safety

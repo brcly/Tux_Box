@@ -41,13 +41,7 @@ fn parse_slots(value: Option<&str>) -> Option<usize> {
 
 #[cfg(windows)]
 fn available_memory() -> Option<u64> {
-    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    let mut status = MEMORYSTATUSEX {
-        dwLength: u32::try_from(std::mem::size_of::<MEMORYSTATUSEX>()).expect("a small record"),
-        ..Default::default()
-    };
-    // SAFETY: the initialized structure is writable for the duration of the call.
-    unsafe { GlobalMemoryStatusEx(&mut status) }.ok()?;
+    let status = crate::performance::host_memory_status()?;
     Some(status.ullAvailPhys.min(status.ullAvailPageFile))
 }
 

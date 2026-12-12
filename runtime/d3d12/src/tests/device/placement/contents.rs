@@ -76,8 +76,8 @@ fn zeros_of_different_lengths_differ() {
 
 #[test]
 fn a_digest_built_from_pieces_equals_the_whole() {
-    let bytes: Vec<u8> = (0..4096 + 77).map(|i| (i * 131 % 251) as u8).collect();
-    for length in [0, 1, 31, 32, 33, 95, 96, 4096, bytes.len()] {
+    let bytes: Vec<u8> = (0..3 * 4096 + 77).map(|i| (i * 131 % 251) as u8).collect();
+    for length in [0, 1, 31, 32, 33, 95, 96, 4095, 4096, 4097, 8192 + 40, bytes.len()] {
         let whole = Digest::of(&bytes[..length]);
         for step in [1, 3, 7, 32, 33, 100, 1000] {
             let mut hasher = Hasher::new();
@@ -99,6 +99,22 @@ fn a_digest_built_from_pieces_equals_the_whole() {
     }
 }
 
+/// The GPU digests each 4 KiB chunk of a mip on its own and the CPU folds
+/// them in order (`queue_copies::into_title`), so a digest must be exactly
+/// that fold.
+#[test]
+fn a_digest_is_the_fold_of_its_4_kib_chunks() {
+    let bytes: Vec<u8> = (0..5 * 4096 + 13).map(|i| (i * 37 % 253) as u8).collect();
+    for length in [0, 1, 32, 100, 4096, 4097, 2 * 4096, bytes.len()] {
+        let chunks: Vec<[u64; 4]> = bytes[..length].chunks(4096).map(super::digest::chunk_lanes).collect();
+        assert_eq!(Digest::from_chunks(&chunks, length), Digest::of(&bytes[..length]), "length {length}");
+    }
+    // Chunks digested in another order give another digest.
+    let mut chunks: Vec<[u64; 4]> = bytes[..2 * 4096].chunks(4096).map(super::digest::chunk_lanes).collect();
+    chunks.swap(0, 1);
+    assert_ne!(Digest::from_chunks(&chunks, 2 * 4096), Digest::of(&bytes[..2 * 4096]));
+}
+
 #[test]
 #[cfg_attr(miri, ignore = "calls GetModuleHandleW, which Miri cannot emulate")]
 fn a_guarded_digest_of_guest_memory_equals_the_digest_of_a_copy() {
@@ -113,7 +129,7 @@ fn a_guarded_digest_of_guest_memory_equals_the_digest_of_a_copy() {
     let memory = unsafe { std::slice::from_raw_parts_mut(base, 3 * PAGE) };
     memory.iter_mut().enumerate().for_each(|(i, b)| *b = (i * 7 + i / 251) as u8);
     for (start, length) in [(0, 0), (0, 1), (3, 29), (5, 64), (31, 33), (0, 3 * PAGE), (17, 2 * PAGE + 100)] {
-        for split in [0, 1, 32, 45] {
+        for split in [0, 1, 32, 45, 4097] {
             let split = split.min(length);
             let mut hasher = Hasher::new();
             unsafe {

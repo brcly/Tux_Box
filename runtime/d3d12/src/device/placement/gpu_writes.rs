@@ -185,7 +185,9 @@ pub(super) fn any_import_overlaps(range: &Range<u64>) -> bool {
     let mut found = false;
     with(|writes| {
         if let Some(writes) = writes.as_ref() {
-            found = writes.writable.iter().any(|(r, _, import, _)| import.strong_count() != 0 && overlaps(r, range));
+            // The range first: each import's count sits in its own allocation,
+            // and most of a long list lies elsewhere (run 394).
+            found = writes.writable.iter().any(|(r, _, import, _)| overlaps(r, range) && import.strong_count() != 0);
         }
     });
     found

@@ -136,3 +136,45 @@ fn raise_peak(total: u64) {
         }
     }
 }
+
+/// For the provider's memory log: all memory the title holds through XMem,
+/// and the share of it that is ordinary committed virtual memory. The rest of
+/// the process's private commit belongs to Wine, the provider or the driver.
+///
+/// # Safety
+///
+/// `out` must be valid for writing two u64s.
+#[unsafe(export_name = "TuxBoxTitleMemoryBytes")]
+pub(crate) unsafe extern "system" fn title_memory_bytes(out: *mut [u64; 2]) {
+    let (virtual_bytes, _) = committed::current();
+    let used = USED.load(Ordering::Acquire).saturating_add(virtual_bytes);
+    // SAFETY: the caller passes a writable [u64; 2] (`# Safety`).
+    unsafe { out.write([used, virtual_bytes]) };
+}
+
+/// For the provider's region ledger: the allocation base of every private
+/// allocation XMem made for the title. Writes up to `capacity` bases into
+/// `out` and returns how many there are, so a caller can retry with room.
+///
+/// # Safety
+///
+/// `out` must be valid for writing `capacity` usizes, or null with `capacity` 0.
+#[unsafe(export_name = "TuxBoxTitleAllocationBases")]
+pub(crate) unsafe extern "system" fn title_allocation_bases(out: *mut usize, capacity: usize) -> usize {
+    let mut bases = Vec::new();
+    committed::bases(&mut bases);
+    crate::virtual_memory::title_bases(&mut bases);
+    crate::pools::bases(&mut bases);
+    bases.sort_unstable();
+    bases.dedup();
+    if !out.is_null() {
+        let written = bases.len().min(capacity);
+        // SAFETY: the caller's `out` holds `capacity` usizes (`# Safety`), and `written <= capacity`.
+        unsafe { core::ptr::copy_nonoverlapping(bases.as_ptr(), out, written) };
+    }
+    bases.len()
+}
+
+#[cfg(test)]
+#[path = "tests/title_memory.rs"]
+mod tests;

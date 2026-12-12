@@ -6,16 +6,22 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
 
-/// Three 64x64 textures at adjacent 64 KiB-aligned addresses.
+/// Three 256x256 textures, four pages each, at adjacent 64 KiB-aligned
+/// addresses. The page tables the tests give them name fewer pages.
 fn textures(run: impl FnOnce(Vec<Arc<Texture>>)) {
+    made(256, 65536, run);
+}
+
+/// Three `size`x`size` textures `apart` bytes or more apart.
+fn made(size: u64, apart: u64, run: impl FnOnce(Vec<Arc<Texture>>)) {
     let Some(device) = crate::device::placement::tests::hardware_device() else {
         println!("no hardware adapter");
         return;
     };
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-        Width: 64,
-        Height: 64,
+        Width: size,
+        Height: size as u32,
         DepthOrArraySize: 1,
         MipLevels: 1,
         Format: DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -25,7 +31,7 @@ fn textures(run: impl FnOnce(Vec<Arc<Texture>>)) {
         ..Default::default()
     };
     let plane = color_plane(&desc).unwrap();
-    let stride = plane.size.next_multiple_of(65536.max(plane.alignment));
+    let stride = plane.size.max(apart).next_multiple_of(plane.alignment);
     let mem = unsafe { VirtualAlloc(None, stride as usize * 4, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
     assert!(!mem.is_null());
     let first = (mem as u64).next_multiple_of(65536.max(plane.alignment));
@@ -201,5 +207,27 @@ fn imports_are_checked_when_an_owner_is_written_and_when_new_ones_appear() {
         let new = t[2].range();
         let plan = ahead.plan(&[], &[], |seen| (vec![new.clone()], seen + 1), hosts(&table));
         assert_eq!(keys(&plan.publish), keys(&t[2..]), "an owner under a new import");
+    });
+}
+
+/// Two small images packed into one page own only their own bytes: writing
+/// one leaves the other current, and reading one publishes only owners of
+/// its bytes (run 480).
+#[test]
+#[cfg_attr(miri, ignore = "calls CreateDXGIFactory1, which Miri cannot emulate")]
+fn images_packed_into_one_page_own_only_their_bytes() {
+    made(32, 0, |made| {
+        let t = &made[..];
+        if t[0].address / 65536 != t[1].address / 65536 || t[0].range().end > t[1].address {
+            println!("skipped: the images do not share a page apart");
+            return;
+        }
+        let ahead = Ahead::default();
+        let table = HashMap::from([(t[0].address, vec![Some(0x10000)]), (t[1].address, vec![Some(0x10000)])]);
+        ahead.mark(&t[..1], |_| false, hosts(&table));
+        ahead.mark(&t[1..2], |_| false, hosts(&table));
+        let plan = ahead.plan(&t[..2], &[], no_imports, hosts(&table));
+        assert!(plan.publish.is_empty(), "neither image's bytes were taken");
+        assert!(plan.current.contains(&key(&t[0])) && plan.current.contains(&key(&t[1])));
     });
 }

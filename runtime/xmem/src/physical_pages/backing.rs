@@ -447,10 +447,42 @@ impl Pool {
             gww_ns as f64 / 1_000_000.0,
             dirty_pages,
         );
-        // SAFETY: both strings are nul-terminated.
+        // Pages by backing, and how full the arena slabs are: a slab's slots
+        // are bump-allocated and reused only once the whole slab is free.
+        let mut kinds = [0usize; 4];
+        let mut saved = 0usize;
+        let mut in_slabs = 0usize;
+        let slab_bases: HashSet<usize> = self.arena_slabs.iter().map(|slab| slab.arena.base()).collect();
+        for page in self.pages.values() {
+            saved += usize::from(!page.saved.is_empty());
+            kinds[match &page.backing {
+                PageBacking::SharedSection => 0,
+                PageBacking::PrivateView(_) => 1,
+                PageBacking::PrivateArena { arena, .. } => {
+                    in_slabs += usize::from(slab_bases.contains(&arena.base()));
+                    2
+                }
+                PageBacking::Unbacked => 3,
+            }] += 1;
+        }
+        let slab_used: usize = self.arena_slabs.iter().map(|slab| slab.next).sum();
+        let kinds_msg = format!(
+            "TuxBox xmem: backing kinds section={} private_view={} arena={} unbacked={} saved_copies={}; slabs: live pages {} \
+             of {} slots used, {} slots\n\0",
+            kinds[0],
+            kinds[1],
+            kinds[2],
+            kinds[3],
+            saved,
+            in_slabs,
+            slab_used,
+            self.arena_slabs.len() * ARENA_SLAB_PAGES,
+        );
+        // SAFETY: all three strings are nul-terminated.
         unsafe {
             OutputDebugStringA(msg.as_ptr());
             OutputDebugStringA(scan_msg.as_ptr());
+            OutputDebugStringA(kinds_msg.as_ptr());
         };
     }
 
@@ -719,6 +751,16 @@ pub unsafe extern "system" fn acquire_physical_backing(
     backing: *mut u64,
     hold: *mut u64,
 ) -> i32 {
+    // A host import pins the page at the title's address, as `acquire_counted`'s does: a page at home
+    // leaves it first. There the address maps its copy in video memory, and the GPU reads zeros
+    // through a host import of that (run 428: an indirect dispatch's arguments, then a hang).
+    if let (Ok(at), Ok(len)) = (usize::try_from(address), usize::try_from(bytes)) {
+        let reaches = {
+            let pool = super::POOL.lock().unwrap_or_else(|e| e.into_inner());
+            super::vram_guard::hold_tokens(&pool, at, at.saturating_add(len))
+        };
+        super::vram_guard::before_import(&reaches);
+    }
     // SAFETY: both output pointers meet acquire_contiguous's contract.
     unsafe { acquire_contiguous(address, bytes, backing, hold, false) }
 }
@@ -868,13 +910,15 @@ unsafe fn acquire_counted(
     let Some((guarded, writing)) = usize::try_from(address).ok().zip(usize::try_from(bytes).ok()).map(|(at, len)| {
         let pool = super::POOL.lock().unwrap_or_else(|e| e.into_inner());
         let span = at.saturating_add(len);
-        (super::vram_guard::kernel_tokens(&pool, at, span), super::vram_guard::tokens_in(&pool, at, span))
+        (super::vram_guard::hold_tokens(&pool, at, span), super::vram_guard::tokens_in(&pool, at, span))
     }) else {
         // SAFETY: the caller's contract.
         return unsafe { acquire_runs(address, bytes, runs, count, hold, import) };
     };
     super::vram_guard::kernel_write(&writing, true);
-    if !import {
+    if import {
+        super::vram_guard::before_import(&guarded);
+    } else {
         super::vram_guard::kernel_access(guarded, false);
     }
     // SAFETY: the caller's contract.

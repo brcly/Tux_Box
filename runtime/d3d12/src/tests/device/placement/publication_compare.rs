@@ -267,6 +267,62 @@ fn a_changed_image_is_published() {
     }
 }
 
+/// An idle image gives its memory back, and its next use fills it from title
+/// memory again, whatever the new memory held: the record of what was uploaded
+/// went with the old (ProjectScarlett run 399 held 1.1 GB of card memory
+/// under images no batch had used for a minute).
+#[test]
+#[cfg_attr(miri, ignore = "calls CreateDXGIFactory1, which Miri cannot emulate")]
+fn an_image_let_go_is_filled_from_title_memory_at_its_next_use() {
+    use crate::device::placement::{read_residency::idle, residency::Place};
+    let Some(mut rig) = Rig::new(false) else { return };
+    let texture = rig.texture(&whole());
+    if !matches!(texture.residency.place(), Place::Unbacked(_)) {
+        return; // No reserved images on this adapter.
+    }
+    rig.title_writes(&texture, 30);
+    let expected = rig.title(&texture).to_vec();
+    rig.upload(&texture);
+    let gone = idle::let_go(&rig.device, std::slice::from_ref(&texture));
+    assert_eq!(gone.images, 1);
+    assert!(gone.card + gone.system >= texture.mips[0].bytes, "{gone:?}");
+    assert!(matches!(texture.residency.place(), Place::Unbacked(_)));
+    // Backed again, the image holds other texels until its refresh.
+    texture.residency.need_whole();
+    rig.transfer.back(&rig.device, &rig.images, std::slice::from_ref(&texture)).unwrap();
+    let fill = rig.images_to_copy(&texture);
+    rig.tick += 1;
+    crate::device::gpu_order::execute(&rig.queue, || unsafe {
+        rig.queue.ExecuteCommandLists(&[Some(fill[0].clone())])
+    })
+    .unwrap();
+    unsafe {
+        rig.queue.Signal(&rig.fence, rig.tick).unwrap();
+        rig.fence.SetEventOnCompletion(rig.tick, HANDLE::default()).unwrap();
+    }
+    rig.upload(&texture);
+    rig.title(&texture).fill(0);
+    rig.publish(&texture, false);
+    assert!(rig.title(&texture) == &expected[..], "the image was not filled from title memory");
+}
+
+/// An image a batch may have written can hold what title memory does not.
+#[test]
+#[cfg_attr(miri, ignore = "calls CreateDXGIFactory1, which Miri cannot emulate")]
+fn an_image_a_batch_wrote_keeps_its_memory() {
+    use crate::device::placement::{read_residency::idle, residency::Place};
+    let Some(mut rig) = Rig::new(false) else { return };
+    let texture = rig.texture(&whole());
+    if !matches!(texture.residency.place(), Place::Unbacked(_)) {
+        return; // No reserved images on this adapter.
+    }
+    rig.title_writes(&texture, 31);
+    rig.upload(&texture);
+    texture.residency.note_written();
+    assert_eq!(idle::let_go(&rig.device, std::slice::from_ref(&texture)).images, 0);
+    assert!(matches!(texture.residency.place(), Place::Card(_) | Place::System(_)));
+}
+
 /// The usual case: the GPU drew something else, title memory is untouched.
 #[test]
 #[cfg_attr(miri, ignore = "calls CreateDXGIFactory1, which Miri cannot emulate")]
@@ -461,6 +517,44 @@ fn plain_xmem_pages_take_a_store() {
         assert_eq!(rig.title(&texture), &expected[..]);
         unsafe { VirtualProtect(page, 4096, PAGE_READWRITE, &mut old).unwrap() };
     }
+}
+
+static STORE_PREPARED: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
+static STORE_FINISHED: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
+
+unsafe extern "system" fn note_prepare(address: u64, bytes: u64) {
+    STORE_PREPARED.lock().unwrap().push((address, bytes));
+}
+
+unsafe extern "system" fn note_finish(address: u64, bytes: u64) {
+    STORE_FINISHED.lock().unwrap().push((address, bytes));
+}
+
+/// A store goes to XMem's host memory, past the title's views, which are all
+/// that guard a page with a video-memory copy. XMem must hear of it as a
+/// kernel write, or GPU work keeps reading the copy's old bytes: run 440
+/// hung the GPU in a title loop once the graphics heaps were XMem's.
+#[test]
+#[cfg_attr(miri, ignore = "calls CreateDXGIFactory1, which Miri cannot emulate")]
+fn a_store_into_xmem_pages_is_announced_as_a_kernel_write() {
+    let Some(mut rig) = Rig::new(true) else { return };
+    TEST_EXPORTS.set(Some(Exports::new(fake_acquire, fake_release).with_kernel_write(note_prepare, note_finish)));
+    let texture = rig.texture(&whole());
+    rig.title_writes(&texture, 12);
+    rig.upload(&texture);
+    rig.title(&texture).fill(0);
+    STORE_PREPARED.lock().unwrap().clear();
+    STORE_FINISHED.lock().unwrap().clear();
+    NATIVE_WRITES.set(0);
+    assert_eq!(rig.publish(&texture, true), 1);
+    assert_eq!(NATIVE_WRITES.get(), 0, "still a store");
+    let prepared = STORE_PREPARED.lock().unwrap().clone();
+    assert!(!prepared.is_empty(), "the store was not announced");
+    let (start, end) = (rig.base as u64, rig.base as u64 + texture.size);
+    assert!(prepared.iter().all(|&(at, bytes)| start <= at && at + bytes <= end));
+    assert_eq!(prepared.iter().map(|&(_, bytes)| bytes).sum::<u64>(), texture.size, "every stored byte");
+    assert_eq!(*STORE_FINISHED.lock().unwrap(), prepared, "each announced write ends once it has landed");
+    TEST_EXPORTS.set(None);
 }
 
 /// XMem's watch on its own memory does not stop a store. The title's watch on
@@ -689,7 +783,9 @@ fn a_publication_on_the_queue_leaves_title_memory_as_the_cpu_one_does() {
             desc.DepthOrArraySize,
             desc.MipLevels
         );
-        published.baseline.take().expect("a baseline to digest").complete().unwrap();
+        let baseline = published.baseline.take().expect("a baseline to digest");
+        assert!(baseline.chunked(), "the GPU digests the mips");
+        baseline.complete().unwrap();
         let contents = lock(&texture.contents);
         for (level, mip) in texture.mips.iter().enumerate() {
             let bytes = &rig.title(&texture)[mip.source.start as usize..mip.source.end as usize];

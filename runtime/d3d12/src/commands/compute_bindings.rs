@@ -24,6 +24,8 @@ pub(super) struct Bindings {
     pub(super) null_usage: Option<Arc<crate::diagnostics::null_usage::Tag>>,
     pub(super) trace_name: Option<Arc<str>>,
     pub(super) skip_draws: bool,
+    /// The bound pipeline stores to no memory (`PipelineData::writes_no_memory`).
+    pub(super) writes_no_memory: bool,
     heaps: Vec<Option<ID3D12DescriptorHeap>>,
     compute: Option<ID3D12RootSignature>,
     layout: Option<RootSource>,

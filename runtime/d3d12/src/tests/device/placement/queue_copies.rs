@@ -86,37 +86,77 @@ fn a_deferred_writer_keeps_its_image_and_publishes_only_when_asked() {
 
 #[test]
 fn a_publication_lands_on_other_images_and_not_back_on_its_own() {
+    let whole = Footprint::whole;
     let published = [Some(0x10000), Some(0x20000)];
     let sharing = [Some(0x20000), Some(0x30000)];
-    let landing = landing_counts([&published[..]]);
+    let landing = Landing::new([whole(&published)]);
     // Its pages hold what it does: gathering them back changes nothing.
-    assert!(!landed_on(&landing, Some(&published), true));
+    assert!(!landed_on(&landing, Some(whole(&published)), true));
     // An image sharing one of its pages reads what landed there.
-    assert!(landed_on(&landing, Some(&sharing), false));
-    assert!(!landed_on(&landing, Some(&[Some(0x40000)]), false));
+    assert!(landed_on(&landing, Some(whole(&sharing)), false));
+    assert!(!landed_on(&landing, Some(whole(&[Some(0x40000)])), false));
     // Two publications on one page: each lands on the other.
-    let both = landing_counts([&published[..], &sharing[..]]);
-    assert!(landed_on(&both, Some(&published), true));
+    let both = Landing::new([whole(&published), whole(&sharing)]);
+    assert!(landed_on(&both, Some(whole(&published)), true));
     // A store to its own null page is dropped; unknown pages may be anywhere.
     let holed = [Some(0x50000), None];
-    assert!(landed_on(&landing_counts([&holed[..]]), Some(&holed), true));
+    assert!(landed_on(&Landing::new([whole(&holed)]), Some(whole(&holed)), true));
     assert!(landed_on(&landing, None, false));
 }
 
 #[test]
 fn a_scattered_image_keeps_its_record_only_over_pages_of_its_own() {
+    let whole = Footprint::whole;
     // Two of its pages on one host page count as one landing.
     let image = [Some(0x10000), Some(0x10000), Some(0x20000)];
     let apart = [Some(0x30000)];
-    let counts = landing_counts([&image[..], &apart[..]]);
-    assert!(sole_lander(&counts, &image));
-    assert!(sole_lander(&counts, &apart));
+    let counts = Landing::new([whole(&image), whole(&apart)]);
+    assert!(sole_lander(&counts, whole(&image)));
+    assert!(sole_lander(&counts, whole(&apart)));
     let sharing = [Some(0x20000)];
-    let counts = landing_counts([&image[..], &sharing[..]]);
-    assert!(!sole_lander(&counts, &image));
-    assert!(!sole_lander(&counts, &sharing));
+    let counts = Landing::new([whole(&image), whole(&sharing)]);
+    assert!(!sole_lander(&counts, whole(&image)));
+    assert!(!sole_lander(&counts, whole(&sharing)));
     let holed = [Some(0x10000), None];
-    assert!(!sole_lander(&landing_counts([&holed[..]]), &holed));
+    assert!(!sole_lander(&Landing::new([whole(&holed)]), whole(&holed)));
+}
+
+/// Small images packed into one page, and a large one whose last page holds
+/// the next image's bytes, land only on the bytes they cover (run 476).
+#[test]
+fn images_packed_into_one_page_land_only_on_their_own_bytes() {
+    let page = [Some(0x10000)];
+    let first = Footprint { pages: &page, first: 0x5000, size: 0x1000 };
+    let second = Footprint { pages: &page, first: 0x6000, size: 0x1000 };
+    let landing = Landing::new([first, second]);
+    assert!(sole_lander(&landing, first));
+    assert!(sole_lander(&landing, second));
+    assert!(!landed_on(&Landing::new([first]), Some(second), false));
+    // One byte in common is a landing.
+    let overlapping = Footprint { pages: &page, first: 0x5fff, size: 0x10 };
+    assert!(landed_on(&Landing::new([first]), Some(overlapping), false));
+    assert!(!sole_lander(&Landing::new([first, overlapping]), first));
+    // A large image ending 0x5a00 into its last page, and the image after it.
+    let large_pages = [Some(0x20000), Some(0x30000), Some(0x40000)];
+    let large = Footprint { pages: &large_pages, first: 0x5a00, size: 2 * 0x10000 };
+    let next = Footprint { pages: &[Some(0x40000)], first: 0x6000, size: 0x1000 };
+    assert!(!landed_on(&Landing::new([next]), Some(large), false));
+    assert!(sole_lander(&Landing::new([large, next]), large));
+    let touching = Footprint { pages: &[Some(0x40000)], first: 0x5000, size: 0x1000 };
+    assert!(landed_on(&Landing::new([touching]), Some(large), false));
+    // A null tile past its last byte is not one of its pages.
+    let short = Footprint { pages: &[Some(0x50000), None], first: 0, size: 0x1000 };
+    assert!(sole_lander(&Landing::new([short]), short));
+}
+
+#[test]
+fn a_sole_lander_takes_a_fresh_record_when_it_had_none_over_its_pages() {
+    let pages = [Some(0x10000), Some(0x20000)];
+    assert_eq!(takeback(Some(&pages), &pages), Takeback::Same);
+    // A render target the GPU only wrote never gathered.
+    assert_eq!(takeback(None, &pages), Takeback::Fresh);
+    // Its pages moved since its last gather.
+    assert_eq!(takeback(Some(&[Some(0x30000), Some(0x20000)]), &pages), Takeback::Fresh);
 }
 
 mod gpu {
@@ -624,4 +664,53 @@ mod gpu {
         // SAFETY: a u32 array is plain bytes, read for its own length.
         unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), 64) }
     }
+}
+
+/// A mip whose runs cover its whole range is rewritten by the kernel, so its
+/// staging needs none of the pages' old bytes (run 383: 13 GB per 10 s read
+/// over the bus for them). Gaps, and gated moves, still take the old bytes.
+#[test]
+fn only_mips_the_kernel_leaves_gaps_in_take_the_pages_bytes_first() {
+    let mips = || [(0..100, true), (100..150, false), (140..160, true), (200..300, true)].into_iter();
+    assert_eq!(kept(mips(), false), vec![100..150]);
+    assert_eq!(kept(mips(), true), vec![0..160, 200..300]);
+    assert!(kept([(0..64, true)].into_iter(), false).is_empty());
+}
+
+#[test]
+fn a_tables_coverage_is_the_bytes_of_its_runs() {
+    // (page-order offset, footprint offset, bytes) triples.
+    assert_eq!(detile::covered(&[0, 0, 16, 32, 16, 8, 64, 24, 40]), 64);
+    assert_eq!(detile::covered(&[]), 0);
+}
+
+/// Run 511: a 2560x1440 target that starts and ends inside shared pages was
+/// watched and noted by whole page, so its neighbours' publications had it
+/// gather again. Its runs are its own bytes.
+#[test]
+fn an_image_watches_and_notes_only_its_own_bytes() {
+    let pages = [Some(0x10000), Some(0x20000), None, Some(0x40000), Some(0x60000)];
+    let image = Footprint { pages: &pages, first: 0x9000, size: 4 * 65536 };
+    assert_eq!(host_byte_runs(image), [0x19000..0x30000, 0x40000..0x50000, 0x60000..0x69000]);
+    let packed = Footprint { pages: &pages[..1], first: 0x5000, size: 0x1000 };
+    assert_eq!(host_byte_runs(packed), [0x15000..0x16000]);
+}
+
+/// An image whose watch says written gathers again only if its own bytes
+/// changed (run 530: 4,700 images per 10 s gathered for a watch alone).
+#[test]
+fn an_images_digest_reads_only_its_own_bytes() {
+    let mut memory = vec![7u8; 4 * 65536];
+    let base = (memory.as_ptr() as u64).next_multiple_of(65536);
+    let pages = [Some(base), Some(base + 65536)];
+    let image = Footprint { pages: &pages, first: 0x8000, size: 0x10000 };
+    let before = same_bytes::digest_footprint(Footprint { ..image }).expect("readable bytes");
+    let start = memory.as_ptr() as u64;
+    let offset = |address: u64| usize::try_from(address - start).unwrap();
+    // A neighbour's byte in the first page changes nothing.
+    memory[offset(base + 0x7fff)] = 9;
+    assert_eq!(same_bytes::digest_footprint(Footprint { ..image }), Some(before));
+    // One of its own does.
+    memory[offset(base + 65536 + 0x10)] = 9;
+    assert_ne!(same_bytes::digest_footprint(Footprint { ..image }), Some(before));
 }

@@ -35,6 +35,7 @@ mod readback_stats;
 mod regions;
 mod remapped;
 mod residency;
+mod shared_tiles;
 mod spares;
 mod tile_pool;
 mod tracking;
@@ -158,6 +159,8 @@ struct Contents {
 struct Order {
     uploaded: u64,
     readers: Vec<(ID3D12Fence, u64)>,
+    /// The frame of the last batch that used the texture, plus one.
+    used: u64,
 }
 
 struct Alias {
@@ -400,7 +403,7 @@ impl Texture {
                 residency::Residency::Committed,
             ),
         };
-        Ok(Arc::new(Self::filled(
+        Ok(read_residency::placed(Arc::new(Self::filled(
             native,
             residency,
             *desc,
@@ -410,7 +413,7 @@ impl Texture {
             plan.mips,
             Arc::downgrade(images),
             None,
-        )))
+        ))))
     }
 
     /// A view onto an existing texture that describes the same subresources.
@@ -427,7 +430,7 @@ impl Texture {
             return Err(E_INVALIDARG.into());
         }
         Self::validate(address, &plan, desc)?;
-        Ok(Arc::new(Self::filled(
+        Ok(read_residency::placed(Arc::new(Self::filled(
             existing.native.clone(),
             existing.residency.clone(),
             *desc,
@@ -437,7 +440,7 @@ impl Texture {
             plan.mips,
             Arc::downgrade(images),
             Some(existing),
-        )))
+        ))))
     }
 
     fn validate(address: u64, plan: &Planned, desc: &D3D12_RESOURCE_DESC) -> Result<()> {
@@ -685,7 +688,7 @@ impl Placements {
             Ok(slot) => slot,
             Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => {
-                texture.read.place_again();
+                read_residency::place_again(texture);
                 return Ok(());
             }
         };
@@ -841,13 +844,11 @@ pub(crate) unsafe fn submit(
     // SAFETY: `device` is the live guest device (`# Safety`), a `Device` proxy.
     let device = unsafe { &*device.cast::<Device>() };
     let placements = &device.state.placements;
-    placements.memory.ledger.report(&device.native, &placements.memory.images);
+    placements.memory.ledger.report(&device.native, &placements.memory.images, &device.state.render_heaps);
     let begin = tally.begin();
     let first = writes.len();
     let counts = read_residency::Gather::default();
-    let keep = |texture: &Texture| counts.keep(texture);
-    let narrow: Option<&dyn Fn(&Texture) -> bool> = read_residency::enabled().then_some(&keep);
-    placements.views.gather(heaps, read_heaps, fed_heaps, narrow, textures, writes);
+    counts.narrowed(|narrow| placements.views.gather(heaps, read_heaps, fed_heaps, narrow, textures, writes));
     for texture in &writes[first..] {
         texture.note_write(WriteSource::HeapView);
     }
@@ -897,6 +898,7 @@ pub(crate) unsafe fn submit(
     let arrival = tracking::arrival();
     let mut slot = lock(&placements.memory.submissions);
     HRESULT(placements.memory.failed.load(Ordering::Acquire)).ok()?;
+    read_residency::idle::sweep(&device.native, &placements.memory.images, slot.as_ref());
     let remapped = |texture: &Arc<Texture>| texture.has_queue_backing() || texture.mapped_pages().is_some();
     let queue_open = textures.iter().chain(&may_write).any(remapped) && holds.is_none() && guest_gate_open()?;
     let begin = tally.begin();
@@ -908,7 +910,7 @@ pub(crate) unsafe fn submit(
         shader_buffers,
         [heaps, read_heaps, fed_heaps],
         copies,
-        narrow,
+        &counts,
         queue_open,
     ))?;
     tally.add(begin, Step::Order, 1, 0);
@@ -918,7 +920,7 @@ pub(crate) unsafe fn submit(
         None => slot.insert(Submissions { transfer: upload::Transfer::new(&device.native)?, writes: Vec::new() }),
     };
     submission.writes.try_reserve(may_write.len()).map_err(|_| E_OUTOFMEMORY)?;
-    let gates = heap_writes::gates(bitmaps, &candidates);
+    let gates = heap_writes::Gates::new(bitmaps, &candidates);
     let copies = queue_use::Batch::new(textures, &may_write, |t| writes.iter().any(|w| core::ptr::eq(&**w, t)), gates);
     if !copies.reads.is_empty() {
         textures.extend(copies.writes.iter().cloned());
@@ -988,9 +990,7 @@ pub(crate) unsafe fn submit(
     tally.add(begin, Step::Waits, 0, 0);
     let transfer = &mut submission.transfer;
     // Every image this batch reads, writes or copies gets its memory first.
-    for texture in may_write.iter().chain(&copies.reads) {
-        texture.residency.need_whole();
-    }
+    may_write.iter().chain(&copies.reads).for_each(|texture| texture.residency.need_whole());
     transfer.back(&device.native, &placements.memory.images, textures)?;
     transfer.refresh(&device.native, &refresh, arrival, tally)?;
     let begin = tally.begin();

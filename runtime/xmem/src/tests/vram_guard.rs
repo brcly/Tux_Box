@@ -7,7 +7,7 @@ use core::ptr;
 use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
 use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, VirtualAlloc, VirtualFree};
-use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
+use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentProcess, SetEvent};
 
 /// One section page mapped in a CPU aperture, its GPU tile, and a buffer
 /// standing for the CPU's mapping of its copy in video memory.
@@ -173,6 +173,17 @@ fn a_kernel_write_into_a_guarded_page_takes_the_copy_back_first() {
     assert_eq!(page.read(100), 7);
     assert_eq!(page.read(0), 0x55, "and the GPU's bytes came in before it");
     assert_eq!(page.touched(), [page.host as u64]);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "calls VirtualAlloc, which Miri cannot emulate")]
+fn a_page_whose_guard_ends_is_no_longer_named_touched() {
+    let page = Page::new();
+    assert_eq!(page.guard(), 1);
+    page.read(0);
+    finish_export(page.host as u64);
+    assert_eq!(page.touched(), [], "nothing is left to demote");
+    assert_eq!(pending_export(), 0);
 }
 
 #[test]
@@ -689,5 +700,329 @@ fn a_pending_file_read_leaves_the_page_to_its_callers_own_kernel_write() {
     let _ = page.touched();
     assert_eq!(refresh_export(page.host as u64, 1), 1);
     assert!(holds_view(page.cpu as usize), "no kernel write is left counted, so the page is guarded again");
+    let _ = page.touched();
+}
+
+/// Whether this checkout has the unix library homes need (`build.py xmem`).
+fn homes_possible() -> bool {
+    let possible = crate::unix_calls::calls().is_some();
+    if !possible {
+        eprintln!("no unix library (build.py xmem builds it); not run");
+    }
+    possible
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "calls VirtualAlloc, which Miri cannot emulate")]
+fn a_home_page_is_its_copy_at_the_title_address_with_no_touches() {
+    if !homes_possible() {
+        return;
+    }
+    let page = Page::new();
+    page.write(0, 0x11);
+    assert_eq!(home::home_export(page.host as u64, page.copy as u64), 2, "one view and no other writer");
+    assert_eq!(page.read(0), 0x11, "the copy, filled from the page, is at the title address");
+    page.write(8, 0x22);
+    assert_eq!(page.touched(), [], "the CPU reaches the copy itself: no guard, no touch");
+    assert_eq!(unsafe { page.host.add(8).read() }, 0, "the host page is not written");
+    // The copy goes: the page leaves its home, guarded, and needs the copy back.
+    let event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+    assert_eq!(demote_export(page.host as u64, event), 1);
+    assert_eq!(unsafe { page.copy.add(8).read() }, 0x22, "the CPU's write is in the copy, back in its heap");
+    let address = page.cpu as usize;
+    let reader = std::thread::spawn(move || {
+        // SAFETY: the page stays mapped until the test joins this thread.
+        unsafe { (address as *const u8).add(8).read_volatile() }
+    });
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(!reader.is_finished(), "the title view is guarded until the copy comes back");
+    // The GPU's copy back, then its fence's event.
+    unsafe { core::ptr::copy_nonoverlapping(page.copy, page.host, PAGE) };
+    unsafe { SetEvent(event) };
+    assert_eq!(reader.join().unwrap(), 0x22);
+    unsafe { CloseHandle(event) };
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "calls VirtualAlloc, which Miri cannot emulate")]
+fn unmapping_a_home_page_sends_it_home_first() {
+    if !homes_possible() {
+        return;
+    }
+    let page = Page::new();
+    page.write(0, 0x33);
+    assert_eq!(home::home_export(page.host as u64, page.copy as u64), 2);
+    page.write(16, 0x44);
+    assert_eq!(unsafe { map(page.cpu.cast(), 1, ptr::null()) }, page.cpu.cast(), "the view unmaps");
+    assert_eq!(unsafe { page.copy.add(16).read() }, 0x44, "the copy is back in its heap, with the CPU's write");
+    assert_eq!(page.touched(), [page.host as u64], "the D3D12 layer hears to end the copy");
+    // Mapped again, the page shows the copy's bytes.
+    assert_eq!(unsafe { map(page.cpu.cast(), 1, &page.token) }, page.cpu.cast());
+    assert_eq!(page.read(16), 0x44);
+    assert_eq!(page.read(0), 0x33);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "calls VirtualAlloc, which Miri cannot emulate")]
+fn the_end_of_a_home_page_puts_its_bytes_in_the_page() {
+    if !homes_possible() {
+        return;
+    }
+    let page = Page::new();
+    assert_eq!(home::home_export(page.host as u64, page.copy as u64), 2);
+    page.write(24, 0x55);
+    finish_export(page.host as u64);
+    assert_eq!(unsafe { page.host.add(24).read() }, 0x55, "no copy back: the page takes the copy's bytes");
+    assert_eq!(page.read(24), 0x55, "the view is the page's own again");
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "calls VirtualAlloc, which Miri cannot emulate")]
+fn a_home_copy_is_reached_at_the_title_address() {
+    if !homes_possible() {
+        return;
+    }
+    let page = Page::new();
+    assert_eq!(home::address_export(page.host as u64), 0, "no copy yet");
+    assert_eq!(page.guard(), 1);
+    assert_eq!(home::address_export(page.host as u64), page.copy as u64, "a guarded copy is in its heap");
+    finish_export(page.host as u64);
+    assert_eq!(home::home_export(page.host as u64, page.copy as u64), 2);
+    assert_eq!(home::address_export(page.host as u64), page.cpu as u64, "a home copy is at the title's address");
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "calls VirtualAlloc, which Miri cannot emulate")]
+fn a_write_by_token_into_a_home_page_reaches_the_title() {
+    if !homes_possible() {
+        return;
+    }
+    let page = Page::new();
+    assert_eq!(home::home_export(page.host as u64, page.copy as u64), 2);
+    page.write(0, 0x66);
+    let data = [0x77u8; 4];
+    let token = page.token;
+    assert_eq!(unsafe { crate::physical_pages::write_pages(&token, 1, 32, data.as_ptr(), data.len()) }, 1);
+    assert_eq!(page.read(32), 0x77, "the title sees what was written by token");
+    assert_eq!(page.read(0), 0x66, "and keeps what it wrote while home");
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "calls VirtualAlloc, which Miri cannot emulate")]
+fn physical_access_to_a_home_page_sees_and_keeps_its_bytes() {
+    if !homes_possible() {
+        return;
+    }
+    let page = Page::new();
+    assert_eq!(home::home_export(page.host as u64, page.copy as u64), 2);
+    page.write(40, 0x5a);
+    let mut runs = [super::super::backing::BackingRun { address: 0, bytes: 0 }; 4];
+    let (mut count, mut hold) = (4u32, 0u64);
+    let ok = unsafe {
+        super::super::backing::acquire_physical_access(
+            page.cpu as u64,
+            PAGE as u64,
+            runs.as_mut_ptr(),
+            &mut count,
+            &mut hold,
+        )
+    };
+    assert_eq!(ok, 1);
+    let run = runs[0].address as *mut u8;
+    assert_eq!(unsafe { run.add(40).read() }, 0x5a, "the run shows what the title wrote while home");
+    unsafe { run.add(41).write(0x6b) };
+    release_physical_backing(hold);
+    assert_eq!(page.read(41), 0x6b, "the title sees what was written through the run");
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "calls VirtualAlloc, which Miri cannot emulate")]
+fn a_new_view_of_a_guarded_page_is_filled_with_the_copys_bytes() {
+    let page = Page::new();
+    assert_eq!(page.guard(), 1);
+    unsafe { page.copy.add(48).write(0x3d) };
+    let mut out = vec![0u8; PAGE];
+    let pool = super::super::POOL.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe { pool.populate_page_bytes(page.token, out.as_mut_ptr(), true) }.unwrap();
+    drop(pool);
+    assert_eq!(out[48], 0x3d, "what the GPU wrote to the copy");
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "calls VirtualAlloc, which Miri cannot emulate")]
+fn a_new_view_of_a_home_page_is_filled_with_what_the_title_wrote() {
+    if !homes_possible() {
+        return;
+    }
+    let page = Page::new();
+    assert_eq!(home::home_export(page.host as u64, page.copy as u64), 2);
+    page.write(50, 0x99);
+    let mut out = vec![0u8; PAGE];
+    let pool = super::super::POOL.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe { pool.populate_page_bytes(page.token, out.as_mut_ptr(), true) }.unwrap();
+    drop(pool);
+    assert_eq!(out[50], 0x99, "the title's write, which only the copy held");
+    assert_eq!(page.read(50), 0x99);
+}
+
+/// Whether `page` is at home: its copy is what the title's address shows.
+fn at_home(page: &Page) -> bool {
+    home::address_export(page.host as u64) == page.cpu as u64
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "calls VirtualAlloc, which Miri cannot emulate")]
+fn a_write_by_token_lands_in_a_home_page_and_keeps_it_home() {
+    if !homes_possible() {
+        return;
+    }
+    let page = Page::new();
+    assert_eq!(home::home_export(page.host as u64, page.copy as u64), 2);
+    let data = [0x42u8; 8];
+    let token = page.token;
+    assert_eq!(unsafe { crate::physical_pages::write_pages(&token, 1, PAGE - 4, data.as_ptr(), 4) }, 1);
+    assert!(at_home(&page), "the write went to the copy at the title's address");
+    assert_eq!(page.read(PAGE - 1), 0x42);
+    assert_eq!(page.touched(), [], "nothing for the D3D12 layer to bring in");
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "calls VirtualAlloc, which Miri cannot emulate")]
+fn kernel_access_at_the_title_address_keeps_a_home() {
+    if !homes_possible() {
+        return;
+    }
+    let page = Page::new();
+    assert_eq!(home::home_export(page.host as u64, page.copy as u64), 2);
+    page.write(12, 0x21);
+    prepare_kernel_read(page.cpu as u64, 64);
+    prepare_kernel_write(page.cpu as u64, 64);
+    // A kernel write lands at the title's address, in the copy.
+    let data = [0x31u8; 4];
+    let mut written = 0usize;
+    let wrote = unsafe {
+        WriteProcessMemory(GetCurrentProcess(), page.cpu.add(16).cast(), data.as_ptr().cast(), 4, &mut written)
+    };
+    finish_kernel_write(page.cpu as u64, 64);
+    assert_ne!(wrote, 0);
+    assert!(at_home(&page), "the kernel reached the copy where the title sees it");
+    assert_eq!((page.read(12), page.read(16)), (0x21, 0x31));
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "calls VirtualAlloc, which Miri cannot emulate")]
+fn a_kernel_write_through_xmems_view_sends_a_home_page_home_and_a_refresh_brings_it_back() {
+    if !homes_possible() {
+        return;
+    }
+    let page = Page::new();
+    assert_eq!(home::home_export(page.host as u64, page.copy as u64), 2);
+    page.write(20, 0x5e);
+    // XMem's own view shows the page, not the copy: the page leaves its home first.
+    prepare_kernel_write(page.host as u64, 64);
+    finish_kernel_write(page.host as u64, 64);
+    assert!(!at_home(&page));
+    assert_eq!(unsafe { page.host.add(20).read() }, 0x5e, "the copy's bytes came into the page");
+    assert_eq!(page.touched(), [page.host as u64]);
+    // The D3D12 layer refreshes the copy: guarded again, the page goes home again.
+    assert_eq!(refresh_export(page.host as u64, 1), 1);
+    assert!(at_home(&page), "a page guarded again goes back home");
+    assert_eq!(page.read(20), 0x5e);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "calls VirtualAlloc, which Miri cannot emulate")]
+fn the_copy_is_read_and_written_where_it_is_under_the_lock() {
+    let page = Page::new();
+    let mut byte = [0u8; 1];
+    assert_eq!(unsafe { home::copy_access_export(page.host as u64, 0, byte.as_mut_ptr(), 1, 0) }, 0, "no copy yet");
+    assert_eq!(page.guard(), 1);
+    let mut data = [0x6au8; 2];
+    assert_eq!(unsafe { home::copy_access_export(page.host as u64, 30, data.as_mut_ptr(), 2, 1) }, 1, "in its heap");
+    assert_eq!(unsafe { page.copy.add(31).read() }, 0x6a);
+    assert_eq!(unsafe { home::copy_access_export(page.host as u64, 31, byte.as_mut_ptr(), 1, 0) }, 1);
+    assert_eq!(byte, [0x6a]);
+    if !homes_possible() {
+        return;
+    }
+    finish_export(page.host as u64);
+    assert_eq!(home::home_export(page.host as u64, page.copy as u64), 2);
+    // A home copy is written at the title's address, whatever the title's protection.
+    assert_eq!(protect(page.cpu as usize, PAGE_READONLY), Some(PAGE_READWRITE));
+    let mut data = [0x7bu8; 1];
+    assert_eq!(unsafe { home::copy_access_export(page.host as u64, 40, data.as_mut_ptr(), 1, 1) }, 2, "at home");
+    assert_eq!(page.read(40), 0x7b);
+    assert!(at_home(&page));
+    let mut info = unsafe { core::mem::zeroed::<windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION>() };
+    unsafe { windows_sys::Win32::System::Memory::VirtualQuery(page.cpu.cast(), &mut info, size_of_val(&info)) };
+    assert_eq!(info.Protect, PAGE_READONLY, "the title's protection is back");
+    assert_eq!(unsafe { home::copy_access_export(page.host as u64, 40, byte.as_mut_ptr(), 1, 0) }, 2);
+    assert_eq!(byte, [0x7b]);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "calls VirtualAlloc, which Miri cannot emulate")]
+fn a_write_by_token_into_a_guarded_page_keeps_what_the_gpu_wrote() {
+    let page = Page::new();
+    assert_eq!(page.guard(), 1);
+    unsafe { page.copy.add(40).write(0x5a) };
+    let data = [0x77u8; 4];
+    let token = page.token;
+    assert_eq!(unsafe { crate::physical_pages::write_pages(&token, 1, 32, data.as_ptr(), data.len()) }, 1);
+    assert_eq!((page.read(32), page.read(40)), (0x77, 0x5a));
+    assert_eq!(page.touched(), [page.host as u64], "the copy takes the write before the next batch");
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "calls VirtualAlloc, which Miri cannot emulate")]
+fn a_single_run_import_of_a_home_page_sends_it_home_first() {
+    if !homes_possible() {
+        return;
+    }
+    let page = Page::new();
+    page.write(0, 0x55);
+    assert_eq!(home::home_export(page.host as u64, page.copy as u64), 2);
+    assert!(at_home(&page));
+    // The D3D12 layer's host import: its claim, then the backing it imports.
+    // Imported at home, the title's address would be the copy's mapping of
+    // video memory, which the GPU cannot read through a host import.
+    claim_export(page.cpu as u64, PAGE as u64);
+    let (mut backing, mut hold) = (0u64, 0u64);
+    assert_eq!(
+        unsafe {
+            super::super::backing::acquire_physical_backing(page.cpu as u64, PAGE as u64, &mut backing, &mut hold)
+        },
+        1
+    );
+    let home = at_home(&page);
+    release_physical_backing(hold);
+    assert!(!home, "the page left its home before its backing went to an import");
+    let _ = page.touched();
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "calls VirtualAlloc, which Miri cannot emulate")]
+fn a_single_run_import_of_a_guarded_page_opens_it_with_the_copys_bytes_first() {
+    let page = Page::new();
+    assert_eq!(page.guard(), 1);
+    unsafe { page.copy.add(40).write(0x5a) };
+    // The D3D12 layer's host import: its claim, then the backing it imports.
+    // Imported while guarded, the title's address is a view with no access,
+    // and the GPU read zeros through the import (run 452: a constant buffer
+    // whose loop count came back 0, then a hang).
+    claim_export(page.cpu as u64, PAGE as u64);
+    let (mut backing, mut hold) = (0u64, 0u64);
+    assert_eq!(
+        unsafe {
+            super::super::backing::acquire_physical_backing(page.cpu as u64, PAGE as u64, &mut backing, &mut hold)
+        },
+        1
+    );
+    let mut info = unsafe { core::mem::zeroed::<windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION>() };
+    unsafe { windows_sys::Win32::System::Memory::VirtualQuery(page.cpu.cast(), &mut info, size_of_val(&info)) };
+    let brought = unsafe { page.host.add(40).read_volatile() };
+    release_physical_backing(hold);
+    assert_ne!(info.Protect, windows_sys::Win32::System::Memory::PAGE_NOACCESS, "the import's view is open");
+    assert_eq!(brought, 0x5a, "the page holds what the GPU wrote to its copy");
     let _ = page.touched();
 }

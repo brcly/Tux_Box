@@ -85,6 +85,12 @@ pub(crate) enum Step {
     /// Inside `CopiesRecord`: what each image needs, with the pages
     /// publications land on. Units are images.
     RecordMoves,
+    /// Inside `CopiesRecord`: each image's hold, and the gathers, scatters
+    /// and publications recorded for those that move. Units are images.
+    RecordLists,
+    /// Inside `CopiesRecord`: after the recording, the deferral marks, the
+    /// handoffs and the queue's copy worker. Units are batches.
+    RecordTail,
     /// On the publication worker: comparing read back mips, and the title
     /// memory they came from, with the last publication. Units are mips.
     Compare,
@@ -96,7 +102,7 @@ pub(crate) enum Step {
     Store,
 }
 
-const STEPS: usize = 22;
+const STEPS: usize = 24;
 const STEP_NAMES: [&str; STEPS] = [
     "gather",
     "pending",
@@ -117,6 +123,8 @@ const STEP_NAMES: [&str; STEPS] = [
     "copies-guest",
     "record-fresh",
     "record-moves",
+    "record-lists",
+    "record-tail",
     "publish-compare",
     "publish-retile",
     "publish-store",

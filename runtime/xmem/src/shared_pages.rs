@@ -291,6 +291,8 @@ fn commit_whole(handle: *mut c_void, bytes: usize) -> bool {
 }
 
 pub(super) fn unmap(address: usize) -> Result<(), u32> {
+    // Wine unmaps the whole view: any page in it with a home in video memory leaves first.
+    crate::physical_pages::before_unmap(address);
     let view = MEMORY_MAPPED_VIEW_ADDRESS { Value: address as _ };
     // SAFETY: `address` is a view xmem mapped into title memory (the memory contract); the call fails on
     // anything else, and unmapping to a placeholder invalidates no Rust reference.

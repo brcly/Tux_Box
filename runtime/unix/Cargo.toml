@@ -1,0 +1,16 @@
+[package]
+name = "tuxbox-unix"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# The Linux half of the providers under Wine: a unix library a provider loads
+# by path, for what Windows code cannot ask of Linux. Built for the host.
+[lib]
+name = "tuxbox_unix"
+crate-type = ["cdylib", "rlib"]
+
+[lints]
+workspace = true

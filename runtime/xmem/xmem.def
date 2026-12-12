@@ -45,6 +45,7 @@ EXPORTS
     TuxBoxCpuGuardCounts PRIVATE
     TuxBoxGuardCpuViews PRIVATE
     TuxBoxHasCpuView PRIVATE
+    TuxBoxHostMemoryStatus PRIVATE
     TuxBoxIsPhysicalBacked PRIVATE
     TuxBoxNotePhysicalWrite PRIVATE
     TuxBoxPrepareKernelRead PRIVATE
@@ -52,13 +53,17 @@ EXPORTS
     TuxBoxFinishKernelWrite PRIVATE
     TuxBoxPhysicalMappingState PRIVATE
     TuxBoxPhysicalPageBytes PRIVATE
+    TuxBoxPageCensus PRIVATE
     TuxBoxPreferPrivateBacking PRIVATE
+    TuxBoxIsGraphicsHeap PRIVATE
     TuxBoxQueryGpuReservation PRIVATE
     TuxBoxRearmPhysicalWatch PRIVATE
     TuxBoxReleasePhysicalBacking PRIVATE
     TuxBoxScanPhysicalWrites PRIVATE
     TuxBoxSetBackingInvalidationCallback PRIVATE
     TuxBoxSetGpuMappingResetCallback PRIVATE
+    TuxBoxTitleAllocationBases PRIVATE
+    TuxBoxTitleMemoryBytes PRIVATE
     TuxBoxUnguardCpuViews PRIVATE
     TuxBoxUnwatchPhysicalRange PRIVATE
     TuxBoxValidatePinnedPageMappings PRIVATE
@@ -68,6 +73,11 @@ EXPORTS
     TuxBoxVramDemote PRIVATE
     TuxBoxVramFinish PRIVATE
     TuxBoxVramGuard PRIVATE
+    TuxBoxVramAddress PRIVATE
+    TuxBoxVramCopyAccess PRIVATE
+    TuxBoxVramHome PRIVATE
+    TuxBoxVramHomeCounts PRIVATE
+    TuxBoxVramPageState PRIVATE
     TuxBoxVramPending PRIVATE
     TuxBoxVramProtection PRIVATE
     TuxBoxVramRefresh PRIVATE

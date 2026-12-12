@@ -113,6 +113,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "tuxbox-unix"
+version = "0.1.0"
+
+[[package]]
 name = "tuxbox-xapu"
 version = "0.1.0"
 dependencies = [

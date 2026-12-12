@@ -29,6 +29,9 @@ pub(super) enum Kind {
     Subset,
     /// The same start, holding something else.
     OtherAtAddress,
+    /// A start inside an earlier image's range, every subresource one of that
+    /// image's in a format of its family: a view of some of its mips or slices.
+    InsideMips,
     /// A start inside an earlier image's range, mapped whole.
     Inside,
     /// A start inside an earlier image's range, with large mips left out of
@@ -94,13 +97,24 @@ fn relation(image: &Image, other: &Image) -> Kind {
 /// the largest image is the one the others are compared with.
 pub(super) fn classify(images: &mut [Image]) -> Report {
     images.sort_by_key(|image| (image.address, std::cmp::Reverse(image.bytes)));
+    let images: &[Image] = images;
     let mut report = Report::default();
+    // The image reaching furthest so far, and where it ends.
+    let mut container: Option<&Image> = None;
     let mut end = 0;
     for group in images.chunk_by(|a, b| a.address == b.address) {
         for (index, image) in group.iter().enumerate() {
             let found = if index == 0 {
-                (image.address < end)
-                    .then_some((if image.missing_mips != 0 { Kind::InsidePartial } else { Kind::Inside }, None))
+                (image.address < end).then_some((
+                    if image.missing_mips != 0 {
+                        Kind::InsidePartial
+                    } else if container.is_some_and(|container| mips_of(image, container)) {
+                        Kind::InsideMips
+                    } else {
+                        Kind::Inside
+                    },
+                    None,
+                ))
             } else {
                 group[..index]
                     .iter()
@@ -115,9 +129,26 @@ pub(super) fn classify(images: &mut [Image]) -> Report {
                 *report.pairs.entry((other, image.format)).or_default() += image.bytes;
             }
         }
-        end = group.iter().map(|image| image.address + image.size).fold(end, u64::max);
+        for image in group {
+            if image.address + image.size > end {
+                end = image.address + image.size;
+                container = Some(image);
+            }
+        }
     }
     report
+}
+
+/// Whether each of `image`'s subresources lies where one of `container`'s
+/// does, with its length, and the formats share a family.
+fn mips_of(image: &Image, container: &Image) -> bool {
+    family(image.format) == family(container.format)
+        && image.mips.iter().all(|&(_, _, start, stop)| {
+            container
+                .mips
+                .iter()
+                .any(|&(_, _, from, to)| image.address + start == container.address + from && stop - start == to - from)
+        })
 }
 
 impl Report {
@@ -127,12 +158,14 @@ impl Report {
             format!("{count} ({} MiB)", bytes >> 20)
         };
         format!(
-            "cast {}, reinterpreted {}, subset {}, other at address {}, inside {} ({} via partial mips)",
+            "cast {}, reinterpreted {}, subset {}, other at address {}, inside {}, of an earlier image's mips {} \
+             ({} via partial mips)",
             kind(Kind::Cast),
             kind(Kind::Reinterpreted),
             kind(Kind::Subset),
             kind(Kind::OtherAtAddress),
             kind(Kind::Inside),
+            kind(Kind::InsideMips),
             kind(Kind::InsidePartial),
         )
     }

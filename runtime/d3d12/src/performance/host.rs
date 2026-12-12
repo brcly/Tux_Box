@@ -8,7 +8,6 @@ use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3, IDXGIFactory4,
 };
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes, GetSystemTimes};
 
 /// Processor time so far, in 100 ns units: idle and total over all processors,
@@ -61,12 +60,7 @@ impl Sampler {
             // Wine leaves the extended structure's private usage at zero.
             host.game_committed = Some(memory.PagefileUsage as u64);
         }
-        let mut system = MEMORYSTATUSEX {
-            dwLength: u32::try_from(size_of::<MEMORYSTATUSEX>()).expect("a small record"),
-            ..Default::default()
-        };
-        // SAFETY: the structure is local and carries its own length.
-        if unsafe { GlobalMemoryStatusEx(&mut system) }.is_ok() {
+        if let Some(system) = super::host_memory_status() {
             host.ram = Some((system.ullTotalPhys.saturating_sub(system.ullAvailPhys), system.ullTotalPhys));
             // The page file limits count physical memory too; the rest is swap.
             let total = system.ullTotalPageFile.saturating_sub(system.ullTotalPhys);

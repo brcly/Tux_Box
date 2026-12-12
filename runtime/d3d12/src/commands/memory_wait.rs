@@ -270,7 +270,7 @@ impl Word {
         }
         let (buffer, gpu) =
             // SAFETY: `parent(&list.parent)` is the list's live guest device (commands module docs).
-            unsafe { device::command_buffer_address(parent(&list.parent), address, 8)? };
+            unsafe { device::mapped_buffer_address(parent(&list.parent), address, 8)? };
         let resource = buffer.ok_or(E_NOTIMPL)?;
         let offset = gpu
             // SAFETY: `resource` is a live buffer; the call only reads its address.

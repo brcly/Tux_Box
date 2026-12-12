@@ -239,6 +239,11 @@ pub(crate) fn tracks_virtual(base: usize) -> bool {
 
 /// A fresh provider reservation at this address supersedes any unobserved
 /// Win32 release of an earlier XMemVirtualAlloc reservation.
+/// The base of every reservation made through `XMemVirtualAlloc`.
+pub(super) fn bases(out: &mut Vec<usize>) {
+    out.extend(RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).keys());
+}
+
 pub(crate) fn forget_virtual(base: usize) {
     let mut all = RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(stale) = all.remove(&base) {

@@ -70,7 +70,7 @@ pub(super) fn install() {
 ///
 /// # Safety
 /// `module` must be a loaded PE32+ image.
-unsafe fn redirect(module: usize, name: &[u8], to: usize, previous: &AtomicUsize) {
+pub(crate) unsafe fn redirect(module: usize, name: &[u8], to: usize, previous: &AtomicUsize) {
     // SAFETY: the caller's contract.
     let Some(slot) = (unsafe { import_slot(module, b"ntdll.dll", name) }) else { return };
     let mut old = 0;
@@ -91,7 +91,7 @@ unsafe fn redirect(module: usize, name: &[u8], to: usize, previous: &AtomicUsize
 ///
 /// # Safety
 /// `module` must be a loaded PE32+ image.
-unsafe fn import_slot(module: usize, dll: &[u8], name: &[u8]) -> Option<*mut usize> {
+pub(crate) unsafe fn import_slot(module: usize, dll: &[u8], name: &[u8]) -> Option<*mut usize> {
     // SAFETY: inside the image's headers and import directory (the caller's contract).
     let u32_at = |at: usize| unsafe { (at as *const u32).read_unaligned() } as usize;
     // SAFETY: as above, for the NUL-terminated names the directory points at.

@@ -270,6 +270,41 @@ impl QueueTrace {
         }) else {
             return execute();
         };
+        track.around(queue, kind, list, batch, members, execute);
+    }
+
+    /// # Safety
+    /// The list must be closed, valid for this queue and retained until retirement.
+    pub(crate) unsafe fn list(
+        &self,
+        queue: &ID3D12CommandQueue,
+        kind: &'static str,
+        list: &ID3D12CommandList,
+        batch: u64,
+    ) {
+        self.around(queue, kind, list.as_raw().addr(), batch, Vec::new, || {
+            // SAFETY: required by the caller.
+            let executed = crate::device::gpu_order::execute(queue, || unsafe {
+                queue.ExecuteCommandLists(&[Some(list.clone())])
+            });
+            if let Err(error) = executed {
+                super::log(&format!("copy trace: {kind} not ordered after tile bindings: {error}"));
+            }
+        });
+    }
+}
+
+impl Track {
+    fn around(
+        &self,
+        queue: &ID3D12CommandQueue,
+        kind: &'static str,
+        list: usize,
+        batch: u64,
+        members: impl FnOnce() -> Vec<super::gpu_trace::Submitted>,
+        execute: impl FnOnce(),
+    ) {
+        let track = self;
         let _serial = track.submit.lock().unwrap_or_else(|e| e.into_inner());
         if track.failed.load(Ordering::Relaxed) {
             return execute();
@@ -311,25 +346,20 @@ impl QueueTrace {
         execute();
         signal(2 * id);
     }
+}
 
-    /// # Safety
-    /// The list must be closed, valid for this queue and retained until retirement.
-    pub(crate) unsafe fn list(
-        &self,
-        queue: &ID3D12CommandQueue,
-        kind: &'static str,
-        list: &ID3D12CommandList,
-        batch: u64,
-    ) {
-        self.around(queue, kind, list.as_raw().addr(), batch, Vec::new, || {
-            // SAFETY: required by the caller.
-            let executed = crate::device::gpu_order::execute(queue, || unsafe {
-                queue.ExecuteCommandLists(&[Some(list.clone())])
-            });
-            if let Err(error) = executed {
-                super::log(&format!("copy trace: {kind} not ordered after tile bindings: {error}"));
-            }
-        });
+/// Under `queue_time`, put an empty entry on `queue` right after a wait was
+/// given to it, so the time the queue holds there is named for that wait
+/// alone rather than for every wait since its last submission.
+pub(crate) fn passed(queue: &ID3D12CommandQueue) {
+    if !super::queue_time::enabled() {
+        return;
+    }
+    let key = queue.as_raw().addr();
+    let track =
+        TRACKS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade).find(|t| t.queue == key);
+    if let Some(track) = track {
+        track.around(queue, super::queue_time::PASSED, 0, 0, Vec::new, || {});
     }
 }
 

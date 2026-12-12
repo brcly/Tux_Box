@@ -28,3 +28,22 @@ fn a_range_reports_the_class_of_each_mapped_page_and_unmapped_ones() {
     assert_eq!(unsafe { free(1, tokens.as_ptr()) }, 1);
     assert_ne!(unsafe { VirtualFree(cpu, 0, MEM_RELEASE) }, 0);
 }
+
+#[test]
+fn the_census_counts_each_class_by_how_the_title_sees_it() {
+    let seen = |optimal, cpu_views, aliases, tiled| Seen { optimal, cpu_views, aliases, tiled };
+    let [optimal, standard] = tally([
+        seen(true, 1, 1, true),
+        seen(true, 2, 2, false),
+        seen(true, 0, 1, true),
+        seen(false, 1, 2, false),
+        seen(false, 0, 0, false),
+    ]);
+    assert_eq!(optimal, Side { pages: 3, cpu_mapped: 2, cpu_aliased: 1, gpu_aliased: 1, tiled: 2 });
+    assert_eq!(standard, Side { pages: 2, cpu_mapped: 1, cpu_aliased: 0, gpu_aliased: 1, tiled: 0 });
+}
+
+#[test]
+fn an_empty_pool_counts_nothing() {
+    assert_eq!(tally([]), [Side::default(); 2]);
+}

@@ -79,9 +79,19 @@ pub(super) fn can_stage(
     queue_retired: impl FnOnce() -> Result<bool>,
 ) -> Result<()> {
     if label_wait || !queue_retired()? || !gpu_writes::completed() {
+        let backing = match texture.queue_mapping.get() {
+            None => "none",
+            Some(backing) if backing.buffer.planned() => "planned",
+            Some(_) => "failed",
+        };
         crate::diagnostics::recording_error(format_args!(
-            "remapped texture at {:#x} format={} layout={:#x} needs queue-ordered upload",
-            texture.address, texture.desc.Format.0, texture.desc.Layout.0
+            "remapped texture at {:#x} format={} layout={:#x} needs queue-ordered upload \
+             (label wait {label_wait}, page buffer {backing}, reservation {:#x}, size {:#x})",
+            texture.address,
+            texture.desc.Format.0,
+            texture.desc.Layout.0,
+            crate::device::gpu_reservation(texture.address, texture.size),
+            texture.size
         ));
         return Err(E_NOTIMPL.into());
     }

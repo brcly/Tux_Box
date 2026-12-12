@@ -54,8 +54,8 @@ mod graphics;
 mod heap;
 pub(crate) use allocation::{initialize_gpu_tiles, order_after_tile_binds, reset_gpu_tiles, reset_native_gpu_tiles};
 pub(crate) use heap::{
-    GpuTile, gpu_buffer_for_recording, gpu_buffer_for_view, gpu_reservation, gpu_tile, hold_gpu_tiles,
-    supports_gpu_tiles, supports_texture_page_buffers, texture_page_buffer, unmapped_gpu_page, vram_tiles,
+    Access, GpuTile, gpu_buffer_for_recording, gpu_buffer_for_view, gpu_page_for, gpu_reservation, gpu_tile,
+    hold_gpu_tiles, supports_gpu_tiles, supports_texture_page_buffers, texture_page_buffer, vram_tiles,
 };
 pub(crate) mod host_profile;
 pub(crate) mod indirect;
@@ -91,7 +91,7 @@ pub(crate) fn read_title_bytes(address: u64, out: &mut [u8]) -> bool {
 }
 pub(crate) use views::{
     LinearResource, clear_buffer_alias, command_buffer_address, command_buffer_address_flags, is_constant_buffer,
-    linear_resource, root_view_address, snapshot_cbv_mirrors,
+    linear_resource, mapped_buffer_address, root_view_address, snapshot_cbv_mirrors,
 };
 
 pub(crate) type Device = Proxy<ID3D12Device, dxgi::DxgiDevice>;

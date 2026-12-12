@@ -12,7 +12,7 @@ use super::{Arena, INLINE_BYTES, RetiredViews};
 use crate::device::{
     Device, blas::SceneView, placement::DescriptorRange, placement::PlacedView, views::DescriptorBacking,
 };
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use windows::Win32::Foundation::E_INVALIDARG;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Result;
@@ -34,8 +34,10 @@ pub(super) struct History {
     _host: Option<Host>,
     start: usize,
     stride: usize,
-    // The slot address and version whose view each ring entry holds.
-    tags: Mutex<Vec<(usize, u64)>>,
+    // The slot address and version whose view each ring entry holds, each
+    // locked while its view is copied in or out. One lock for the ring held
+    // every descriptor write behind every copy of a kept view (run 526).
+    tags: Box<[Mutex<(usize, u64)>]>,
 }
 
 impl History {
@@ -63,19 +65,19 @@ impl History {
     }
 
     pub(super) fn at(host: Option<Host>, start: usize, stride: usize) -> Self {
-        Self { _host: host, start, stride, tags: Mutex::new(vec![(0, 0); KEPT]) }
+        Self { _host: host, start, stride, tags: (0..KEPT).map(|_| Mutex::new((0, 0))).collect() }
     }
 
-    fn entry(&self, version: u64) -> (usize, D3D12_CPU_DESCRIPTOR_HANDLE) {
+    fn entry(&self, version: u64) -> (MutexGuard<'_, (usize, u64)>, D3D12_CPU_DESCRIPTOR_HANDLE) {
         let ring = usize::try_from(version % KEPT as u64).expect("below KEPT");
-        (ring, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.start + ring * self.stride })
+        let tag = self.tags[ring].lock().unwrap_or_else(|e| e.into_inner());
+        (tag, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.start + ring * self.stride })
     }
 
     /// Where the view that `version` had at `address` is kept, while it is.
     pub(super) fn find(&self, address: usize, version: u64) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
-        let (ring, handle) = self.entry(version);
-        let tags = self.tags.lock().unwrap_or_else(|e| e.into_inner());
-        (tags[ring] == (address, version)).then_some(handle)
+        let (tag, handle) = self.entry(version);
+        (*tag == (address, version)).then_some(handle)
     }
 
     /// Copy the view that `version` had at `address` with `copy`, if it is
@@ -90,20 +92,19 @@ impl History {
         version: u64,
         copy: impl FnOnce(D3D12_CPU_DESCRIPTOR_HANDLE),
     ) -> bool {
-        let (ring, handle) = self.entry(version);
-        let tags = self.tags.lock().unwrap_or_else(|e| e.into_inner());
-        if tags[ring] != (address, version) {
+        let (tag, handle) = self.entry(version);
+        if *tag != (address, version) {
             return false;
         }
         copy(handle);
-        drop(tags);
+        drop(tag);
         true
     }
 
-    /// Whether an entry could be replaced now.
+    /// Whether the entry for `version` could be replaced now.
     #[cfg(test)]
-    pub(super) fn replaceable(&self) -> bool {
-        self.tags.try_lock().is_ok()
+    pub(super) fn replaceable(&self, version: u64) -> bool {
+        self.tags[usize::try_from(version % KEPT as u64).expect("below KEPT")].try_lock().is_ok()
     }
 }
 
@@ -119,33 +120,25 @@ impl Arena {
         let Some(history) = self.registry.history.get().and_then(Option::as_ref) else {
             return;
         };
-        let replaced: Vec<(usize, u64)> = {
-            let authored = self.authored.lock().unwrap_or_else(|e| e.into_inner());
-            (0..count as usize)
-                .filter_map(|i| {
-                    let slot = address + i * INLINE_BYTES;
-                    authored.get(&slot).map(|&version| (slot, version))
-                })
-                .collect()
-        };
+        let replaced: Vec<(usize, u64)> = (0..count as usize)
+            .filter_map(|i| {
+                let slot = address + i * INLINE_BYTES;
+                self.authored.slot(slot).get(&slot).map(|&version| (slot, version))
+            })
+            .collect();
         if replaced.is_empty() {
             return;
         }
         let mut retired = RetiredViews::default();
-        {
-            let mut tags = history.tags.lock().unwrap_or_else(|e| e.into_inner());
-            for &(slot, version) in &replaced {
-                let (ring, to) = history.entry(version);
-                self.copy_native_view(to, self.cpu(slot), &mut retired);
-                tags[ring] = (slot, version);
-            }
+        for &(slot, version) in &replaced {
+            let (mut tag, to) = history.entry(version);
+            self.copy_native_view(to, self.cpu(slot), &mut retired);
+            *tag = (slot, version);
         }
-        {
-            let mut authored = self.authored.lock().unwrap_or_else(|e| e.into_inner());
-            for (slot, version) in replaced {
-                if authored.get(&slot) == Some(&version) {
-                    authored.remove(&slot);
-                }
+        for (slot, version) in replaced {
+            let mut authored = self.authored.slot(slot);
+            if authored.get(&slot) == Some(&version) {
+                authored.remove(&slot);
             }
         }
         drop(retired);

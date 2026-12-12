@@ -256,6 +256,53 @@ pub(super) fn possible_pages(range: Range<u64>, mut emit: impl FnMut(Range<u64>)
     }
 }
 
+/// Buffer accesses' `possible_pages` while bindings may move, joined per
+/// access: all of them lie in one page's span, and nearly every buffer covers
+/// it whole, so a batch's thousands come to a few spans. Joining buffer spans
+/// finds what they do (`joined`).
+#[derive(Default)]
+pub(super) struct InPage {
+    ranges: [Vec<Range<u64>>; 2],
+    whole: [bool; 2],
+}
+
+impl InPage {
+    pub(super) fn add(&mut self, range: Range<u64>, write: bool) {
+        let at = usize::from(write);
+        if self.whole[at] {
+            return;
+        }
+        let (ranges, whole) = (&mut self.ranges[at], &mut self.whole[at]);
+        possible_pages(range, |r| {
+            if r == (0..PAGE) {
+                *whole = true;
+            } else {
+                ranges.push(r);
+            }
+        });
+        if *whole {
+            ranges.clear();
+        } else if ranges.len() >= 256 {
+            let kept = joined(ranges.drain(..).map(|r| (r, write)).collect());
+            ranges.extend(kept.into_iter().map(|(r, _)| r));
+        }
+    }
+
+    /// The joined spans, reads first.
+    pub(super) fn spans(self, mut emit: impl FnMut(Range<u64>, bool)) {
+        for (at, ranges) in self.ranges.into_iter().enumerate() {
+            let write = at == 1;
+            if self.whole[at] {
+                emit(0..PAGE, write);
+                continue;
+            }
+            for (range, _) in joined(ranges.into_iter().map(|r| (r, write)).collect()) {
+                emit(range, write);
+            }
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Overlap {
     Independent,
@@ -340,26 +387,30 @@ fn conflicts_with(
     let image_spans = spans.len();
     let mut sparse_spans = Vec::new();
     let mut originals = Vec::new();
+    let (mut moving, mut moving_sparse) = (InPage::default(), InPage::default());
     device.state.shader_imports.visit(
         &buffers,
         |range, write| {
             if stable {
                 originals.push((range, write));
             } else {
-                possible_pages(range, |r| spans.push(Span { from: r.start, to: r.end, mapped: false, write }));
+                moving.add(range, write);
             }
             Ok(())
         },
         |mapping, offsets, write| {
-            let emit = |r: Range<u64>| sparse_spans.push(Span { from: r.start, to: r.end, mapped: false, write });
             if stable {
-                mapping.physical_ranges(offsets, emit)?;
+                mapping.physical_ranges(offsets, |r| {
+                    sparse_spans.push(Span { from: r.start, to: r.end, mapped: false, write });
+                })?;
             } else {
-                possible_pages(offsets, emit);
+                moving_sparse.add(offsets, write);
             }
             Ok(())
         },
     )?;
+    moving.spans(|r, write| spans.push(Span { from: r.start, to: r.end, mapped: false, write }));
+    moving_sparse.spans(|r, write| sparse_spans.push(Span { from: r.start, to: r.end, mapped: false, write }));
     let originals = joined(originals);
     for (range, write) in originals {
         original_spans(range.start, range.end, &mut holds, |from, to| {

@@ -21,6 +21,12 @@ pub(super) fn forget_heap_range(base: usize, bytes: usize) {
     super::title_memory::forget_virtual(base);
 }
 
+/// The allocation bases of the title's placements and direct allocations.
+pub(crate) fn title_bases(out: &mut Vec<usize>) {
+    out.extend(PLACEMENTS.lock().unwrap_or_else(|e| e.into_inner()).keys());
+    out.extend(DIRECT.lock().unwrap_or_else(|e| e.into_inner()).keys());
+}
+
 pub(super) fn allocate_placement(bytes: usize, alignment: usize, attributes: u64) -> *mut c_void {
     let mut bases = PLACEMENTS.lock().unwrap_or_else(|e| e.into_inner());
     if bases.try_reserve(1).is_err() {
@@ -502,6 +508,18 @@ pub unsafe extern "system" fn virtual_alloc(
     let aperture =
         placeholder || mappable || (reserve && !commit && graphics && protect == 0x801 && page_bits == PAGES_64K);
     let guest_watch = explicit_watch || (reserve && graphics && !aperture && super::options::auto_watch_available());
+    // A committed graphics heap can be XMem's pages, mapped as the title could have mapped them itself.
+    let mut heap = reserve
+        && commit
+        && graphics
+        && !aperture
+        && !replace
+        && !guest_watch
+        && super::physical_pages::graphics_heaps::wanted(profile, page, cpu_protect);
+    // Committing what a heap already maps changes nothing.
+    let in_heap = !reserve
+        && commit
+        && super::physical_pages::graphics_heaps::heap_at(start).is_some_and(|(_, heap_end)| end <= heap_end);
     // These graphics heaps supply texture bytes to the D3D12 provider. A host-only
     // watch lets it skip unchanged bytes without exposing dirty bits to the title.
     let provider_watch = reserve
@@ -523,16 +541,46 @@ pub unsafe extern "system" fn virtual_alloc(
     if guest_watch || provider_watch {
         kind |= MEM_WRITE_WATCH;
     }
-    let allocate = |kind| {
+    let allocate = |kind, host_protect| {
         // SAFETY: a supplied range belongs to the caller; the OS validates reservation/commit boundaries.
         unsafe { allocate_range(start as _, extent, kind, host_protect, alignment, limit) }
     };
-    let mut result =
-        if replace && mappable { super::shared_pages::replace_aperture(address, extent) } else { allocate(kind) };
+    let mut result = if heap {
+        let reserved =
+            allocate(MEM_RESERVE | MEM_RESERVE_PLACEHOLDER | (allocation_type & MEM_TOP_DOWN), PAGE_NOACCESS);
+        if !reserved.is_null() {
+            let effective_type = allocation_type | MEM_RESERVE;
+            super::physical_pages::record_allocation(
+                reserved.addr(),
+                extent,
+                Some((extent, true)),
+                profile,
+                effective_type,
+                protect,
+            );
+        }
+        if !reserved.is_null() && super::physical_pages::graphics_heaps::fill(reserved.addr(), extent, profile) {
+            reserved
+        } else {
+            if !reserved.is_null() {
+                use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+                // SAFETY: the empty placeholder reserved just above.
+                unsafe { VirtualFree(reserved, 0, MEM_RELEASE) };
+            }
+            heap = false;
+            allocate(kind, host_protect)
+        }
+    } else if in_heap {
+        start as *mut c_void
+    } else if replace && mappable {
+        super::shared_pages::replace_aperture(address, extent)
+    } else {
+        allocate(kind, host_protect)
+    };
     let mut provider_watch = provider_watch;
     if result.is_null() && provider_watch {
         let first_error = crate::last_error();
-        result = allocate(kind & !MEM_WRITE_WATCH);
+        result = allocate(kind & !MEM_WRITE_WATCH, host_protect);
         if result.is_null() {
             crate::set_last_error(first_error);
         } else {
@@ -540,9 +588,11 @@ pub unsafe extern "system" fn virtual_alloc(
         }
         provider_watch = false;
     }
+    let provider_watch = provider_watch && !heap;
+    let aperture = aperture || heap;
     if !result.is_null() {
         let effective_type = allocation_type | if reserve { MEM_RESERVE } else { 0 };
-        if reserve {
+        if reserve && !heap {
             let cpu_view = (mappable && !graphics) || replace;
             let aperture_info = aperture.then_some((extent, cpu_view));
             super::physical_pages::record_allocation(
@@ -553,6 +603,8 @@ pub unsafe extern "system" fn virtual_alloc(
                 effective_type,
                 protect,
             );
+        }
+        if reserve {
             super::physical_pages::tracking::allocated(result.addr(), extent, provider_watch);
         }
         let flags = existing.map_or(profile, |a| a.flags);

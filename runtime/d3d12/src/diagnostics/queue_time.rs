@@ -28,6 +28,10 @@ use windows::Win32::Graphics::Direct3D12::{
 /// The kind under which title command lists are submitted.
 pub(crate) const GUEST_LISTS: &str = "guest lists";
 
+/// The kind of an empty entry put on a queue right after a wait, so the time
+/// the queue held there is named for that wait alone (`copy_trace::passed`).
+pub(crate) const PASSED: &str = "passed a wait";
+
 const REPORT_SECONDS: f64 = 10.0;
 
 pub(crate) fn enabled() -> bool {
@@ -134,7 +138,7 @@ impl Timeline {
             }
             self.open = Some((id, kind, at));
         } else if let Some((open, kind, start)) = self.open.take() {
-            if open == id {
+            if open == id && kind != PASSED {
                 let part = if kind == GUEST_LISTS { Use::Title } else { Use::TuxBox };
                 sink(part, nanos(at.saturating_duration_since(start)), kind);
             }
@@ -184,9 +188,21 @@ impl Window {
                 continue;
             }
             kinds.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
-            let parts: Vec<String> =
-                kinds.iter().map(|(kind, ns)| format!("{kind} {:.0} ms", *ns as f64 / 1e6)).collect();
-            lines.push(format!("queue time {seconds:.1}s {}: {}", lane.name(), parts.join(", ")));
+            // Wine cuts a debug line near 300 characters.
+            let mut line = format!("queue time {seconds:.1}s {}:", lane.name());
+            let mut first = true;
+            for (kind, ns) in kinds {
+                let part = format!("{kind} {:.0} ms", ns as f64 / 1e6);
+                if !first && line.len() + part.len() + 2 > 250 {
+                    lines.push(line);
+                    line = format!("queue time {seconds:.1}s {} (cont.):", lane.name());
+                    first = true;
+                }
+                line.push_str(if first { " " } else { ", " });
+                line.push_str(&part);
+                first = false;
+            }
+            lines.push(line);
         }
         lines
     }
@@ -248,6 +264,17 @@ pub(crate) fn add(lane: Lane, part: Use, ns: u64, kind: &'static str) {
             super::log(&line);
         }
     }
+}
+
+/// Add CPU time a TuxBox worker spent while `lane`'s queue waited for it to
+/// the logged window, named `what`. Frame totals are unchanged.
+pub(crate) fn note(lane: Lane, what: &'static str, ns: u64) {
+    if !enabled() {
+        return;
+    }
+    let mut window = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+    let (_, spans) = window.get_or_insert_with(|| (Instant::now(), Window::default()));
+    *spans.by_kind.entry((lane, format!("cpu: {what}"))).or_default() += ns;
 }
 
 /// Column names the frame log appends, matching `Frame::columns`.

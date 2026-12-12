@@ -35,6 +35,9 @@ fn fate(seen: &Seen) -> String {
 /// Say which lists should have satisfied a stalled wait, and which waits stand
 /// before it: the one waiting and the one writing.
 pub(super) fn explain(address: u64, comparison: Comparison, target: u64) {
+    if let Some(state) = crate::device::vram_tiles::page_state(address) {
+        crate::diagnostics::log(&format!("stalled label {address:#x}: XMem page state {state:#b}"));
+    }
     let history = HISTORY.lock().unwrap_or_else(|e| e.into_inner());
     let mut found = 0;
     for seen in history.iter() {

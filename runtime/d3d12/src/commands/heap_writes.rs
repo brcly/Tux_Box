@@ -219,7 +219,7 @@ pub(crate) fn width() -> u64 {
 fn bitmap(device: &ID3D12Device) -> Result<ID3D12Resource> {
     crate::device::placement::charged_buffer(
         device,
-        crate::device::charges::Category::Staging,
+        crate::device::charges::Category::Bitmaps,
         &buffer_desc(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
     )
 }
@@ -235,7 +235,7 @@ fn zeros(device: &ID3D12Device) -> Result<ID3D12Resource> {
     }
     let zero = crate::device::placement::charged_buffer(
         device,
-        crate::device::charges::Category::Staging,
+        crate::device::charges::Category::Bitmaps,
         &buffer_desc(D3D12_RESOURCE_FLAG_NONE),
     )?;
     zeros.push((key, zero.clone()));

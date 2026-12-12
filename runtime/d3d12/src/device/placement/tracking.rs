@@ -264,6 +264,14 @@ impl Watch {
         matches!(unsafe { &*self.cell }.load(Ordering::Acquire), 0 | 2 | 4)
     }
 
+    /// Whether a write is all the cell says: XMem tracks every page of the
+    /// range, and nothing but a write (or a host import over it) is marked.
+    pub(super) fn written_only(&self) -> bool {
+        // SAFETY: the cell lives until this watch is dropped.
+        let raw = unsafe { &*self.cell }.load(Ordering::Acquire);
+        raw & !4 == CELL_WRITTEN
+    }
+
     /// Arm the watch for a queue gather before the GPU reads its pages.
     pub(super) fn arm_for_gather(&self) {
         // Clean and held watches are already monitoring CPU writes and remaps.

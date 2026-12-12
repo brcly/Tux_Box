@@ -46,3 +46,17 @@ fn overlapping_title_ranges_are_counted_once() {
     assert_eq!(covered(&mut [20..30, 0..10]), 20);
     assert_eq!(covered(&mut [0..10, 5..15, 5..8, 15..20]), 20);
 }
+
+/// The ledger buckets image memory by how long ago a batch used it, to show
+/// what an eviction of idle images would give back.
+#[test]
+fn a_texture_is_bucketed_by_the_frames_since_a_batch_used_it() {
+    use super::{USE_AGES, use_age};
+    assert_eq!(use_age(0, 500), USE_AGES.len() + 1, "never used");
+    assert_eq!(use_age(500 + 1, 500), 0, "used this frame");
+    assert_eq!(use_age(480 + 1, 500), 0);
+    assert_eq!(use_age(479 + 1, 500), 1);
+    assert_eq!(use_age(380 + 1, 500), 1);
+    assert_eq!(use_age(379 + 1, 500), 2, "older than every bucket");
+    assert_eq!(use_age(600 + 1, 500), 0, "a stamp from a frame counted since");
+}

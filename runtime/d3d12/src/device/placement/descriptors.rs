@@ -4,7 +4,7 @@ use crate::device::shader_buffers::BufferUse;
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     ops::Range,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak},
     time::{Duration, Instant},
 };
 
@@ -27,16 +27,28 @@ pub(crate) type HeapViews<T> = DescriptorRange<Weak<T>>;
 /// handle and summed per heap (`noted`). It changes only with the first
 /// field's lock held.
 ///
+/// The first field is read-locked by walks and by copies that move no
+/// tracked view, which the title's recording threads make by the hundred
+/// thousand a second (run 523); anything that changes it takes it for writing.
+///
 /// The fifth field counts the views of each heap by the identity the sixth
 /// finds in each value (`distinct`), under the same lock.
 pub(crate) struct DescriptorMap<V>(
-    Mutex<BTreeMap<usize, V>>,
+    RwLock<BTreeMap<usize, V>>,
     Mutex<VecDeque<(Instant, V)>>,
     Mutex<noted::Noted>,
     fn(&V, &mut Vec<BufferUse>),
     Mutex<distinct::Distinct<V>>,
     Option<fn(&V) -> distinct::Identity>,
 );
+
+fn shared<T>(value: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    value.read().unwrap_or_else(|error| error.into_inner())
+}
+
+fn exclusive<T>(value: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    value.write().unwrap_or_else(|error| error.into_inner())
+}
 
 const RETIRE_GRACE: Duration = Duration::from_secs(3);
 
@@ -62,9 +74,15 @@ impl<V: 'static> DescriptorMap<V> {
         uses
     }
 
+    /// The views held for reading, as a walk over them holds them.
+    #[cfg(test)]
+    pub(crate) fn reading(&self) -> impl Drop + '_ {
+        shared(&self.0)
+    }
+
     /// What the views in `ranges` reach.
     pub(crate) fn reach(&self, ranges: &[Range<usize>]) -> Reach {
-        let _views = lock(&self.0);
+        let _views = shared(&self.0);
         lock(&self.2).reach(&coalesce(ranges))
     }
 
@@ -92,7 +110,7 @@ impl<V: 'static> DescriptorMap<V> {
             return Vec::new();
         };
         let removed: Vec<V> = {
-            let mut views = lock(&self.0);
+            let mut views = exclusive(&self.0);
             if views.is_empty() {
                 return Vec::new();
             }
@@ -107,6 +125,39 @@ impl<V: 'static> DescriptorMap<V> {
                     v
                 })
                 .collect()
+        };
+        if removed.is_empty() { Vec::new() } else { self.retire_deferred(removed) }
+    }
+
+    /// `clear_deferred` for many `(first handle, count)` spans at once, in any
+    /// order: the locks are taken once, and adjacent spans clear as one range.
+    /// An eviction pass frees thousands of tables, mostly next to each other.
+    pub(crate) fn clear_spans_deferred(&self, stride: usize, spans: &mut Vec<(usize, u32)>) -> Vec<V> {
+        spans.retain(|(_, count)| *count != 0);
+        if spans.is_empty() || stride == 0 {
+            return Vec::new();
+        }
+        let ranges: Vec<Range<usize>> =
+            spans.iter().map(|&(dst, count)| dst..dst.saturating_add(count as usize * stride)).collect();
+        let ranges = coalesce(&ranges);
+        let removed: Vec<V> = {
+            let mut views = exclusive(&self.0);
+            if views.is_empty() {
+                return Vec::new();
+            }
+            let mut noted = lock(&self.2);
+            let mut distinct = lock(&self.4);
+            let mut removed = Vec::new();
+            for range in ranges {
+                noted.remove_range(range.clone());
+                removed.extend(views.extract_if(range, |_, _| true).map(|(handle, v)| {
+                    if let Some(identity) = self.identity(&v) {
+                        distinct.take(handle, identity);
+                    }
+                    v
+                }));
+            }
+            removed
         };
         if removed.is_empty() { Vec::new() } else { self.retire_deferred(removed) }
     }
@@ -126,6 +177,10 @@ impl<V: 'static> DescriptorRange<V> {
     pub(crate) fn clear_deferred(&self, stride: usize, dst: usize, count: u32) -> Vec<V> {
         self.views.clear_deferred(stride, dst, count)
     }
+
+    pub(crate) fn clear_spans_deferred(&self, stride: usize, spans: &mut Vec<(usize, u32)>) -> Vec<V> {
+        self.views.clear_spans_deferred(stride, spans)
+    }
 }
 
 impl<V: Clone + 'static> DescriptorRange<V> {
@@ -136,7 +191,7 @@ impl<V: Clone + 'static> DescriptorRange<V> {
 
 impl<V> Drop for DescriptorRange<V> {
     fn drop(&mut self) {
-        let mut views = lock(&self.views.0);
+        let mut views = exclusive(&self.views.0);
         let mut noted = lock(&self.views.2);
         noted.remove_range(self.range.clone());
         noted.remove_heap(self.range.clone());
@@ -148,7 +203,7 @@ impl<V> Drop for DescriptorRange<V> {
 
 impl<T: 'static> Views<T> {
     pub(crate) fn get(&self, handle: usize) -> Option<Arc<T>> {
-        lock(&self.0).get(&handle)?.upgrade()
+        shared(&self.0).get(&handle)?.upgrade()
     }
 
     pub(crate) fn set(&self, handle: usize, value: Option<&Arc<T>>) {
@@ -156,16 +211,16 @@ impl<T: 'static> Views<T> {
     }
 
     pub(crate) fn preceding(&self, address: usize) -> Option<Arc<T>> {
-        lock(&self.0).range(..=address).next_back()?.1.upgrade()
+        shared(&self.0).range(..=address).next_back()?.1.upgrade()
     }
 
     /// Up to `limit` live entries at or below `address`, nearest first.
     pub(crate) fn preceding_entries(&self, address: usize, limit: usize) -> Vec<Arc<T>> {
-        lock(&self.0).range(..=address).rev().filter_map(|(_, entry)| entry.upgrade()).take(limit).collect()
+        shared(&self.0).range(..=address).rev().filter_map(|(_, entry)| entry.upgrade()).take(limit).collect()
     }
 
     pub(crate) fn remove_if(&self, handle: usize, value: *const T) {
-        let mut entries = lock(&self.0);
+        let mut entries = exclusive(&self.0);
         if entries.get(&handle).is_some_and(|entry| entry.as_ptr() == value) {
             if let Some(identity) = entries.remove(&handle).and_then(|entry| self.identity(&entry)) {
                 lock(&self.4).take(handle, identity);
@@ -185,6 +240,23 @@ impl<T> PlacedView<T> {
         self.texture.upgrade()
     }
 }
+
+/// How `gather` narrows the reach only noting programs have (`read_residency`).
+pub(crate) struct Narrow<'a, T> {
+    /// Whether the texture at an address may have been read lately. A view of
+    /// one that cannot have been is left out without its texture being touched.
+    pub(crate) maybe: &'a dyn Fn(*const T) -> bool,
+    /// Whether a texture that may have been read lately was.
+    pub(crate) keep: &'a dyn Fn(&T) -> bool,
+}
+
+impl<T> Clone for Narrow<'_, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for Narrow<'_, T> {}
 
 impl<T> Clone for PlacedView<T> {
     fn clone(&self) -> Self {
@@ -230,7 +302,7 @@ impl<T: 'static> DescriptorMap<PlacedView<T>> {
     /// what `gather` takes as only read where a view could write it.
     pub(crate) fn doubted(&self, sampled: &[Range<usize>], read: &[Range<usize>]) -> Vec<Arc<T>> {
         let read = outside(&coalesce(read), &coalesce(sampled));
-        let views = lock(&self.0);
+        let views = shared(&self.0);
         read.iter()
             .flat_map(|heap| views.range(heap.clone()))
             .filter(|(_, view)| view.writable)
@@ -245,7 +317,7 @@ impl<T: 'static> DescriptorMap<PlacedView<T>> {
     /// The writable views in `ranges`, by handle in ascending order: the
     /// textures a batch's heap write bitmaps can name (`heap_writes`).
     pub(crate) fn writable(&self, ranges: &[Range<usize>], out: &mut Vec<(usize, Arc<T>)>) {
-        let views = lock(&self.0);
+        let views = shared(&self.0);
         for heap in &coalesce(ranges) {
             out.extend(
                 views
@@ -275,7 +347,7 @@ impl<T: 'static> DescriptorMap<PlacedView<T>> {
         sampled: &[Range<usize>],
         read: &[Range<usize>],
         fed: &[Range<usize>],
-        narrow: Option<&dyn Fn(&T) -> bool>,
+        narrow: Option<Narrow<'_, T>>,
         reads: &mut Vec<Arc<T>>,
         writes: &mut Vec<Arc<T>>,
     ) {
@@ -292,16 +364,22 @@ impl<T: 'static> DescriptorMap<PlacedView<T>> {
         let fed = outside(&coalesce(fed), &reached);
         let lists = [sampled, read, fed];
         let mut emit = |list: usize, view: &PlacedView<T>| -> bool {
+            // Upgrading a view's texture writes its count: a walk of a whole
+            // heap touches every texture there, though narrowing keeps few.
+            let narrowed = narrow.filter(|_| list == 2 && !view.writable);
+            if narrowed.is_some_and(|narrow| !(narrow.maybe)(view.texture.as_ptr())) {
+                return false;
+            }
             let Some(texture) = view.texture.upgrade() else { return false };
             match list {
                 0 if view.writable => writes.push(texture),
                 0 | 1 => reads.push(texture),
-                _ if view.writable || narrow.is_none_or(|keep| keep(&texture)) => reads.push(texture),
+                _ if narrowed.is_none_or(|narrow| (narrow.keep)(&texture)) => reads.push(texture),
                 _ => return false,
             }
             true
         };
-        let views = lock(&self.0);
+        let views = shared(&self.0);
         let distinct = lock(&self.4);
         let all = coalesce(&lists.concat());
         // The registered heaps one list reaches most of, with that list. A
@@ -389,7 +467,7 @@ impl<V: Clone + 'static> DescriptorMap<V> {
     /// Every value in `ranges`: what `visit_noted` must agree with.
     #[cfg(test)]
     pub(in crate::device) fn visit(&self, ranges: &[Range<usize>], mut f: impl FnMut(&V)) {
-        let views = lock(&self.0);
+        let views = shared(&self.0);
         for range in coalesce(ranges) {
             for (_, view) in views.range(range) {
                 f(view);
@@ -404,7 +482,7 @@ impl<V: Clone + 'static> DescriptorMap<V> {
         covered: &[Range<usize>],
         mut f: impl FnMut(&V),
     ) {
-        let views = lock(&self.0);
+        let views = shared(&self.0);
         let noted = lock(&self.2);
         for range in outside(&coalesce(ranges), &coalesce(covered)) {
             for handle in noted.handles(range) {
@@ -416,16 +494,16 @@ impl<V: Clone + 'static> DescriptorMap<V> {
     }
 
     pub(in crate::device) fn entries(&self, range: Range<usize>) -> Vec<(usize, V)> {
-        lock(&self.0).range(range).map(|(&handle, value)| (handle, value.clone())).collect()
+        shared(&self.0).range(range).map(|(&handle, value)| (handle, value.clone())).collect()
     }
 
     pub(crate) fn lookup(&self, handle: usize) -> Option<V> {
-        lock(&self.0).get(&handle).cloned()
+        shared(&self.0).get(&handle).cloned()
     }
 
     pub(crate) fn store(&self, handle: usize, value: Option<V>) {
         let old = {
-            let mut views = lock(&self.0);
+            let mut views = exclusive(&self.0);
             lock(&self.2).set(handle, value.as_ref().map(|value| self.uses(value)).unwrap_or_default());
             let identity = value.as_ref().and_then(|value| Some((self.identity(value)?, value)));
             if let Some((identity, value)) = identity {
@@ -461,7 +539,7 @@ impl<V: Clone + 'static> DescriptorMap<V> {
 
     /// The views in `range`, held as one heap.
     pub(crate) fn as_heap(self: &Arc<Self>, range: Range<usize>) -> DescriptorRange<V> {
-        let views = lock(&self.0);
+        let views = exclusive(&self.0);
         lock(&self.2).add_heap(range.clone());
         let identified = views.range(range.clone()).filter_map(|(_, view)| Some((self.identity(view)?, view)));
         lock(&self.4).add_heap(range.clone(), identified);
@@ -471,20 +549,38 @@ impl<V: Clone + 'static> DescriptorMap<V> {
     pub(crate) fn copy(
         &self,
         stride: usize,
-        destinations: impl Iterator<Item = (usize, u32)>,
-        sources: impl Iterator<Item = (usize, u32)>,
+        destinations: impl Iterator<Item = (usize, u32)> + Clone,
+        sources: impl Iterator<Item = (usize, u32)> + Clone,
     ) {
         drop(self.copy_deferred(stride, destinations, sources));
+    }
+
+    /// Whether no slot the copy reads or writes holds a view of this map.
+    fn untracked(
+        &self,
+        stride: usize,
+        destinations: impl Iterator<Item = (usize, u32)>,
+        sources: impl Iterator<Item = (usize, u32)>,
+    ) -> bool {
+        let views = shared(&self.0);
+        let touched = |(at, count): (usize, u32)| views.range(at..at + count as usize * stride).next().is_some();
+        views.is_empty() || !(destinations.into_iter().any(touched) || sources.into_iter().any(touched))
     }
 
     pub(crate) fn copy_deferred(
         &self,
         stride: usize,
-        destinations: impl Iterator<Item = (usize, u32)>,
-        sources: impl Iterator<Item = (usize, u32)>,
+        destinations: impl Iterator<Item = (usize, u32)> + Clone,
+        sources: impl Iterator<Item = (usize, u32)> + Clone,
     ) -> Vec<V> {
+        // Most copies move a view this map does not track over one it does
+        // not track either, found with the views shared: the title's
+        // recording threads and the submit thread's walks read them at once.
+        if self.untracked(stride, destinations.clone(), sources.clone()) {
+            return Vec::new();
+        }
         let mut replaced = Vec::new();
-        let mut views = lock(&self.0);
+        let mut views = exclusive(&self.0);
         if views.is_empty() {
             return Vec::new();
         }
@@ -499,6 +595,14 @@ impl<V: Clone + 'static> DescriptorMap<V> {
             let count = left.min(available);
             let span = count as usize * stride;
             copied.extend(views.range(from..from + span).map(|(&key, value)| (to + (key - from), value.clone())));
+            // Most copies move a view this map does not track over one it does
+            // not track either: the maps' other locks are left alone, as every
+            // recording thread's copies took each of them (run 521).
+            if copied.is_empty() && views.range(to..to + span).next().is_none() {
+                d = if count == left { dst.next() } else { Some((to + span, left - count)) };
+                s = if count == available { src.next() } else { Some((from + span, available - count)) };
+                continue;
+            }
             let mut distinct = lock(&self.4);
             replaced.extend(views.extract_if(to..to + span, |_, _| true).map(|(handle, v)| {
                 if let Some(identity) = self.identity(&v) {

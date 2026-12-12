@@ -139,6 +139,9 @@ pub(super) fn enabled() -> bool {
 struct Handle {
     start: usize,
     pages: usize,
+    /// The bytes asked for, inside the pages: a write the provider notes
+    /// elsewhere on them leaves the range alone.
+    bytes: core::ops::Range<usize>,
     /// The exported pointer stays valid when the handle table moves or grows.
     cell: Arc<AtomicU32>,
     /// True after `rearm` found every page watchable (not `UNTRACKED`).
@@ -147,6 +150,31 @@ struct Handle {
     tokens: Vec<u64>,
     /// The unmapped addresses of the range it waits on for a mapping.
     waiting: Vec<usize>,
+}
+
+impl Handle {
+    /// Whether a byte of `span` of `token`'s page is one the range asked for,
+    /// wherever the range has that page. Only its first and last pages can
+    /// hold bytes it did not ask for, so a scan's marks, which take whole
+    /// pages, never walk its tokens: a range can have thousands.
+    fn covers(&self, token: u64, span: &core::ops::Range<usize>) -> bool {
+        if span.start == 0 && span.end >= PAGE {
+            return true;
+        }
+        let last = self.tokens.len().saturating_sub(1);
+        let partial = |index: usize| {
+            let page = self.start + index * PAGE;
+            let from = self.bytes.start.max(page) - page;
+            let to = self.bytes.end.min(page + PAGE).saturating_sub(page);
+            from < span.end && span.start < to
+        };
+        let (first_page, last_page) = (self.tokens.first() == Some(&token), self.tokens.get(last) == Some(&token));
+        if !first_page && !last_page {
+            // The range watches the token, so it is one of its whole pages.
+            return true;
+        }
+        first_page && partial(0) || last_page && partial(last) || last > 1 && self.tokens[1..last].contains(&token)
+    }
 }
 
 #[derive(Default)]
@@ -229,9 +257,16 @@ impl Tracking {
     }
 
     fn mark(&self, token: u64, bits: u32) {
+        self.mark_bytes(token, 0..PAGE, bits);
+    }
+
+    /// Marks the ranges with a byte of `span`, by offset into `token`'s page.
+    fn mark_bytes(&self, token: u64, span: core::ops::Range<usize>, bits: u32) {
         if let Some(watched) = self.watched.get(&token) {
             for id in &watched.handles {
-                if let Some(handle) = self.handles.get(id) {
+                if let Some(handle) = self.handles.get(id)
+                    && handle.covers(token, &span)
+                {
                     handle.cell.fetch_or(bits, Ordering::AcqRel);
                 }
             }
@@ -473,7 +508,17 @@ impl Pool {
             })
     }
 
+    #[cfg(test)]
     fn watch(&mut self, start: usize, pages: usize) -> Option<(u64, *const AtomicU32)> {
+        self.watch_bytes(start, pages, start..start + pages * PAGE)
+    }
+
+    fn watch_bytes(
+        &mut self,
+        start: usize,
+        pages: usize,
+        bytes: core::ops::Range<usize>,
+    ) -> Option<(u64, *const AtomicU32)> {
         let tracking = &mut self.tracking;
         tracking.handles.try_reserve(1).ok()?;
         tracking.next += 1;
@@ -483,7 +528,7 @@ impl Pool {
         let pointer = Arc::as_ptr(&cell);
         tracking
             .handles
-            .insert(id, Handle { start, pages, cell, tracked: false, tokens: Vec::new(), waiting: Vec::new() });
+            .insert(id, Handle { start, pages, bytes, cell, tracked: false, tokens: Vec::new(), waiting: Vec::new() });
         Some((id, pointer))
     }
 
@@ -827,14 +872,18 @@ impl Pool {
         tracking.buffer = buffer;
     }
 
-    fn note_range(&mut self, start: usize, end: usize) {
+    /// The provider's write of `bytes`: ranges over the same pages but none
+    /// of those bytes are not marked.
+    fn note_bytes(&mut self, bytes: core::ops::Range<usize>) {
         if self.tracking.watched.is_empty() {
             return;
         }
-        for va in (start..end).step_by(PAGE) {
+        let start = bytes.start & !(PAGE - 1);
+        for va in (start..bytes.end).step_by(PAGE) {
             // The provider notes a GPU write at the tile that made it.
             if let Some(token) = self.mappings.get(&va).copied().or_else(|| self.tile_token(va)) {
-                self.tracking.mark(token, WRITTEN);
+                let span = bytes.start.max(va) - va..bytes.end.min(va + PAGE) - va;
+                self.tracking.mark_bytes(token, span, WRITTEN);
             }
         }
     }
@@ -935,7 +984,14 @@ fn page_range(address: u64, bytes: u64) -> Option<(usize, usize)> {
     (bytes != 0 && start != 0).then_some((start, end))
 }
 
-/// Watches `address..address + bytes` for writes, widened to 64 KiB pages.
+/// `bytes` from `address`, as a range of host addresses.
+fn host_range(address: u64, bytes: u64) -> core::ops::Range<usize> {
+    let start = usize::try_from(address).expect("64-bit usize");
+    start..start + usize::try_from(bytes).expect("64-bit usize")
+}
+
+/// Watches `address..address + bytes` for writes. CPU writes and changes of
+/// backing are seen by 64 KiB page; a write a caller notes, by byte.
 /// Writes the address of the range's cell, which stays readable until the
 /// watch is released, and returns the watch, or zero when watching is off.
 ///
@@ -951,8 +1007,9 @@ pub unsafe extern "system" fn watch_physical_range(address: u64, bytes: u64, cel
         return 0;
     }
     let Some((start, end)) = page_range(address, bytes) else { return 0 };
+    let exact = host_range(address, bytes);
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    let Some((id, pointer)) = pool.watch(start, (end - start) / PAGE) else { return 0 };
+    let Some((id, pointer)) = pool.watch_bytes(start, (end - start) / PAGE, exact) else { return 0 };
     // SAFETY: the caller's output.
     unsafe { cell.write_unaligned(pointer) };
     id
@@ -985,13 +1042,15 @@ pub extern "system" fn scan_physical_writes() -> u32 {
     u32::try_from(pool.tracking.runs.len()).unwrap_or(u32::MAX)
 }
 
-/// Marks every watch over `address..address + bytes` written. For a writer
+/// Marks every watch with a byte of `address..address + bytes` written,
+/// wherever it watches those bytes' pages. For a writer
 /// whose stores the OS does not see as CPU writes to this memory. Call it
 /// after the write.
 #[unsafe(export_name = "TuxBoxNotePhysicalWrite")]
 pub extern "system" fn note_physical_write(address: u64, bytes: u64) {
-    if let Some((start, end)) = page_range(address, bytes) {
-        POOL.lock().unwrap_or_else(|e| e.into_inner()).note_range(start, end);
+    if page_range(address, bytes).is_some() {
+        let bytes = host_range(address, bytes);
+        POOL.lock().unwrap_or_else(|e| e.into_inner()).note_bytes(bytes);
     }
 }
 
@@ -1046,3 +1105,7 @@ pub extern "system" fn unwatch_physical_range(watch: u64) {
 #[cfg(test)]
 #[path = "../tests/physical_tracking.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../tests/physical_tracking_bytes.rs"]
+mod byte_tests;

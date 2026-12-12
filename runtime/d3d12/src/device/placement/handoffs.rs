@@ -88,22 +88,26 @@ impl Phase {
     fn resolve(
         &self,
         device: &Device,
-        narrow: Option<&dyn Fn(&Texture) -> bool>,
+        narrow: &super::read_residency::Gather,
         stable_gate: bool,
     ) -> Result<queue_use::Batch> {
         let (mut reads, mut writes) = (self.reads.clone(), self.writes.clone());
         let views = &device.state.placements.views;
         // A recent read-residency sample cannot establish that the pixel shader
         // never sees the render target. Count all reachable views for the proof.
-        let narrow = if self.command.certified() { None } else { narrow };
-        views.gather(&self.heaps, &self.read_heaps, &self.fed_heaps, narrow, &mut reads, &mut writes);
+        let (heaps, read, fed) = (&self.heaps, &self.read_heaps, &self.fed_heaps);
+        if self.command.certified() {
+            views.gather(heaps, read, fed, None, &mut reads, &mut writes);
+        } else {
+            narrow.narrowed(|narrow| views.gather(heaps, read, fed, narrow, &mut reads, &mut writes));
+        }
         let ranges: Vec<_> =
             self.bitmaps.iter().flat_map(|used| used.heaps.iter().map(|heap| heap.range.clone())).collect();
         let mut candidates = Vec::new();
         views.writable(&ranges, &mut candidates);
         let shader_writes_image = writes.len() != self.writes.len() || !candidates.is_empty();
         let known: Vec<*const Texture> = writes.iter().map(Arc::as_ptr).collect();
-        let gates = super::heap_writes::gates(&self.bitmaps, &candidates);
+        let gates = super::heap_writes::Gates::new(&self.bitmaps, &candidates);
         writes.extend(candidates.into_iter().map(|(_, texture)| texture));
         let unsupported = || windows::core::Error::from_hresult(E_NOTIMPL);
         if self.copies.conflicts(|| !reads.is_empty(), || !writes.is_empty()) {
@@ -200,7 +204,7 @@ pub(super) fn plan(
     buffers: &crate::device::shader_buffers::ShaderBuffers,
     heaps: [&[Range<usize>]; 3],
     copies: crate::commands::BufferCopies,
-    narrow: Option<&dyn Fn(&Texture) -> bool>,
+    narrow: &super::read_residency::Gather,
     stable_gate: bool,
 ) -> Result<Vec<queue_use::Batch>> {
     let mapped = |texture: &Arc<Texture>| texture.has_queue_backing() || texture.mapped_pages().is_some();
@@ -210,8 +214,8 @@ pub(super) fn plan(
     if !order(!phases.is_empty(), direct, copies.untracked, unbacked, overlap)? {
         return Ok(Vec::new());
     }
-    let unsupported = || windows::core::Error::from_hresult(E_NOTIMPL);
-    let batches: Vec<_> = phases.iter().map(|p| p.resolve(device, narrow, stable_gate)).collect::<Result<_>>()?;
+    let resolved = phases.iter().map(|p| p.resolve(device, narrow, stable_gate)).collect::<Result<Vec<_>>>();
+    let Some(batches) = or_whole_order(resolved)? else { return Ok(Vec::new()) };
     let image_ids = |textures: &[Arc<Texture>]| -> std::collections::BTreeSet<usize> {
         textures.iter().map(|t| t.native.as_raw().addr()).collect()
     };
@@ -226,10 +230,28 @@ pub(super) fn plan(
     }
     let differ = all_reads != image_ids(&aggregate.reads) || all_writes != image_ids(&aggregate.writes);
     if differ {
-        return Err(unsupported());
+        super::report_alias("phases that reach other images than their batch");
+        return Ok(Vec::new());
     }
     // A sole phase uses the ordinary whole-submission gather and scatter.
     Ok(if batches.len() == 1 { Vec::new() } else { batches })
+}
+
+/// Phases that cannot be ordered (`E_NOTIMPL`) keep the whole-submission
+/// order, like an image without queue backing (`order`): a pass that reads
+/// what another pass of the batch wrote may see the earlier bytes, but
+/// refusing the batch drops every later batch on the queue and fails the
+/// title's Present. Images in the title's committed graphics heaps have
+/// queue backing, so their batches reach this (run 436). `None` for that
+/// order.
+fn or_whole_order<T>(resolved: Result<Vec<T>>) -> Result<Option<Vec<T>>> {
+    match resolved {
+        Err(error) if error.code() == E_NOTIMPL => {
+            super::report_alias("phases that cannot be ordered");
+            Ok(None)
+        }
+        resolved => resolved.map(Some),
+    }
 }
 
 #[cfg(test)]

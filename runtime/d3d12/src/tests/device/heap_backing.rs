@@ -914,3 +914,38 @@ fn userptr_pin_attached_to_heap_outlives_wrapper_and_submits_cleanly() {
     drop((via_heap, readback));
     assert!(!is_userptr_pinned(&range));
 }
+
+/// The fake XMem's one graphics heap: eight pages from here.
+const GRAPHICS_HEAP: u64 = 0x1_4b20_0000;
+
+unsafe extern "system" fn fake_graphics_heap(address: u64, bytes: u64) -> i32 {
+    let end = address.saturating_add(bytes);
+    i32::from(address >= GRAPHICS_HEAP && end <= GRAPHICS_HEAP + 8 * PAGE)
+}
+
+/// ProjectScarlett's textures live in a committed graphics heap of XMem's
+/// pages (runs 446, 460). Its textures follow their pages through page
+/// buffers, so a buffer view there must too: as a host import it could not be
+/// ordered against those images inside a batch, and a pass read what an
+/// earlier pass of it wrote as it was before.
+#[test]
+fn a_page_of_a_graphics_heap_is_the_gpu_reservations_and_not_imported() {
+    let _xmem = FakeXmem::install(&[]);
+    TEST_EXPORTS.set(Some(Exports::new(fake_acquire, fake_release).with_graphics_heap(fake_graphics_heap)));
+    assert!(gpu_page(GRAPHICS_HEAP + 3 * PAGE + 0x40), "a page of the heap");
+    assert!(gpu_page(GRAPHICS_HEAP + 7 * PAGE + 0xffff), "its last byte");
+    assert!(!gpu_page(GRAPHICS_HEAP - 1), "committed memory below it is imported as before");
+    assert!(!gpu_page(GRAPHICS_HEAP + 8 * PAGE), "and above it");
+}
+
+/// A memory wait reads its word through the buffer's CPU mapping, which a
+/// reserved buffer has none of: a page of a graphics heap the CPU maps stays
+/// an import (run 464: 39 waits failed and 24 lists were dropped at Close).
+#[test]
+fn a_page_of_a_graphics_heap_the_cpu_maps_is_imported() {
+    let _xmem = FakeXmem::install(&[]);
+    TEST_EXPORTS.set(Some(Exports::new(fake_acquire, fake_release).with_graphics_heap(fake_graphics_heap)));
+    let at = GRAPHICS_HEAP + 2 * PAGE + 8;
+    assert!(gpu_page_for(at, Access::Gpu), "a shader's view takes the reservation's page");
+    assert!(!gpu_page_for(at, Access::Mapped), "a word the CPU maps is imported");
+}

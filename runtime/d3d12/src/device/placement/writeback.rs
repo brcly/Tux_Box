@@ -891,9 +891,13 @@ impl XmemPages {
                 }
                 let (now, rest) = piece.split_at((host.0 - at).min(piece.len()));
                 let plain = host.2 || xmem_watched(&host.1);
-                // SAFETY: the run stays mapped while `runs` holds it, and a
-                // fault on a page the title protected meanwhile is reported.
-                if !(plain && unsafe { super::guarded_copy::copy(at as *mut u8, now) }) {
+                // The store passes XMem's guards: it tells XMem (`as_kernel_write`).
+                let copy = || {
+                    // SAFETY: the run stays mapped while `runs` holds it, and a
+                    // fault on a page the title protected meanwhile is reported.
+                    unsafe { super::guarded_copy::copy(at as *mut u8, now) }
+                };
+                if !(plain && backing::as_kernel_write(at as u64, now.len(), copy)) {
                     backing::write_host_slice(at as u64, now)?;
                 }
                 (at, piece) = (at + now.len(), rest);

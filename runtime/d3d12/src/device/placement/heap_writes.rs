@@ -12,6 +12,7 @@ use super::Texture;
 use super::writeback::{Readback, Spares, readback_buffer, recording, reopen};
 use crate::commands::heap_writes::{Heap, Use};
 use core::ops::Range;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::{E_FAIL, E_OUTOFMEMORY, HANDLE};
 use windows::Win32::Graphics::Direct3D12::*;
@@ -302,29 +303,69 @@ pub(crate) struct Gate {
     pub(crate) bit: u32,
 }
 
-/// For each candidate texture, by native address, the bits whose being set
-/// (or the unknown bit's) says the batch wrote it. A candidate the bitmaps
-/// cannot name has no entry: it is scattered as before.
-pub(super) fn gates(uses: &[Use], candidates: &[(usize, Arc<Texture>)]) -> std::collections::HashMap<usize, Vec<Gate>> {
-    let heaps: Vec<Vec<(Range<usize>, usize)>> =
-        uses.iter().map(|used| used.heaps.iter().map(|heap| (heap.range.clone(), heap.stride)).collect()).collect();
-    let lists: Vec<&[(Range<usize>, usize)]> = heaps.iter().map(Vec::as_slice).collect();
-    let guest = |list: usize, heap: usize, position: u32| uses[list].heaps[heap].guest_slot(position);
-    let mut found: std::collections::HashMap<usize, Option<Vec<Gate>>> = std::collections::HashMap::new();
-    for (handle, texture) in candidates {
-        let entry = found.entry(texture.native.as_raw().addr()).or_insert_with(|| Some(Vec::new()));
-        let Some(gates) = entry else { continue };
-        match bits_naming(*handle, &lists, guest) {
-            Some(bits) => {
-                gates.extend(bits.into_iter().map(|(list, bit)| Gate { bitmap: uses[list].bitmap.clone(), bit }))
-            }
-            None => *entry = None,
+/// What gates the scatters of the writers a batch only may write: the
+/// handles of each candidate's writable views, by native address, and the
+/// lists' bitmaps and heaps. A writer's bits are found when its scatter first
+/// asks (`of`), on the submitting thread's recording: a batch has ~700
+/// candidates and few gated scatters, and finding every candidate's bits took
+/// 0.68 ms a batch (run 518).
+#[derive(Default)]
+pub(crate) struct Gates {
+    bitmaps: Vec<ID3D12Resource>,
+    heaps: Vec<Vec<Heap>>,
+    ranges: Vec<Vec<(Range<usize>, usize)>>,
+    handles: HashMap<usize, Vec<usize>>,
+    found: Mutex<HashMap<usize, Option<Vec<Gate>>>>,
+}
+
+impl Gates {
+    pub(super) fn new(uses: &[Use], candidates: &[(usize, Arc<Texture>)]) -> Self {
+        let mut handles: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (handle, texture) in candidates {
+            handles.entry(texture.native.as_raw().addr()).or_default().push(*handle);
+        }
+        Self {
+            bitmaps: uses.iter().map(|used| used.bitmap.clone()).collect(),
+            heaps: uses.iter().map(|used| used.heaps.clone()).collect(),
+            ranges: uses
+                .iter()
+                .map(|used| used.heaps.iter().map(|heap| (heap.range.clone(), heap.stride)).collect())
+                .collect(),
+            handles,
+            found: Mutex::new(HashMap::new()),
         }
     }
-    found
-        .into_iter()
-        .filter_map(|(key, gates)| gates.filter(|gates| !gates.is_empty()).map(|gates| (key, gates)))
-        .collect()
+
+    /// The bits whose being set (or the unknown bit's) says the batch wrote
+    /// the image at native address `image`. `None` for an image the bitmaps
+    /// cannot name: it is scattered as before.
+    pub(super) fn of(&self, image: usize) -> Option<Vec<Gate>> {
+        let handles = self.handles.get(&image)?;
+        let mut found = self.found.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        found
+            .entry(image)
+            .or_insert_with(|| {
+                let lists: Vec<&[(Range<usize>, usize)]> = self.ranges.iter().map(Vec::as_slice).collect();
+                let guest = |list: usize, heap: usize, position: u32| self.heaps[list][heap].guest_slot(position);
+                let bits = gate_bits(handles, &lists, guest)?;
+                Some(bits.into_iter().map(|(list, bit)| Gate { bitmap: self.bitmaps[list].clone(), bit }).collect())
+            })
+            .clone()
+    }
+}
+
+/// The bits naming every one of an image's view `handles` (`bits_naming`).
+/// `None` when one of them cannot be named, or none is in a list's heaps.
+pub(super) fn gate_bits(
+    handles: &[usize],
+    lists: &[&[(Range<usize>, usize)]],
+    guest: impl Fn(usize, usize, u32) -> Option<u32>,
+) -> Option<Vec<(usize, u32)>> {
+    let mut bits = Vec::new();
+    for &handle in handles {
+        bits.extend(bits_naming(handle, lists, &guest)?);
+    }
+    (!bits.is_empty()).then_some(bits)
 }
 
 /// The heap handles `slots` sit at, each placed by `position` (a guest slot

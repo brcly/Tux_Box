@@ -68,3 +68,30 @@ fn separate_images_repeat_nothing() {
     let mut images = [image(0, 16, 28, 64, 1), image(16, 16, 28, 64, 1)];
     assert!(classify(&mut images).kinds.is_empty());
 }
+
+/// An image whose every subresource is one of an earlier image's, in a format
+/// of its family, holds nothing the earlier image lacks: a view of its mips.
+#[test]
+fn an_image_of_an_earlier_images_mips_is_counted_apart() {
+    let lower_mips = |address, format| Image {
+        address,
+        size: 32,
+        bytes: 32,
+        format,
+        shape: (3, 32, 32, 1),
+        mips: vec![(0, 0, 0, 16), (0, 1, 16, 32)],
+        missing_mips: 0,
+    };
+    let mut images = [
+        image(0, 48, 28, 64, 3), // mips at 0, 16 and 32
+        lower_mips(16, 29),      // its mips 1 and 2, as sRGB
+        lower_mips(1000, 28),
+        lower_mips(1008, 28), // starts inside the last, off its mips
+        lower_mips(2000, 28),
+        lower_mips(2016, 42), // on a mip, in another family
+    ];
+    let report = classify(&mut images);
+    assert_eq!(report.kinds[&Kind::InsideMips], (1, 32));
+    assert_eq!(report.kinds[&Kind::Inside], (2, 64));
+    assert!(report.text().contains("inside 2 (0 MiB), of an earlier image's mips 1 (0 MiB)"), "{}", report.text());
+}

@@ -29,7 +29,7 @@ impl<'a> Ranges<'a> {
         })
     }
 
-    fn spans(&self) -> impl Iterator<Item = (usize, u32)> + '_ {
+    fn spans(&self) -> impl Iterator<Item = (usize, u32)> + Clone + '_ {
         self.starts.iter().enumerate().map(|(i, handle)| (handle.ptr, self.sizes.map_or(1, |sizes| sizes[i])))
     }
 

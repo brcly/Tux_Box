@@ -1,6 +1,8 @@
 //! A writable Xbox descriptor arena can exceed the shader-visible heap limit.
 //! Store all native descriptors in CPU heaps and materialize bounded root
 //! tables in a shader-visible heap when the command list references them.
+mod authored;
+mod detached;
 mod leases;
 mod lookup;
 mod spans;
@@ -30,7 +32,9 @@ pub(crate) use index_map::index_map;
 
 #[derive(Default)]
 pub(crate) struct Registry {
-    arenas: Mutex<BTreeMap<usize, Weak<Arena>>>,
+    // Read on every descriptor copy by every recording thread; written only
+    // when a heap comes or goes.
+    arenas: RwLock<BTreeMap<usize, Weak<Arena>>>,
     count: std::sync::atomic::AtomicUsize,
     next_version: AtomicU64,
     identity_map: Mutex<Option<ID3D12Resource>>,
@@ -43,7 +47,7 @@ impl Registry {
         if self.count.load(Ordering::Acquire) == 0 {
             return None;
         }
-        let entries = self.arenas.lock().unwrap_or_else(|e| e.into_inner());
+        let entries = self.arenas.read().unwrap_or_else(|e| e.into_inner());
         let arena = entries.range(..=address).next_back()?.1.upgrade()?;
         (address - arena.base() < arena.count as usize * arena.guest_stride()).then_some(arena)
     }
@@ -283,11 +287,28 @@ impl Tables {
     /// Evict tables from the oldest use until `done` succeeds. Pinned tables
     /// are skipped in one pass over the use order, so a request that needs
     /// many evictions does not rescan the tables it already passed.
+    /// The pass clears the view tracking of every table it evicted at once,
+    /// before it returns and so before anything writes the freed slots.
     fn evict_until<T>(
         &mut self,
         arena: &Arena,
         retired: &mut RetiredViews,
         cost: &mut EvictionCost,
+        done: impl FnMut(&mut Self) -> Option<T>,
+    ) -> Option<T> {
+        let mut freed = Vec::new();
+        let found = self.evict_oldest(arena, cost, &mut freed, done);
+        arena.clear_host_tracking_spans(&freed, retired);
+        found
+    }
+
+    /// `evict_until`'s walk, which leaves the evicted slots' view tracking
+    /// in `freed`.
+    fn evict_oldest<T>(
+        &mut self,
+        arena: &Arena,
+        cost: &mut EvictionCost,
+        freed: &mut Vec<(u32, u32)>,
         mut done: impl FnMut(&mut Self) -> Option<T>,
     ) -> Option<T> {
         let mut cursor: Option<(u64, (u32, u32))> = None;
@@ -315,7 +336,8 @@ impl Tables {
             }
             cost.evicted += 1;
             let victim = self.remove_entry(arena, key).expect("victim key exists");
-            self.release_slots(arena, victim.slot, key.1, retired);
+            self.release_untracked(arena, victim.slot, key.1);
+            freed.push((victim.slot, key.1));
             if let Some(value) = done(self) {
                 return Some(value);
             }
@@ -325,12 +347,17 @@ impl Tables {
 
     /// Return an evicted table's shader-visible slots to the free spans.
     fn release_slots(&mut self, arena: &Arena, slot: u32, len: u32, retired: &mut RetiredViews) {
+        self.release_untracked(arena, slot, len);
+        arena.clear_host_tracking(slot, len, retired);
+    }
+
+    /// `release_slots` but for the slots' view tracking, which the caller clears.
+    fn release_untracked(&mut self, arena: &Arena, slot: u32, len: u32) {
         if arena.inline && !self.resident_records.is_empty() {
             let start = slot as usize;
             let end = start + len as usize;
             self.resident_records.extract_if(start..end, |_, _| true).for_each(drop);
         }
-        arena.clear_host_tracking(slot, len, retired);
         self.free.free(slot, len, &mut self.used);
     }
 
@@ -463,7 +490,7 @@ pub(crate) struct Arena {
     // indices without a slot.
     limit: u32,
     inline: bool,
-    authored: Mutex<BTreeMap<usize, u64>>,
+    authored: authored::Authored,
     // Guest ranges can overlap. Keep stable slots for every table that has
     // been referenced; a CPU descriptor update is published to each alias.
     tables: RwLock<Tables>,
@@ -477,7 +504,7 @@ pub(crate) struct Arena {
 
 impl Drop for Arena {
     fn drop(&mut self) {
-        let mut entries = self.registry.arenas.lock().unwrap_or_else(|e| e.into_inner());
+        let mut entries = self.registry.arenas.write().unwrap_or_else(|e| e.into_inner());
         if entries.get(&self.base()).is_some_and(|entry| std::ptr::eq(entry.as_ptr(), self)) {
             entries.remove(&self.base());
             self.registry.count.store(entries.len(), Ordering::Release);
@@ -598,7 +625,7 @@ impl Arena {
             count: desc.NumDescriptors,
             limit,
             inline,
-            authored: Mutex::default(),
+            authored: authored::Authored::default(),
             // A translated program reads slot 0 for a heap index at or past the
             // index map's count (`tb_heap_index`), and a root table whose base
             // was never set starts there too. Keep it a null view, so such a
@@ -614,7 +641,7 @@ impl Arena {
             let first = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: visible_cpu_start };
             arena.null_view(first, &mut RetiredViews::default());
         }
-        let mut entries = registry.arenas.lock().unwrap_or_else(|e| e.into_inner());
+        let mut entries = registry.arenas.write().unwrap_or_else(|e| e.into_inner());
         entries.insert(arena.base(), Arc::downgrade(&arena));
         registry.count.store(entries.len(), Ordering::Release);
         Ok(arena)
@@ -683,9 +710,9 @@ impl Arena {
         {
             return;
         }
-        let mut versions = self.authored.lock().unwrap_or_else(|e| e.into_inner());
         for slot in 0..count as usize {
             let source = address + slot * guest_stride;
+            let mut versions = self.authored.slot(source);
             let version = self.registry.next_version.fetch_add(1, Ordering::Relaxed) + 1;
             versions.insert(source, version);
             let record = InlineDescriptor { source, version, reserved: [0; 2] };
@@ -701,7 +728,7 @@ impl Arena {
             return None;
         }
         let source = self.registry.find(record.source)?;
-        let versions = source.authored.lock().unwrap_or_else(|e| e.into_inner());
+        let versions = source.authored.slot(record.source);
         if versions.get(&record.source) == Some(&record.version) {
             return Some(source.cpu(record.source));
         }
@@ -723,7 +750,7 @@ impl Arena {
             return false;
         };
         {
-            let versions = source.authored.lock().unwrap_or_else(|e| e.into_inner());
+            let versions = source.authored.slot(record.source);
             if versions.get(&record.source) == Some(&record.version) {
                 copy(source.cpu(record.source));
                 return true;
@@ -797,6 +824,30 @@ impl Arena {
         // SAFETY: `from` is a run of this arena's staging heaps and `to` the same run of its visible heap
         // (`staging.runs` keeps a run in one piece), both live while the arena is.
         unsafe { native.device.CopyDescriptorsSimple(count, to, from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+    }
+
+    /// `clear_host_tracking` for many `(slot, count)` spans, each map once.
+    fn clear_host_tracking_spans(&self, spans: &[(u32, u32)], retired: &mut RetiredViews) {
+        let Some(native) = &self.native else {
+            return;
+        };
+        if spans.is_empty() {
+            return;
+        }
+        let handles = || -> Vec<(usize, u32)> {
+            spans.iter().map(|&(slot, count)| (native.visible_cpu_start + slot as usize * self.stride, count)).collect()
+        };
+        retired.imported.extend(native.imported.clear_spans_deferred(self.stride, &mut handles()));
+        retired.placed.extend(native.placed.clear_spans_deferred(self.stride, &mut handles()));
+        retired.scenes.extend(native.scenes.clear_spans_deferred(self.stride, &mut handles()));
+        if crate::diagnostics::display::trace_views() {
+            for &(slot, count) in spans {
+                let dst = native.visible_cpu_start + slot as usize * self.stride;
+                for i in 0..count as usize {
+                    crate::diagnostics::display::texture_view(dst + i * self.stride, None, None);
+                }
+            }
+        }
     }
 
     fn clear_host_tracking(&self, slot: u32, count: u32, retired: &mut RetiredViews) {
@@ -914,9 +965,15 @@ impl Arena {
 
     /// A descriptor write that changes no table state, copied under the read
     /// lock so that draws recorded on other threads do not wait for it: the
-    /// index map holds a slot for every written index, and no inline table
-    /// that the write reaches has records cached for those slots. `false`
-    /// leaves the write to `publish`'s path under the write lock.
+    /// index map holds a slot for every written index, and none of those
+    /// slots holds a record an inline table resolved there. `false` leaves
+    /// the write to `publish`'s path under the write lock.
+    ///
+    /// An inline table's slot that holds a resolved record keeps the view
+    /// that record names. `author` gave the written cell a new version, so
+    /// the table's next lookup sees its record change and resolves it again.
+    /// Most of the title's writes land under tables it used before, and
+    /// dropping their records took the write lock for each (run 523).
     fn publish_present(&self, range: std::ops::Range<u32>) -> bool {
         let mut retired = RetiredViews::default();
         {
@@ -931,19 +988,25 @@ impl Arena {
                     (lo < hi).then(|| (lo, entry.slot + lo - start, hi - lo))
                 })
                 .collect();
-            if self.inline
-                && overlaps.iter().any(|&(_, destination, count)| {
-                    let first = destination as usize;
-                    tables.resident_records.range(first..first + count as usize).next().is_some()
-                })
-            {
+            let held = |slot: u32| self.inline && tables.resident_records.contains_key(&(slot as usize));
+            if tables.direct.any_slot_in(range.clone(), held) {
                 return false;
             }
             if !tables.direct.copy_present(self, range, &mut retired) {
                 return false;
             }
             for (lo, destination, count) in overlaps {
-                self.copy(lo, destination, count, &mut retired);
+                let mut run: Option<u32> = None;
+                for i in 0..=count {
+                    match (i < count && !held(destination + i), run) {
+                        (true, None) => run = Some(i),
+                        (false, Some(first)) => {
+                            self.copy(lo + first, destination + first, i - first, &mut retired);
+                            run = None;
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
         drop(retired);

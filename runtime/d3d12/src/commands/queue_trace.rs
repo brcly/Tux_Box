@@ -70,6 +70,7 @@ pub(crate) fn waited(queue: &ID3D12CommandQueue, what: &str, fence: &ID3D12Fence
         use windows::core::Interface;
         crate::diagnostics::queue_time::waited(queue.as_raw().addr(), what);
     }
+    crate::diagnostics::copy_trace::passed(queue);
     // SAFETY: the queue is live for this call.
     let kind = unsafe { queue.GetDesc() }.Type.0;
     let _ = note(queue, kind, what.into(), Some((fence.clone(), value)));

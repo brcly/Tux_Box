@@ -1,7 +1,7 @@
 [workspace]
 members = [
     "runtime/acphal", "runtime/bvh", "runtime/bvh-layout", "runtime/d3d12", "runtime/dxbc", "runtime/dxc", "runtime/gameinput",
-    "runtime/xapu", "runtime/xg", "runtime/xcrdapi", "runtime/xcrdapi/codec", "runtime/xg-layout", "runtime/xgameruntime", "runtime/xmem", "runtime/xmem/http", "tools/pipeline-prep",
+    "runtime/xapu", "runtime/xg", "runtime/xcrdapi", "runtime/xcrdapi/codec", "runtime/xg-layout", "runtime/xgameruntime", "runtime/unix", "runtime/xmem", "runtime/xmem/http", "tools/pipeline-prep",
     "tools/dxil", "tools/shader-compiler", "tools/xg-layout-oracle",
 ]
 # The translator builds for the host while the providers build for Windows, so a

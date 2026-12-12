@@ -263,6 +263,8 @@ pub(super) unsafe fn create(
             Some(slots)
         })
         .map(Into::into);
+    pipeline.writes_no_memory = original.iter().flatten().next().is_some()
+        && original.iter().flatten().all(|(code, _)| !tuxbox_dxbc::memory_writes::may_write_memory(code));
     if let (Some((mesh, _)), Some(root), Some(field)) = (original[7], guest_root, root_record)
         && original[2..7].iter().all(Option::is_none)
         && original[0].is_none()

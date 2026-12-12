@@ -347,3 +347,43 @@ mod regathers {
         drop(kept);
     }
 }
+
+#[test]
+fn after_its_copies_a_segment_keeps_only_what_it_writes_or_scatters() {
+    // Image 1 is gathered and only read, 2 is gathered and may be written, 3
+    // is scattered at the end, and 4 is only written.
+    let lease = Lease { copied: vec![1, 2, 3], written: vec![4] };
+    assert_eq!(lease.after_copies(&[2, 3, 4], &[3]), Lease { copied: vec![3], written: vec![2, 4] });
+    // Nothing written or scattered leaves nothing held.
+    assert_eq!(copying(&[1, 5]).after_copies(&[], &[]), Lease::default());
+}
+
+#[test]
+fn once_its_copies_are_done_a_segment_lets_other_queues_copy_what_it_only_reads() {
+    // Run 389: the queues' segments each copied about 20 of the same images
+    // and held them through all their title work, so each queue waited for
+    // the other's whole segment (18.9 s a minute on the direct queue). The
+    // copies run first; past them an image the segment only reads is held no
+    // more than one it reads without copying.
+    let images = Images::default();
+    let lease = Lease { copied: vec![1, 2], written: Vec::new() };
+    let guest = lease.after_copies(&[2], &[]);
+    images
+        .at_head_then(
+            &lease,
+            true,
+            Some(&guest),
+            || Ok(()),
+            |copies_done| {
+                assert!(lock(&images.busy).blocks(&copying(&[1])), "the copies still run");
+                copies_done();
+                let busy = lock(&images.busy);
+                assert!(!busy.blocks(&copying(&[1])), "another queue may copy an image only read");
+                assert!(busy.blocks(&copying(&[2])), "not one this segment may write");
+                assert!(!busy.blocks(&held_images([], [2])), "another writer still may");
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert!(lock(&images.busy).is_empty());
+}

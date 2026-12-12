@@ -1,4 +1,4 @@
-use super::{Overlap, Span, SpanCache, SpanKey, classify, joined};
+use super::{InPage, Overlap, Span, SpanCache, SpanKey, classify, joined, possible_pages};
 
 #[test]
 fn only_a_buffer_that_shares_writable_bytes_needs_a_handoff() {
@@ -62,4 +62,37 @@ fn buffer_ranges_that_overlap_or_touch_are_resolved_as_one() {
         (0x4000..0x4000, false),
     ];
     assert_eq!(joined(ranges), [(0x1000..0x3100, false), (0x5000..0x6000, false), (0x1000..0x1100, true)]);
+}
+
+/// Run 499: while bindings were pending, every buffer a batch reached pushed
+/// its in-page ranges one by one, nearly all of them the whole page, and
+/// growing that list was a tenth of placement. They fold into the same union
+/// per access, which is all `classify` needs of buffer spans.
+#[test]
+fn buffer_ranges_while_bindings_move_fold_into_their_union_per_access() {
+    const PAGE: u64 = 65536;
+    let accesses: Vec<(std::ops::Range<u64>, bool)> = vec![
+        (0x1_0100..0x1_0200, false),
+        (0x7_0180..0x7_0300, false),
+        (0x3_f000..0x4_1000, true),
+        (0x9_0000..0x9_0010, true),
+    ];
+    let mut folded = InPage::default();
+    let mut each = Vec::new();
+    for (range, write) in &accesses {
+        folded.add(range.clone(), *write);
+        possible_pages(range.clone(), |r| each.push((r, *write)));
+    }
+    let mut spans = Vec::new();
+    folded.spans(|range, write| spans.push((range, write)));
+    assert_eq!(spans, joined(each));
+    // A whole page ends the list for its access.
+    let mut whole = InPage::default();
+    for start in 0..10_000u64 {
+        whole.add(start * PAGE..(start + 2) * PAGE, true);
+    }
+    whole.add(5..9, false);
+    let mut spans = Vec::new();
+    whole.spans(|range, write| spans.push((range, write)));
+    assert_eq!(spans, [(5..9, false), (0..PAGE, true)]);
 }

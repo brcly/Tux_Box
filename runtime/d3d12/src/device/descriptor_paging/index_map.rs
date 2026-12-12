@@ -4,10 +4,7 @@
 //! entries or keep their own aliases when the guest table overlaps other ranges.
 use super::{Arena, FreeSpans, INLINE_BYTES, InlineDescriptor, RetiredViews, Tables};
 use crate::device::{Device, blas::upload_buffer};
-use std::{
-    collections::{BTreeMap, HashMap},
-    ops::Range,
-};
+use std::{collections::BTreeMap, ops::Range};
 use windows::Win32::Foundation::{E_OUTOFMEMORY, E_POINTER};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{IUnknown, Interface, Result};
@@ -79,8 +76,11 @@ struct Resident {
     // Indices with a slot, in the order they got one.
     mapped: Vec<u32>,
     // Indices whose slot holds a view resolved from a record the title copied
-    // there with ordinary stores, with that record. A bit per index says which.
-    copies: HashMap<u32, InlineDescriptor>,
+    // there with ordinary stores, with that record. A bit per index says which;
+    // an entry without its bit is left over. Each refresh compares every copy,
+    // so the records sit by index, in the order the title's own are read: kept
+    // in a hash map, each lookup missed the cache (run 394).
+    copies: Vec<InlineDescriptor>,
     copied: Vec<u64>,
 }
 
@@ -177,7 +177,7 @@ impl Arena {
                     let address = base + i as usize * INLINE_BYTES;
                     let record = self.inline_record(address);
                     let current = if resident.is_copy(i) {
-                        resident.copies.get(&i) == Some(&record)
+                        resident.copies.get(i as usize) == Some(&record)
                     } else {
                         // The slot holds the view the API wrote at this index.
                         record.source == address
@@ -230,7 +230,7 @@ impl Resident {
         let mut copied = Vec::new();
         copied.try_reserve_exact((count as usize).div_ceil(64)).map_err(|_| E_OUTOFMEMORY)?;
         copied.resize((count as usize).div_ceil(64), 0);
-        Ok(Self { upload, slots, owners: Vec::new(), mapped: Vec::new(), copies: HashMap::new(), copied })
+        Ok(Self { upload, slots, owners: Vec::new(), mapped: Vec::new(), copies: Vec::new(), copied })
     }
 
     fn assign(&mut self, i: usize, slot: u32) {
@@ -253,14 +253,17 @@ impl Resident {
 
     fn note_copy(&mut self, i: u32, record: InlineDescriptor) {
         self.copied[i as usize / 64] |= 1 << (i % 64);
-        self.copies.insert(i, record);
+        let at = i as usize;
+        if self.copies.len() <= at {
+            self.copies.resize(at + 1, InlineDescriptor::default());
+        }
+        self.copies[at] = record;
     }
 
     // The API wrote index i: its slot holds that view again.
     fn forget_copy(&mut self, i: u32) {
         if self.is_copy(i) {
             self.copied[i as usize / 64] &= !(1 << (i % 64));
-            self.copies.remove(&i);
         }
     }
 
@@ -326,6 +329,13 @@ impl Direct {
 
     pub(super) fn missing_in_range(&self, range: Range<u32>) -> u32 {
         self.resident.as_ref().map_or(0, |resident| resident.missing_in(range))
+    }
+
+    /// Whether `held` is true of a slot the map gives an index of `range`.
+    pub(super) fn any_slot_in(&self, range: Range<u32>, held: impl Fn(u32) -> bool) -> bool {
+        self.resident.as_ref().is_some_and(|resident| {
+            resident.slots[range.start as usize..range.end as usize].iter().any(|&slot| slot != u32::MAX && held(slot))
+        })
     }
 
     pub(super) fn publish_resident(
@@ -414,6 +424,17 @@ pub(crate) unsafe fn index_map(owner: &IUnknown, arena: Option<&Arena>) -> Resul
         *identity = Some(buffer.clone());
         return Ok(buffer);
     };
+    // Every command list that binds the heap asks for its map, made long
+    // before: the read lock does not hold back other threads' lookups.
+    {
+        let tables = arena.tables();
+        if tables.direct.exhausted {
+            return Err(E_OUTOFMEMORY.into());
+        }
+        if let Some(resident) = &tables.direct.resident {
+            return Ok(resident.upload.native_resource().clone());
+        }
+    }
     let mut retired = RetiredViews::default();
     let result = (|| -> Result<ID3D12Resource> {
         let mut tables = arena.tables_mut();

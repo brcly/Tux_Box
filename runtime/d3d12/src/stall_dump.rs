@@ -4,7 +4,8 @@
 //!
 //! - `TUXBOX_STACK_SAMPLE=1`: every 50 ms, suspend each thread and walk its
 //!   stack with its own `.pdata` lookup (walking after resume crashed the
-//!   title), and log each thread's four commonest stacks every 10 s. A stack
+//!   title), and log each thread's six commonest stacks every 10 s
+//!   (`TUXBOX_STACK_SAMPLE_TOP` for more). A stack
 //!   is keyed by its innermost frames, the title's innermost frame and up to
 //!   ten TuxBox frames as module offsets; name those with a link map of the
 //!   same DLL.
@@ -64,6 +65,9 @@ pub(crate) fn start() {
                     ));
                     dump();
                     crate::commands::queue_trace_report();
+                    for line in crate::device::gpu_order::report() {
+                        crate::diagnostics::log(&line);
+                    }
                     dumps += 1;
                     since = Instant::now();
                 }
@@ -225,6 +229,9 @@ fn sample_loop() {
     let mut rounds = 0u32;
     let mut loaded = Vec::new();
     let mut frames = [0u64; 24];
+    // Stacks logged per thread every 10 s: `TUXBOX_STACK_SAMPLE_TOP`, or the
+    // commonest 6. Work spread over many stacks needs more to show.
+    let top = std::env::var("TUXBOX_STACK_SAMPLE_TOP").ok().and_then(|text| text.parse().ok()).unwrap_or(6);
     // Keep out of the start-up burst of thread creation.
     while crate::device::placement::FRAME.load(Ordering::Relaxed) < 300 {
         std::thread::sleep(Duration::from_secs(1));
@@ -275,7 +282,7 @@ fn sample_loop() {
             for (id, keys) in busiest {
                 let mut keys: Vec<_> = keys.into_iter().collect();
                 keys.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
-                for (key, n) in keys.iter().take(6) {
+                for (key, n) in keys.iter().take(top) {
                     crate::diagnostics::log(&format!(
                         "stack sample tid {id:04x} {:5.1}% {key}",
                         f64::from(*n) * 100.0 / f64::from(rounds)

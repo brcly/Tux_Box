@@ -167,21 +167,20 @@ impl Imports {
     ) -> Result<()> {
         let entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
         for entry in entries.iter() {
-            let mut inspect = |offsets: Range<u64>, write| match &entry.backing {
-                Backing::Fixed(weak) => {
-                    let Some(import) = weak.upgrade() else { return Ok(()) };
-                    if !import.heap.is_live() {
-                        return Err(E_NOTIMPL.into());
-                    }
-                    original(entry.guest + offsets.start..entry.guest + offsets.end, write)
-                }
-                Backing::Mirror(weak) => {
-                    let Some(_mirror) = weak.upgrade() else { return Ok(()) };
-                    original(entry.guest + offsets.start..entry.guest + offsets.end, write)
-                }
-                Backing::Sparse(weak) => {
-                    let Some(mapping) = weak.upgrade() else { return Ok(()) };
-                    sparse(&mapping, offsets, write)
+            // The owner is taken once, at the entry's first access, and held
+            // through the rest: a heap's views can put thousands of accesses in
+            // one import, and taking it each time cost two atomic writes to a
+            // cold allocation each (run 395).
+            let mut held: Option<Held> = None;
+            let mut inspect = |offsets: Range<u64>, write| {
+                let held = match &mut held {
+                    Some(held) => held,
+                    None => held.insert(Held::of(&entry.backing)?),
+                };
+                match held {
+                    Held::Gone => Ok(()),
+                    Held::Original(_) => original(entry.guest + offsets.start..entry.guest + offsets.end, write),
+                    Held::Sparse(mapping) => sparse(mapping, offsets, write),
                 }
             };
             if accesses.indirect {
@@ -198,6 +197,28 @@ impl Imports {
             }
         }
         Ok(())
+    }
+}
+
+/// An import's owner, held while its accesses are visited.
+enum Held {
+    Gone,
+    // Held only to keep the owner live.
+    Original(#[allow(dead_code)] Arc<dyn Send + Sync>),
+    Sparse(Arc<BufferMapping>),
+}
+
+impl Held {
+    fn of(backing: &Backing) -> Result<Self> {
+        Ok(match backing {
+            Backing::Fixed(weak) => match weak.upgrade() {
+                Some(import) if !import.heap.is_live() => return Err(E_NOTIMPL.into()),
+                Some(import) => Self::Original(import),
+                None => Self::Gone,
+            },
+            Backing::Mirror(weak) => weak.upgrade().map_or(Self::Gone, Self::Original),
+            Backing::Sparse(weak) => weak.upgrade().map_or(Self::Gone, Self::Sparse),
+        })
     }
 }
 

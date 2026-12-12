@@ -15,6 +15,36 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Device;
 /// How often the host is asked for new readings.
 const SAMPLE: Duration = Duration::from_millis(500);
 
+/// The PC's memory. With `TUXBOX_CONSOLE_MEMORY_STATUS` the process's
+/// `GlobalMemoryStatusEx` reports the title partition, so XMem's unwrapped
+/// answer comes first; without XMem, the ordinary call.
+#[cfg(windows)]
+pub(crate) fn host_memory_status() -> Option<windows::Win32::System::SystemInformation::MEMORYSTATUSEX> {
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    use windows::core::{s, w};
+    let mut status = MEMORYSTATUSEX {
+        dwLength: u32::try_from(size_of::<MEMORYSTATUSEX>()).expect("a small record"),
+        ..Default::default()
+    };
+    // SAFETY: the name and signature match XMem's export, which fills one record.
+    let from_xmem = unsafe {
+        GetModuleHandleW(w!("xmem.dll"))
+            .ok()
+            .and_then(|module| GetProcAddress(module, s!("TuxBoxHostMemoryStatus")))
+            .map(|symbol| {
+                let host: unsafe extern "system" fn(*mut MEMORYSTATUSEX) -> i32 = core::mem::transmute(symbol);
+                host(&mut status) != 0
+            })
+    };
+    if from_xmem == Some(true) {
+        return Some(status);
+    }
+    // SAFETY: the structure is local and carries its own length.
+    unsafe { GlobalMemoryStatusEx(&mut status) }.ok()?;
+    Some(status)
+}
+
 /// Whether `TUXBOX_OVERLAY` asks for the performance panel.
 pub(crate) fn panel_wanted() -> bool {
     std::env::var("TUXBOX_OVERLAY").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "always"))

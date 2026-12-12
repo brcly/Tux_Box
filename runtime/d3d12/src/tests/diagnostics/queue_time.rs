@@ -150,10 +150,65 @@ fn the_window_summary_names_each_kind_largest_first() {
     );
 }
 
+/// Wine cuts a debug line near 300 characters, so a long summary goes on in
+/// continuation lines instead of losing its smaller kinds.
+#[test]
+fn a_long_summary_continues_on_further_lines() {
+    let mut window = Window::default();
+    const KINDS: [&str; 12] = [
+        "wait for this batch's texture publication + wait for an earlier texture publication",
+        "hold for a title fence label + image lease",
+        "image lease + hold for a title fence label",
+        "texture gather",
+        "texture regather",
+        "texture publication",
+        "texture scatter",
+        "texture upload",
+        "page mapping",
+        "label release",
+        "tile binding",
+        "query resolve",
+    ];
+    for (index, kind) in KINDS.iter().enumerate() {
+        window.add(Lane::Direct, Use::TuxBox, (100 - index as u64) * MS, kind);
+    }
+    let lines = window.lines(10.0);
+    assert!(lines.len() > 1, "{lines:?}");
+    assert!(lines.iter().all(|line| line.len() <= 250), "{lines:?}");
+    assert!(lines[1].starts_with("queue time 10.0s direct (cont.): "), "{lines:?}");
+    let all = lines.join(", ");
+    assert!(KINDS.iter().all(|kind| all.contains(&format!("{kind} "))), "{lines:?}");
+}
+
 #[test]
 fn queue_types_map_to_lanes() {
     assert!(matches!(Lane::of(D3D12_COMMAND_LIST_TYPE_DIRECT.0), Some(Lane::Direct)));
     assert!(matches!(Lane::of(D3D12_COMMAND_LIST_TYPE_COMPUTE.0), Some(Lane::Compute)));
     assert!(matches!(Lane::of(D3D12_COMMAND_LIST_TYPE_COPY.0), Some(Lane::Copy)));
     assert!(Lane::of(D3D12_COMMAND_LIST_TYPE_VIDEO_DECODE.0).is_none());
+}
+
+#[test]
+fn a_pass_mark_names_the_wait_before_it_and_adds_no_work() {
+    let start = Instant::now();
+    let mut timeline = Timeline::default();
+    timeline.submitted(1, GUEST_LISTS, start, "");
+    // Two waits, each marked as the queue passes it, then the next lists.
+    timeline.submitted(2, PASSED, start, "image lease");
+    timeline.submitted(3, PASSED, start, "hold for a title fence label");
+    timeline.submitted(4, GUEST_LISTS, start, "");
+    let parts = follow(&mut timeline, &[(1, 0), (2, 10), (3, 14), (4, 14), (5, 40), (6, 40), (7, 41), (8, 50)], start);
+    assert_eq!(
+        parts,
+        [
+            (Use::Title, 10 * MS, GUEST_LISTS),
+            (Use::Wait, 4 * MS, "image lease"),
+            (Use::Idle, 0, ""),
+            (Use::Wait, 26 * MS, "hold for a title fence label"),
+            (Use::Idle, 0, ""),
+            (Use::Wait, MS, ""),
+            (Use::Idle, 0, ""),
+            (Use::Title, 9 * MS, GUEST_LISTS),
+        ]
+    );
 }

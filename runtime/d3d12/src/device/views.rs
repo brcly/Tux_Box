@@ -15,7 +15,9 @@ use addressed::rebase_view;
 #[cfg(test)]
 use addressed::{ROOT_VIEW_REACH, committed_region, committed_run, earlier_page, root_view_import, root_view_window};
 use addressed::{buffer_stride, element_stride};
-pub(crate) use addressed::{command_buffer_address, command_buffer_address_flags, root_view_address};
+pub(crate) use addressed::{
+    command_buffer_address, command_buffer_address_flags, mapped_buffer_address, root_view_address,
+};
 pub(super) use creation::dsv;
 pub(super) use creation::rtv;
 pub(super) use creation::sampler;

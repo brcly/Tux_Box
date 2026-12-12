@@ -12,9 +12,13 @@ class RecordingTools:
         self.linker = "link"
         self.links = []
         self.compiles = []
+        self.host_libraries = []
 
     def rust_library(self, package, *, target_dir=None):
         return Path(f"{package.replace('-', '_')}.lib")
+
+    def host_library(self, package, output):
+        self.host_libraries.append((package, Path(output).name))
 
     def compile(self, source, directory, *extra):
         self.compiles.append((Path(source).name, extra))

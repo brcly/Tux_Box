@@ -108,9 +108,14 @@ impl Pool {
                 unsafe { ptr::copy_nonoverlapping((arena.base() + *offset) as *const u8, dst, PAGE) };
                 Ok(())
             }
-            // SAFETY: `dst` is writable for `PAGE` bytes (`# Safety`), and a section-backed page was mapped
-            // through `map_range`, which commits it whole in the section.
-            PageBacking::SharedSection => unsafe { page.section.read_into(page.offset, dst) },
+            PageBacking::SharedSection => {
+                // The page's bytes may be in a GPU copy, its home or not: they
+                // come into the section first, as for a new view.
+                super::vram_guard::view_added(token);
+                // SAFETY: `dst` is writable for `PAGE` bytes (`# Safety`), and a section-backed page was mapped
+                // through `map_range`, which commits it whole in the section.
+                unsafe { page.section.read_into(page.offset, dst) }
+            }
             PageBacking::Unbacked => {
                 if !page.saved.is_empty() {
                     // SAFETY: `saved` holds `PAGE` bytes (the pool invariants); `dst` is writable for `PAGE`

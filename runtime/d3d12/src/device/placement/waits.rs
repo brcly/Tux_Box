@@ -38,8 +38,10 @@ pub(super) fn note_readers(textures: &[Arc<Texture>], reader: &ID3D12Fence, tick
     // A handful of queues read tens of thousands of textures: ask each fence
     // how far it has got once, not once per texture.
     let mut reached: Vec<(ID3D12Fence, u64)> = Vec::new();
+    let frame = super::FRAME.load(std::sync::atomic::Ordering::Relaxed) + 1;
     for texture in textures {
         let mut order = lock(&texture.order);
+        order.used = frame;
         order.readers.retain(|(fence, value)| {
             if fence.same(reader) {
                 return false;

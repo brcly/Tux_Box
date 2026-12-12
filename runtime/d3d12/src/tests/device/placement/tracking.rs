@@ -853,3 +853,33 @@ fn watched_refresh_with_xmem() {
     assert_eq!(unsafe { free(pages, tokens.as_ptr()) }, 1);
     unsafe { VirtualFree(aperture, 0, MEM_RELEASE).unwrap() };
 }
+
+#[test]
+fn a_batch_plans_with_the_cpu_writes_made_before_it_was_submitted() {
+    // Run 538: the intro video's planes are written by the title's CPU about
+    // ten times a second. A batch's plan asked whether their shared tiles held
+    // the newest bytes before the scan that brings XMem's marks of those
+    // writes, so 648 of 1,341 new frames in 15 s were never copied and the
+    // video showed older ones. The plan must see what the scan sees.
+    tracking::TEST_EXPORTS.set(Some(Exports {
+        watch: fake_watch,
+        rearm: fake_rearm,
+        scan: fake_scan,
+        note: fake_note,
+        unwatch: fake_unwatch,
+        watch_held: None,
+    }));
+    let page = 0x7f00_0000_0000;
+    let watch = tracking::Watch::new(page, PAGE).expect("the fake watches");
+    watch.rearm();
+    assert_eq!(watch.state(), tracking::State::Clean);
+    // The title writes the page, then submits a batch that reads it.
+    SEEN.lock().unwrap().push(page);
+    let scans = SCANS.load(Ordering::Acquire);
+    let (seen, arrival) = crate::device::placement::queue_use::plan_after_scan(true, || watch.state());
+    assert_eq!(seen, tracking::State::Check, "the plan looked before XMem's marks arrived");
+    // The recording that follows does not scan again.
+    assert_eq!(tracking::scan_since(arrival), Some(0));
+    assert_eq!(SCANS.load(Ordering::Acquire) - scans, 1);
+    tracking::TEST_EXPORTS.set(None);
+}

@@ -51,7 +51,9 @@ impl GpuTile {
         if offset.checked_add(bytes.len() as u64).is_none_or(|end| end > TILE_BYTES) {
             return Err(E_INVALIDARG.into());
         }
-        vram_tiles::write(self, offset, bytes);
+        if vram_tiles::write(self, offset, bytes) == vram_tiles::Wrote::Home {
+            return Ok(());
+        }
         backing::write_host_slice(self.address + offset, bytes)
     }
 

@@ -1,4 +1,4 @@
-use super::{ReadStamp, WINDOW, kept, stamp_ms, within, within_ms};
+use super::{AddressHasher, ReadStamp, Recent, SLACK_MS, WINDOW, kept, read_at, stamp_ms, within, within_ms};
 use std::time::Duration;
 
 #[test]
@@ -67,4 +67,75 @@ fn a_texture_just_placed_is_kept_before_any_program_reads_it() {
     assert!(!kept(&placed, 50, 1_000_000, 10_000, 0));
     // A texture never placed by this rule nor read is left out.
     assert!(!kept(&ReadStamp::default(), 50, 1_000_000, 10_000, 3_000));
+}
+
+#[test]
+fn the_recent_index_holds_every_texture_a_gather_would_keep() {
+    // A walk leaves out, untouched, a texture the index lacks: it must lack
+    // none that `kept` keeps, at any time, however reads were spaced.
+    const WINDOW_MS: u64 = 1_000;
+    const PLACED_MS: u64 = 300;
+    let mut recent = Recent::default();
+    let stamps: Vec<ReadStamp> = (0..4).map(|_| ReadStamp::default()).collect();
+    let address = |texture: usize| 0x1000 + texture * 0x40;
+    // Texture 0 read every 30 ms (within the slack), 1 every 170 ms, 2 once,
+    // 3 placed only. Texture 0's last note is at 1,950 ms and its last read at
+    // 2,040, so the prune at 3,000 falls between their windows' ends.
+    let reads = |texture: usize, at: u64| match texture {
+        0 => at.is_multiple_of(30) && at < 2_050,
+        1 => at.is_multiple_of(170) && at < 1_500,
+        2 => at == 400,
+        _ => false,
+    };
+    stamps[3].set_placed_for_test(50);
+    recent.note(address(3), 50 + PLACED_MS);
+    let mut frame = 0;
+    for now in 1..4_000u64 {
+        frame += u64::from(now % 16 == 0);
+        for (texture, stamp) in stamps.iter().enumerate() {
+            if reads(texture, now)
+                && let Some(until) = read_at(stamp, frame, now, WINDOW_MS)
+            {
+                recent.note(address(texture), until);
+            }
+        }
+        recent.prune(now);
+        for (texture, stamp) in stamps.iter().enumerate() {
+            if kept(stamp, frame, now, WINDOW_MS, PLACED_MS) {
+                assert!(recent.may_have(address(texture)), "texture {texture} kept but not indexed at {now} ms");
+            }
+        }
+    }
+    // Long after every read and placement, the index has let all go.
+    recent.prune(10_000);
+    assert!((0..4).all(|texture| !recent.may_have(address(texture))));
+}
+
+#[test]
+fn reads_within_the_slack_are_noted_once() {
+    let stamp = ReadStamp::default();
+    assert_eq!(read_at(&stamp, 1, 10, 1_000), Some(10 + 1_000 + SLACK_MS));
+    assert_eq!(read_at(&stamp, 1, 10 + SLACK_MS - 1, 1_000), None);
+    assert_eq!(read_at(&stamp, 2, 10 + SLACK_MS, 1_000), Some(10 + SLACK_MS + 1_000 + SLACK_MS));
+}
+
+/// Run 504: host page addresses are 64 KiB apart, and their hashes all had
+/// the same low bits, which pick a table's bucket. `ahead::plan`'s page map
+/// then searched one long chain per read and placement took a third longer.
+#[test]
+fn page_and_texture_addresses_spread_over_a_tables_buckets() {
+    use std::hash::Hasher;
+    let low = |step: u64| {
+        let buckets: std::collections::HashSet<u64> = (1..=4096u64)
+            .map(|i| {
+                let mut hasher = AddressHasher::default();
+                hasher.write_u64(0x7f00_0000_0000 + i * step);
+                hasher.finish() & 4095
+            })
+            .collect();
+        buckets.len()
+    };
+    for step in [16, 256, 4096, 65536, 1 << 20] {
+        assert!(low(step) > 2048, "{step}-byte steps fill only {} of 4096 buckets", low(step));
+    }
 }

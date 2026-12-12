@@ -23,11 +23,18 @@
 //!
 //! While its pages are all its own and still under it, its gather is
 //! skipped: the image is the current copy.
+//!
+//! Ownership is by byte, not by page: small images share 64 KiB pages, and
+//! by page each write of one took the shared page from the others, which then
+//! were published and gathered again on every read (run 480: the 4096x1 and
+//! 80x45 targets compute writes and the direct queue reads).
+use super::queue_copies::Footprint;
 use super::{QueueAccess, Texture, queue_use};
 use crate::device::Device;
 use crate::submit_profile::Tally;
 use core::ops::Range;
 use std::collections::{HashMap, HashSet};
+use std::hash::BuildHasherDefault;
 use std::sync::{Arc, LazyLock, Mutex};
 
 /// Whether written queue-backed textures defer their scatter:
@@ -148,11 +155,16 @@ struct Owner {
     imported: bool,
 }
 
+/// Textures and host pages by address: a plan looks every read up.
+type ByAddress = BuildHasherDefault<super::read_residency::AddressHasher>;
+/// Textures by `key`.
+pub(super) type Keys = HashSet<usize, ByAddress>;
+
 #[derive(Default)]
 struct State {
-    owners: HashMap<usize, Owner>,
-    /// Host page -> the owner whose bytes it should hold.
-    pages: HashMap<u64, usize>,
+    owners: HashMap<usize, Owner, ByAddress>,
+    /// Host page -> the owners whose bytes it should hold, and which bytes.
+    pages: HashMap<u64, Vec<(usize, Range<u64>)>, ByAddress>,
     next: u64,
     /// How many imports the last plan had seen noted (`imports_since`).
     imports_seen: u64,
@@ -168,7 +180,7 @@ pub(super) struct Plan {
     /// They are no longer ahead.
     pub(super) publish: Vec<Arc<Texture>>,
     /// Reads whose image is the current copy of their pages (by `key`).
-    pub(super) current: HashSet<usize>,
+    pub(super) current: Keys,
 }
 
 pub(super) fn key(texture: &Arc<Texture>) -> usize {
@@ -178,12 +190,30 @@ pub(super) fn key(texture: &Arc<Texture>) -> usize {
 impl State {
     fn current(&self, me: usize, hosts: &[Option<u64>]) -> bool {
         self.owners.get(&me).is_some_and(|owner| {
-            owner.pages == hosts && hosts.iter().flatten().all(|page| self.pages.get(page) == Some(&me))
+            owner.pages == hosts
+                && Footprint::of(&owner.texture, hosts).spans().all(|(page, span)| {
+                    page.is_none_or(|page| {
+                        self.pages.get(&page).is_some_and(|claims| claims.contains(&(me, span.clone())))
+                    })
+                })
         })
     }
 
+    /// Adds the owners of a byte of `image` to `found`.
+    fn owners_over(&self, image: Footprint<'_>, found: &mut Keys) {
+        for (page, span) in image.spans() {
+            let Some(claims) = page.and_then(|page| self.pages.get(&page)) else { continue };
+            found.extend(
+                claims
+                    .iter()
+                    .filter(|(_, claim)| claim.start < span.end && span.start < claim.end)
+                    .map(|(owner, _)| *owner),
+            );
+        }
+    }
+
     /// Takes the owners `keys` names, in publication order.
-    fn take(&mut self, keys: HashSet<usize>) -> Vec<Arc<Texture>> {
+    fn take(&mut self, keys: Keys) -> Vec<Arc<Texture>> {
         let mut found: Vec<Owner> = keys.iter().filter_map(|k| self.owners.remove(k)).collect();
         found.sort_by_key(|owner| owner.order);
         for owner in &found {
@@ -192,8 +222,11 @@ impl State {
             }
             let me = key(&owner.texture);
             for page in owner.pages.iter().flatten() {
-                if self.pages.get(page) == Some(&me) {
-                    self.pages.remove(page);
+                if let Some(claims) = self.pages.get_mut(page) {
+                    claims.retain(|(owner, _)| *owner != me);
+                    if claims.is_empty() {
+                        self.pages.remove(page);
+                    }
                 }
             }
         }
@@ -215,11 +248,24 @@ impl Ahead {
         hosts: impl Fn(&Texture) -> Option<Vec<Option<u64>>>,
     ) {
         let mut state = self.state();
+        let mut seen = None;
         for texture in written {
             let Some(pages) = hosts(texture) else { continue };
+            // Shared tiles a texture writes hold their pages' newest bytes;
+            // those of pages another texture writes no longer do.
+            if texture.residency.shared_tiles().is_some() {
+                super::shared_tiles::filled(texture, *seen.get_or_insert_with(super::gpu_writes::begin));
+            } else {
+                super::shared_tiles::written_elsewhere(&pages);
+            }
             let me = key(texture);
-            for &page in pages.iter().flatten() {
-                state.pages.insert(page, me);
+            // Its bytes are its own now: another owner of one of them loses
+            // that page's claim, and is no longer current.
+            for (page, span) in Footprint::of(texture, &pages).spans() {
+                let Some(page) = page else { continue };
+                let claims = state.pages.entry(page).or_default();
+                claims.retain(|(owner, claim)| *owner != me && (claim.end <= span.start || span.end <= claim.start));
+                claims.push((me, span));
             }
             if *MODE == Mode::Check && state.owners.get(&me).is_none_or(|owner| owner.pages != pages) {
                 check::guard(&texture.range(), &pages);
@@ -250,12 +296,24 @@ impl Ahead {
         if *MODE == Mode::Check {
             check::log(state.owners.len());
         }
+        // A read whose shared tiles hold its pages' newest bytes is their
+        // current copy, whoever wrote them: an alias over the same pages wrote
+        // the same memory (`shared_tiles`).
+        plan.current.reserve(reads.len());
+        for read in reads {
+            if super::shared_tiles::current(read) {
+                plan.current.insert(key(read));
+            }
+        }
         if state.owners.is_empty() {
             return plan;
         }
-        let mut keys = HashSet::new();
+        let mut keys = Keys::with_capacity_and_hasher(state.owners.len().min(reads.len()), ByAddress::default());
         for read in reads {
             let me = key(read);
+            if plan.current.contains(&me) {
+                continue;
+            }
             let pages = hosts(read).unwrap_or_default();
             if state.current(me, &pages) {
                 plan.current.insert(me);
@@ -267,7 +325,7 @@ impl Ahead {
                 }
                 keys.insert(me);
             }
-            keys.extend(pages.iter().flatten().filter_map(|page| state.pages.get(page).copied()));
+            state.owners_over(Footprint::of(read, &pages), &mut keys);
         }
         // A read that is current stays ahead, whoever else claimed its pages
         // before it.

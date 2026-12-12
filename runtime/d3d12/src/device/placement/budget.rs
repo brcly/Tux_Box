@@ -79,6 +79,14 @@ impl Meter {
         (info.Budget != 0).then_some(info)
     }
 
+    /// How far the card is from leaving the images' reserve free: zero when
+    /// it does, `None` when images are not limited or the adapter can't say.
+    pub(super) fn shortfall(&self) -> Option<u64> {
+        let reserve = reserve()?;
+        let card = self.segment(DXGI_MEMORY_SEGMENT_GROUP_LOCAL)?;
+        Some(card.CurrentUsage.saturating_add(reserve).saturating_sub(card.Budget))
+    }
+
     pub(super) fn room(&self) -> Room {
         let free = reserve().and_then(|reserve| {
             let card = self.segment(DXGI_MEMORY_SEGMENT_GROUP_LOCAL)?;
@@ -143,10 +151,43 @@ fn image(texture: &Texture, bytes: u64) -> overlap::Image {
     }
 }
 
+/// Frames since a batch last used a texture, as `use_ages` buckets them.
+pub(super) const USE_AGES: [u64; 2] = [20, 120];
+
+/// Which bucket a texture last used at `used` (a frame plus one, zero for
+/// never) falls in at `frame`: within each of `USE_AGES`, older, never.
+pub(super) fn use_age(used: u64, frame: u64) -> usize {
+    if used == 0 {
+        return USE_AGES.len() + 1;
+    }
+    let age = (frame + 1).saturating_sub(used);
+    USE_AGES.iter().position(|&limit| age <= limit).unwrap_or(USE_AGES.len())
+}
+
+/// Image bytes on the card and in system memory by how long ago a batch used
+/// them: what an eviction of idle images could give back.
+fn use_text(ages: &[[Tally; USE_AGES.len() + 2]; 2]) -> String {
+    let side = |tallies: &[Tally; USE_AGES.len() + 2]| {
+        format!(
+            "within {} frames {}, {} {}, older {}, never {}",
+            USE_AGES[0],
+            tallies[0].text(),
+            USE_AGES[1],
+            tallies[1].text(),
+            tallies[2].text(),
+            tallies[3].text()
+        )
+    };
+    format!("card {}; system {}", side(&ages[0]), side(&ages[1]))
+}
+
 /// The texture line, and what the images with adapter memory repeat.
 fn textures(live: &[Arc<Texture>]) -> (String, overlap::Report, String) {
     let [mut unbacked, mut card, mut system, mut committed]: [Tally; 4] = Default::default();
+    let mut ages: [[Tally; USE_AGES.len() + 2]; 2] = Default::default();
+    let frame = super::FRAME.load(std::sync::atomic::Ordering::Relaxed);
     let mut guest = Vec::new();
+    let mut held = Vec::new();
     let mut backed = Vec::new();
     let mut partial = Tally::default();
     // Two views of one native image count once: its memory is shared.
@@ -162,12 +203,16 @@ fn textures(live: &[Arc<Texture>]) -> (String, overlap::Report, String) {
         match texture.residency.place() {
             Place::Unbacked(bytes) => unbacked.add(bytes),
             Place::Card(bytes) => {
+                ages[0][use_age(lock(&texture.order).used, frame)].add(bytes);
                 card.add(bytes);
                 guest.push(texture.range());
+                held.push(texture.range());
                 backed.push(image(texture, bytes));
             }
             Place::System(bytes) => {
+                ages[1][use_age(lock(&texture.order).used, frame)].add(bytes);
                 system.add(bytes);
+                held.push(texture.range());
                 backed.push(image(texture, bytes));
             }
             Place::Committed => committed.add(texture.size),
@@ -175,15 +220,20 @@ fn textures(live: &[Arc<Texture>]) -> (String, overlap::Report, String) {
     }
     let spans: u64 = guest.iter().map(|range| range.end - range.start).sum();
     let distinct = covered(&mut guest);
+    // Aliases each hold an image: what card and system hold beyond this is
+    // title memory held more than once.
+    let held = covered(&mut held);
     let line = format!(
-        "unbacked {}, card {} (title ranges {} MiB, {} MiB distinct), system {}, committed {}",
+        "unbacked {}, card {} (title ranges {} MiB, {} MiB distinct), system {}, committed {}, {} MiB distinct in all",
         unbacked.text(),
         card.text(),
         spans >> 20,
         distinct >> 20,
         system.text(),
-        committed.text()
+        committed.text(),
+        held >> 20
     );
+    crate::diagnostics::log(&format!("texture use ledger: {}", use_text(&ages)));
     (line, overlap::classify(&mut backed), partial.text())
 }
 
@@ -198,6 +248,49 @@ fn title_pages() -> Option<u64> {
     }
 }
 
+/// All memory the title holds through XMem, and its committed virtual share.
+fn title_memory() -> Option<[u64; 2]> {
+    // SAFETY: the name and signature match XMem's export, which writes two u64s.
+    unsafe {
+        let module = GetModuleHandleW(w!("xmem.dll")).ok()?;
+        let symbol = GetProcAddress(module, s!("TuxBoxTitleMemoryBytes"))?;
+        let bytes: unsafe extern "system" fn(*mut [u64; 2]) = core::mem::transmute(symbol);
+        let mut words = [0u64; 2];
+        bytes(&mut words);
+        Some(words)
+    }
+}
+
+/// XMem's page census (step 3e): each bandwidth class's pages, those the CPU
+/// sees, sees at two addresses, that a GPU-only address shows, and that GPU
+/// tiles read, in MiB.
+fn page_census() -> String {
+    // SAFETY: the name and signature match XMem's export, which writes ten u64s.
+    let words = unsafe {
+        let Some(symbol) =
+            GetModuleHandleW(w!("xmem.dll")).ok().and_then(|module| GetProcAddress(module, s!("TuxBoxPageCensus")))
+        else {
+            return "unavailable".into();
+        };
+        let census: unsafe extern "system" fn(*mut [u64; 10]) = core::mem::transmute(symbol);
+        let mut words = [0u64; 10];
+        census(&mut words);
+        words
+    };
+    let side = |w: &[u64]| {
+        let mib = |pages: u64| pages * 64 / 1024;
+        format!(
+            "{} MiB, CPU-mapped {}, CPU-aliased {}, GPU-aliased {}, tiled {}",
+            mib(w[0]),
+            mib(w[1]),
+            mib(w[2]),
+            mib(w[3]),
+            mib(w[4])
+        )
+    };
+    format!("optimal {}; standard {}", side(&words[..5]), side(&words[5..]))
+}
+
 fn committed_bytes() -> Option<u64> {
     let mut counters = PROCESS_MEMORY_COUNTERS_EX::default();
     let size = u32::try_from(size_of::<PROCESS_MEMORY_COUNTERS_EX>()).expect("a small record");
@@ -207,13 +300,24 @@ fn committed_bytes() -> Option<u64> {
         .then(|| counters.PrivateUsage.max(counters.PagefileUsage) as u64)
 }
 
+/// The host pages under textures gathered through their pages, and how many
+/// of those also have a video-memory copy (`vram_tiles`): such a page is on
+/// the card twice, tiled in the copy and detiled in the texture's image.
+fn texture_pages(live: &[Arc<Texture>]) -> String {
+    let pages: std::collections::HashSet<u64> =
+        live.iter().flat_map(|texture| super::queue_copies::gathered_pages(texture)).collect();
+    let copied = crate::device::vram_tiles::copied_among(&pages);
+    let mib = |pages: usize| (pages as u64 * 65536) >> 20;
+    format!("{} MiB under gathered textures, {} MiB of them copied to video memory", mib(pages.len()), mib(copied))
+}
+
 /// The periodic memory lines, written only when the provider logs. Wine cuts
 /// a debug line near 300 characters, so each stays short.
 #[derive(Default)]
 pub(super) struct Ledger(Mutex<Option<(Instant, Arc<Meter>)>>);
 
 impl Ledger {
-    pub(super) fn report(&self, device: &ID3D12Device, images: &Images) {
+    pub(super) fn report(&self, device: &ID3D12Device, images: &Images, render: &crate::device::heap::RenderHeaps) {
         static LOGGING: OnceLock<bool> = OnceLock::new();
         if !*LOGGING.get_or_init(|| std::env::var_os("TUXBOX_LOG").is_some()) {
             return;
@@ -241,12 +345,17 @@ impl Ledger {
         let live: Vec<_> = lock(&images.map).values().flatten().filter_map(|alias| alias.texture.upgrade()).collect();
         let (textures, repeats, partial) = textures(&live);
         crate::diagnostics::log(&format!(
-            "memory ledger: card {}, adapter system memory {}, upload staging {} MiB, title pages {}, process commit {}",
+            "memory ledger: card {}, adapter system memory {}, upload staging {} MiB, title pages {}, process commit {}, \
+             title through XMem {}",
             segment(DXGI_MEMORY_SEGMENT_GROUP_LOCAL),
             segment(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL),
             upload::staging_in_flight() >> 20,
             mib(title_pages()),
             mib(committed_bytes()),
+            title_memory().map_or_else(
+                || "unknown".into(),
+                |[all, virtual_bytes]| format!("{} MiB (virtual {} MiB)", all >> 20, virtual_bytes >> 20)
+            ),
         ));
         // What the provider holds, by category, as video/system MiB (objects).
         let [video, system] = crate::device::charges::totals();
@@ -265,8 +374,16 @@ impl Ledger {
             line.push_str(part);
         }
         crate::diagnostics::log(&line);
-        crate::diagnostics::log(&super::regions::text());
+        crate::diagnostics::log(&format!("copy scratch: {}", super::queue_copies::scratch_text()));
+        crate::diagnostics::log(&format!("idle placed images: {}", super::read_residency::idle::text()));
+        crate::diagnostics::log(&format!("page census: {}", page_census()));
+        for line in super::regions::text().lines() {
+            crate::diagnostics::log(line);
+        }
         crate::diagnostics::log(&format!("texture ledger: {textures}"));
+        crate::diagnostics::log(&format!("texture page ledger: {}", texture_pages(&live)));
+        crate::diagnostics::log(&super::tile_pool::text());
+        crate::diagnostics::log(&render.text());
         crate::diagnostics::log(&format!("overlap ledger: {}", repeats.text()));
         crate::diagnostics::log(&format!("overlap formats: {}", repeats.top_pairs(8)));
         crate::diagnostics::log(&format!("mip ledger: images missing large mips {partial}"));

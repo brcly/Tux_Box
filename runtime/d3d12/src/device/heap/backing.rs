@@ -84,6 +84,9 @@ pub(in super::super) struct Exports {
     /// section page XMem watches by protection writable while a write that
     /// does not fault into XMem lands.
     kernel_write: Option<(PrepareWrite, PrepareWrite)>,
+    /// `TuxBoxIsGraphicsHeap`: whether a range lies in a committed graphics
+    /// heap XMem made of its own pages.
+    graphics_heap: Option<IsBacked>,
 }
 
 impl Exports {
@@ -100,6 +103,7 @@ impl Exports {
             access: None,
             mapping_state: None,
             kernel_write: None,
+            graphics_heap: None,
         }
     }
 
@@ -130,6 +134,12 @@ impl Exports {
         }
     }
 
+    /// With `TuxBoxIsGraphicsHeap` too.
+    #[cfg(test)]
+    pub(in super::super) fn with_graphics_heap(self, graphics_heap: IsBacked) -> Self {
+        Self { graphics_heap: Some(graphics_heap), ..self }
+    }
+
     /// With `TuxBoxPrepareKernelWrite` and `TuxBoxFinishKernelWrite` too.
     #[cfg(test)]
     pub(in super::super) fn with_kernel_write(self, prepare: PrepareWrite, finish: PrepareWrite) -> Self {
@@ -149,6 +159,7 @@ impl Exports {
             access: None,
             mapping_state: None,
             kernel_write: None,
+            graphics_heap: None,
         }
     }
 }
@@ -198,6 +209,8 @@ fn lookup() -> Option<Exports> {
                         core::mem::transmute::<unsafe extern "system" fn() -> isize, PrepareWrite>(finish),
                     )
                 }),
+            graphics_heap: GetProcAddress(module, s!("TuxBoxIsGraphicsHeap"))
+                .map(|symbol| core::mem::transmute::<unsafe extern "system" fn() -> isize, IsBacked>(symbol)),
         })
     }
 }
@@ -606,6 +619,41 @@ pub(crate) fn unmapped_gpu_page(address: u64) -> bool {
     gpu_reservation(page, PAGE) != 0 && !is_backed_range(page, page + PAGE)
 }
 
+/// Whether the page at `address` is the GPU reservation's: one XMem has not
+/// mapped (`unmapped_gpu_page`), or one of a committed graphics heap XMem
+/// made of its own pages. The title's CPU uses such a heap too, but its
+/// textures follow their pages through page buffers, and a view of its
+/// buffers must do the same: a host import of the page could not be ordered
+/// against those images within a batch (`remapped::conflicts_in_batch`).
+pub(crate) fn gpu_page(address: u64) -> bool {
+    let page = address & !0xffff;
+    let in_heap = exports().and_then(|exports| exports.graphics_heap).is_some_and(|in_heap| {
+        // SAFETY: XMem's export takes two integers and only reads its heap list.
+        unsafe { in_heap(page, 0x10000) != 0 }
+    });
+    in_heap || unmapped_gpu_page(address)
+}
+
+/// Who reaches a buffer made over title memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Access {
+    /// Only GPU work.
+    Gpu,
+    /// The CPU too, through the buffer's own mapping (`Map`), as a memory
+    /// wait reads its word. A reserved buffer has no such mapping.
+    Mapped,
+}
+
+/// `gpu_page` for a buffer reached by `access`: a page the CPU maps is the
+/// reservation's only where XMem has not mapped it, since a graphics heap's
+/// page must then be imported.
+pub(crate) fn gpu_page_for(address: u64, access: Access) -> bool {
+    match access {
+        Access::Gpu => gpu_page(address),
+        Access::Mapped => unmapped_gpu_page(address),
+    }
+}
+
 /// Identity of the live XMem reservation that owns this GPU-mappable range.
 pub(crate) fn gpu_reservation(address: u64, bytes: u64) -> u64 {
     let Some(query) = exports().and_then(|exports| exports.reservation) else { return 0 };
@@ -694,32 +742,45 @@ pub(in super::super) fn write_host_slice(host_addr: u64, slice: &[u8]) -> Result
     // write: a section page it watches by protection stays read-only, and the
     // write fails with ERROR_NOACCESS. Open the page first, as a kernel write,
     // and keep it open until the write is done.
-    let kernel_write = exports().and_then(|exports| exports.kernel_write).filter(|_| !slice.is_empty());
-    if let Some((prepare, _)) = kernel_write {
-        // SAFETY: XMem's export, with plain integer arguments.
-        unsafe { prepare(host_addr, slice.len() as u64) };
-    }
     let mut written = 0usize;
-    // SAFETY: WriteProcessMemory fails instead of faulting, and `host_addr` is title memory backing a guest
-    // page, where no Rust value lives; `slice` is readable and `written` a local.
-    let result = unsafe {
-        WriteProcessMemory(
-            GetCurrentProcess(),
-            host_addr as *const _,
-            slice.as_ptr().cast(),
-            slice.len(),
-            Some(&mut written),
-        )
-    };
-    if let Some((_, finish)) = kernel_write {
-        // SAFETY: XMem's export, with plain integer arguments.
-        unsafe { finish(host_addr, slice.len() as u64) };
-    }
+    let result = as_kernel_write(host_addr, slice.len(), || {
+        // SAFETY: WriteProcessMemory fails instead of faulting, and `host_addr` is title memory backing a guest
+        // page, where no Rust value lives; `slice` is readable and `written` a local.
+        unsafe {
+            WriteProcessMemory(
+                GetCurrentProcess(),
+                host_addr as *const _,
+                slice.as_ptr().cast(),
+                slice.len(),
+                Some(&mut written),
+            )
+        }
+    });
     result?;
     if written != slice.len() {
         return Err(E_FAIL.into());
     }
     Ok(())
+}
+
+/// Runs `write`, which stores `bytes` at `host_addr` in the host memory
+/// behind XMem pages, as a kernel write (`TuxBoxPrepareKernelWrite` and
+/// `TuxBoxFinishKernelWrite`). Such a store reaches the page past the views
+/// XMem protects, so no fault tells XMem of it: a page whose bytes live in a
+/// video-memory copy takes them back first, and the copy takes the write
+/// before GPU work reads it again.
+pub(in super::super) fn as_kernel_write<R>(host_addr: u64, bytes: usize, write: impl FnOnce() -> R) -> R {
+    let kernel_write = exports().and_then(|exports| exports.kernel_write).filter(|_| bytes != 0);
+    if let Some((prepare, _)) = kernel_write {
+        // SAFETY: XMem's export, with plain integer arguments.
+        unsafe { prepare(host_addr, bytes as u64) };
+    }
+    let result = write();
+    if let Some((_, finish)) = kernel_write {
+        // SAFETY: XMem's export, with plain integer arguments.
+        unsafe { finish(host_addr, bytes as u64) };
+    }
+    result
 }
 
 pub(in super::super) fn try_write_xmem_bytes(address: u64, src: &[u8]) -> Option<Result<()>> {

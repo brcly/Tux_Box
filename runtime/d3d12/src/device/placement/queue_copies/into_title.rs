@@ -15,6 +15,8 @@
 //! for the queue's own fence.
 use super::*;
 
+mod digest;
+
 /// `TUXBOX_GPU_PUBLICATION=1` publishes on the queue where it can.
 pub(in super::super) fn enabled() -> bool {
     static ENABLED: std::sync::LazyLock<bool> =
@@ -48,10 +50,19 @@ pub(in super::super) struct Published {
 pub(in super::super) struct Baseline {
     buffer: Option<ID3D12Resource>,
     readbacks: Arc<Readbacks>,
+    /// Each mip, and where the buffer holds its bytes, or with `chunked` its
+    /// chunks' lanes (`digest`).
     mips: Vec<(Arc<Texture>, usize, Range<u64>)>,
+    chunked: bool,
 }
 
 impl Baseline {
+    /// Whether the GPU digested the mips, and only their chunks' lanes come back.
+    #[cfg(test)]
+    pub(in super::super) fn chunked(&self) -> bool {
+        self.chunked
+    }
+
     /// Gives each mip the digest of its copied bytes. The queue has run the
     /// publication.
     pub(in super::super) fn complete(mut self) -> Result<()> {
@@ -66,9 +77,21 @@ impl Baseline {
                 usize::try_from(at.start).expect("64-bit usize"),
                 range.End.min(usize::try_from(at.end).expect("64-bit usize")),
             );
-            // SAFETY: the mapping covers `range`, which holds every mip's bytes.
+            // SAFETY: the mapping covers `range`, which holds every mip's bytes or lanes.
             let bytes = unsafe { core::slice::from_raw_parts(mapped.cast::<u8>().add(start), end - start) };
-            lock(&texture.contents).previous[*level] = Some(Digest::of(bytes));
+            let digest = if self.chunked {
+                let lanes: Vec<[u64; 4]> = bytes
+                    .as_chunks::<32>()
+                    .0
+                    .iter()
+                    .map(|chunk| core::array::from_fn(|lane| u64::from_le_bytes(chunk.as_chunks::<8>().0[lane])))
+                    .collect();
+                let source = &texture.mips[*level].source;
+                Digest::from_chunks(&lanes, usize::try_from(source.end - source.start).expect("64-bit usize"))
+            } else {
+                Digest::of(bytes)
+            };
+            lock(&texture.contents).previous[*level] = Some(digest);
         }
         // SAFETY: mapped above; nothing was written.
         unsafe { buffer.Unmap(0, Some(&D3D12_RANGE::default())) };
@@ -106,7 +129,7 @@ impl Readbacks {
             return Ok(kept.swap_remove(at).1);
         }
         drop(kept);
-        super::super::writeback::readback_buffer(device, bytes.next_power_of_two().max(1 << 20))
+        super::super::writeback::readback_buffer(device, bytes.next_power_of_two().max(64 << 10))
     }
 
     fn put(&self, buffer: ID3D12Resource) {
@@ -163,17 +186,36 @@ pub(in super::super) fn record(
         page_span = page_span.max(subpage.checked_add(last).ok_or(E_INVALIDARG)?);
         targets.push(found);
     }
-    // Each mip's bytes in the baseline, one after another.
+    // The GPU digests the mips where every one is within its kernel's reach.
+    let kernel = digest::kernel(device).filter(|_| {
+        textures.iter().zip(&targets).all(|(texture, found)| {
+            let subpage = texture.address - found.base;
+            texture.mips.iter().all(|mip| digest::fits(subpage + mip.source.start, mip.source.end - mip.source.start))
+        })
+    });
+    // Each mip's bytes in the baseline, or its chunks' lanes, one after another.
     let mut copied = Vec::new();
     let mut baseline_bytes = 0;
     for texture in textures {
         for (level, mip) in texture.mips.iter().enumerate() {
-            let at = baseline_bytes..baseline_bytes + (mip.source.end - mip.source.start);
-            baseline_bytes = at.end.next_multiple_of(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT.into());
+            let bytes = mip.source.end - mip.source.start;
+            let at = if kernel.is_some() {
+                let at = baseline_bytes..baseline_bytes + digest::lanes_bytes(bytes);
+                baseline_bytes = at.end;
+                at
+            } else {
+                let at = baseline_bytes..baseline_bytes + bytes;
+                baseline_bytes = at.end.next_multiple_of(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT.into());
+                at
+            };
             copied.push((texture.clone(), level, at));
         }
     }
     let baseline = readbacks.take(device, baseline_bytes.max(1))?;
+    let lanes = match kernel {
+        Some(_) => Some(scratch.at_least(device, Slot::Digests, baseline_bytes.max(digest::LANES), true)?),
+        None => None,
+    };
     let mut holds = QueuedCopies::default();
     let staging = scratch.at_least(device, Slot::Pages, page_span, true)?;
     let recordings = scratch.1.clone();
@@ -200,26 +242,70 @@ pub(in super::super) fn record(
         )?;
         // What title memory now holds, before a later texture of the batch
         // stores over it.
-        states.to(&list, &found.buffer, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        for (mip, (.., at)) in texture.mips.iter().zip(copies.by_ref()) {
-            // SAFETY: the mip lies inside the buffer (checked above), and `at` inside the baseline.
-            unsafe {
-                list.CopyBufferRegion(&baseline, at.start, &found.buffer, subpage + mip.source.start, at.end - at.start)
-            };
+        if let (Some(kernel), Some(lanes)) = (&kernel, &lanes) {
+            let sources = digest_sources(&mips);
+            for (move_, (.., at)) in mips.iter().zip(copies.by_ref()) {
+                let bytes = move_.mip.source.end - move_.mip.source.start;
+                let source = if sources(move_) { &staging } else { &found.buffer };
+                states.to(&list, source, read_state);
+                states.to(&list, lanes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                kernel.record(&list, source, move_.start, bytes, lanes, at.start);
+            }
+        } else {
+            states.to(&list, &found.buffer, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            for (mip, (.., at)) in texture.mips.iter().zip(copies.by_ref()) {
+                // SAFETY: the mip lies inside the buffer (checked above), and `at` inside the baseline.
+                unsafe {
+                    list.CopyBufferRegion(
+                        &baseline,
+                        at.start,
+                        &found.buffer,
+                        subpage + mip.source.start,
+                        at.end - at.start,
+                    )
+                };
+            }
         }
+    }
+    if let Some(lanes) = &lanes {
+        states.to(&list, lanes, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        // SAFETY: both buffers hold `baseline_bytes`, and the lanes were written above.
+        unsafe { list.CopyBufferRegion(&baseline, 0, lanes, 0, baseline_bytes) };
     }
     states.finish(&list);
     let list = close(&list)?;
     holds.scratch = Some(footprints);
     holds.staging = Some(staging);
+    holds.lanes = lanes;
     holds.give_back(&recordings);
-    let baseline = Some(Baseline { buffer: Some(baseline), readbacks: readbacks.clone(), mips: copied });
+    let baseline = Some(Baseline {
+        buffer: Some(baseline),
+        readbacks: readbacks.clone(),
+        mips: copied,
+        chunked: kernel.is_some(),
+    });
     Ok(Some(Published {
         list,
         baseline,
         _holds: holds,
         _targets: targets.into_iter().map(|found| found.buffer).collect(),
     }))
+}
+
+/// Whether a mip's bytes are digested from staging, where the scatter left
+/// them in video memory, rather than from title memory over the bus: a mip
+/// the kernel moved is staged whole, unless a mip copied run by run after the
+/// staged copy back shares bytes with it.
+fn digest_sources<'m>(mips: &'m [MipMove<'_>]) -> impl Fn(&MipMove<'_>) -> bool + 'm {
+    let range = |mip: &MipMove<'_>| mip.start..mip.start + (mip.mip.source.end - mip.mip.source.start);
+    move |mip| {
+        let own = range(mip);
+        matches!(mip.way, Move::Kernel(_))
+            && !mips.iter().any(|other| {
+                let theirs = range(other);
+                matches!(other.way, Move::Copies(_)) && theirs.start < own.end && own.start < theirs.end
+            })
+    }
 }
 
 /// Publications the GPU may still be running on one queue, each with the

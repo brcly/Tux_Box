@@ -28,6 +28,7 @@
 // (`usize::try_from(..).expect("64-bit usize")` cannot fail).
 const _: () = assert!(usize::BITS == 64);
 
+mod console_memory;
 mod diagnostics;
 mod heap;
 mod history;
@@ -37,6 +38,9 @@ mod physical_pages;
 mod pools;
 mod shared_pages;
 mod title_memory;
+// Step 3e: used by the video-memory homes of title pages, which come next.
+#[allow(dead_code)]
+mod unix_calls;
 mod virtual_memory;
 
 use core::{ffi::c_void, ptr};

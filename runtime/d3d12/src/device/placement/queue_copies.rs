@@ -1,16 +1,19 @@
 //! Move between Xbox page order and native image footprints on the guest queue.
 use super::*;
 use crate::commands::page_mapping::PendingBindings;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::mem::ManuallyDrop;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
 /// The bitmap bits gating each candidate writer's scatter, by native address
 /// (`heap_writes::gates`).
-pub(super) type Gates = std::collections::HashMap<usize, Vec<super::heap_writes::Gate>>;
+pub(super) use super::heap_writes::Gates;
 
 mod detile;
 pub(super) mod into_title;
+mod landing;
+mod same_bytes;
+pub(super) use landing::{Footprint, Landing, landed_on, sole_lander};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Run {
@@ -68,9 +71,14 @@ pub(super) struct QueuedCopies {
     textures: Vec<(Arc<Texture>, residency::Held)>,
     scratch: Option<ID3D12Resource>,
     staging: Option<ID3D12Resource>,
+    gather_pages: Option<ID3D12Resource>,
+    /// The published mips' chunk lanes (`into_title::digest`).
+    lanes: Option<ID3D12Resource>,
     tables: Vec<(detile::Kernel, Arc<detile::Table>)>,
     /// The images these copies write or read (`queue_use::held_images`).
     pub(super) moved: Vec<usize>,
+    /// Those of them scattered after the batch, which stay held until then.
+    pub(super) scattered: Vec<usize>,
 }
 
 impl QueuedCopies {
@@ -127,8 +135,40 @@ impl Recordings {
 ///
 /// A second buffer holds a copy of a scattered texture's pages (`Slot::Pages`).
 /// The queue's spare recordings go with them.
-#[derive(Clone, Default)]
-pub(crate) struct QueueScratch(Arc<Mutex<[Option<ID3D12Resource>; 2]>>, Arc<Recordings>);
+///
+/// Each buffer keeps the size of the largest copy its queue made: the large
+/// targets a frame copies pass through every queue's scratch every few
+/// seconds, so a buffer let go when idle was made again (run 399).
+#[derive(Clone)]
+pub(crate) struct QueueScratch(Arc<ScratchSlots>, Arc<Recordings>);
+
+type ScratchSlots = Mutex<[Option<ID3D12Resource>; 4]>;
+
+/// Every queue's scratch, for the ledger (`scratch_text`).
+static ALL_SCRATCH: Mutex<Vec<std::sync::Weak<ScratchSlots>>> = Mutex::new(Vec::new());
+
+impl Default for QueueScratch {
+    fn default() -> Self {
+        let slots = Arc::<ScratchSlots>::default();
+        let mut all = lock(&ALL_SCRATCH);
+        all.retain(|slots| slots.strong_count() != 0);
+        all.push(Arc::downgrade(&slots));
+        Self(slots, Arc::default())
+    }
+}
+
+/// The scratch buffers the queues keep, and their bytes.
+pub(super) fn scratch_text() -> String {
+    let all: Vec<_> = lock(&ALL_SCRATCH).iter().filter_map(std::sync::Weak::upgrade).collect();
+    let (mut kept, mut bytes) = (0, 0);
+    for slots in all {
+        for buffer in lock(&slots).iter().flatten() {
+            kept += 1;
+            bytes += width(buffer);
+        }
+    }
+    format!("{kept} buffers ({} MiB)", bytes >> 20)
+}
 
 /// Which of a queue's scratch buffers.
 #[derive(Clone, Copy)]
@@ -137,6 +177,20 @@ enum Slot {
     Footprints = 0,
     /// A scattered image's pages in Xbox order, at their offsets in the queue backing.
     Pages = 1,
+    /// A gathered image's pages, the same way.
+    GatherPages = 2,
+    /// The lanes of published mips' chunks (`into_title::digest`).
+    Digests = 3,
+}
+
+impl Slot {
+    /// The step the slot's buffer grows in: the lanes are small.
+    fn step(self) -> u64 {
+        match self {
+            Self::Digests => 1 << 20,
+            Self::Footprints | Self::Pages | Self::GatherPages => SCRATCH_STEP,
+        }
+    }
 }
 
 /// Page ranges sorted, with overlapping and adjacent ranges joined. Packed
@@ -151,6 +205,13 @@ fn merged(mut ranges: Vec<Range<u64>>) -> Vec<Range<u64>> {
         }
     }
     joined
+}
+
+/// The ranges staging takes from the pages before the kernel runs: those of
+/// mips whose runs leave bytes the kernel does not write, given as each mip's
+/// range and whether its runs cover all of it, or every range of a gated move.
+fn kept(mips: impl Iterator<Item = (Range<u64>, bool)>, gated: bool) -> Vec<Range<u64>> {
+    merged(mips.filter(|(_, whole)| gated || !whole).map(|(range, _)| range).collect())
 }
 
 /// Scratch grows in steps of this size.
@@ -171,7 +232,7 @@ impl QueueScratch {
         }
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: bytes.checked_next_multiple_of(SCRATCH_STEP).ok_or(E_OUTOFMEMORY)?,
+            Width: bytes.checked_next_multiple_of(which.step()).ok_or(E_OUTOFMEMORY)?,
             Height: 1,
             DepthOrArraySize: 1,
             MipLevels: 1,
@@ -181,7 +242,7 @@ impl QueueScratch {
             ..Default::default()
         };
         // Batches already recorded keep the smaller buffer alive.
-        let buffer = charged_buffer(device, crate::device::charges::Category::Staging, &desc)?;
+        let buffer = charged_buffer(device, crate::device::charges::Category::Scratch, &desc)?;
         *slot = Some(buffer.clone());
         Ok(buffer)
     }
@@ -266,9 +327,17 @@ pub(super) struct Gathered {
     pages: Vec<Option<u64>>,
     /// One watch per run of adjacent host pages.
     watches: Vec<tracking::Watch>,
-    /// The generations of the page tables, queued remaps and GPU writes at
-    /// which the image was last found unchanged (`unchanged`).
-    checked: Option<((u64, u64), u64)>,
+    /// The generations of the page tables and queued remaps at which the
+    /// image's pages were last found the same, and of GPU writes at which
+    /// none was found over it (`unchanged`). Each is kept on its own: GPU
+    /// writes move on nearly every batch, and with them each image's pages
+    /// were read again under its mapping's lock (run 395).
+    paged: Option<(u64, u64)>,
+    written: Option<u64>,
+    /// The digest of the image's bytes at this gather, kept once a watch
+    /// had it gather (`same_bytes`), and whether the next gather takes one.
+    bytes: Option<Digest>,
+    digest_next: bool,
     /// A scatter of the image was recorded since: it gathers again. The
     /// record stays for its watches, which the next gather takes over when
     /// the pages are the same rather than ending them and asking XMem anew.
@@ -290,21 +359,72 @@ pub(super) fn gpu_hosts(texture: &Texture) -> Option<Vec<Option<u64>>> {
     texture.queue_mapping()?.page_hosts(offset..offset + texture.size).ok()
 }
 
-/// The runs of adjacent host pages among `pages`; null tiles have none.
-fn host_runs(pages: &[Option<u64>]) -> Vec<Range<u64>> {
+/// The runs of adjacent host bytes an image covers over `pages`; null tiles
+/// have none. Small images share 64 KiB pages, and a large one's first and
+/// last pages hold its neighbours' bytes: watched and noted by whole page,
+/// each publication of one had the others gather again (run 511: a 2560x1440
+/// target ~160 times per 10 s for the small targets beside it).
+pub(super) fn host_byte_runs(footprint: Footprint<'_>) -> Vec<Range<u64>> {
     let mut runs: Vec<Range<u64>> = Vec::new();
-    for &host in pages.iter().flatten() {
+    for (host, span) in footprint.spans() {
+        let Some(host) = host else { continue };
+        let bytes = host + span.start..host + span.end;
         match runs.last_mut() {
-            Some(run) if run.end == host => run.end += 65536,
-            _ => runs.push(host..host + 65536),
+            Some(run) if run.end == bytes.start => run.end = bytes.end,
+            _ => runs.push(bytes),
         }
     }
     runs
 }
 
-/// Watch each run of adjacent host pages, or nothing if XMem cannot.
-fn watch_pages(pages: &[Option<u64>]) -> Option<Vec<tracking::Watch>> {
-    host_runs(pages).into_iter().map(|run| tracking::Watch::new(run.start, run.end - run.start)).collect()
+/// Watch each run of the image's bytes over `pages`, or nothing if XMem
+/// cannot.
+fn watch_bytes(texture: &Texture, pages: &[Option<u64>]) -> Option<Vec<tracking::Watch>> {
+    host_byte_runs(Footprint::of(texture, pages))
+        .into_iter()
+        .map(|run| tracking::Watch::new(run.start, run.end - run.start))
+        .collect()
+}
+
+/// A scatter that alone lands on its image's bytes, all backed, leaves the
+/// pages holding what the image does: the image keeps, or now has, a record
+/// over them, armed past the scatter's own notes.
+fn take_back(texture: &Arc<Texture>, pages: &[Option<u64>], seen: u64) {
+    // Its scatter leaves its pages as its shared tiles hold them.
+    super::shared_tiles::filled(texture, seen);
+    let mut gathered = lock(&texture.gathered);
+    match (takeback(gathered.as_ref().map(|last| last.pages.as_slice()), pages), gathered.as_mut()) {
+        (Takeback::Same, Some(last)) => {
+            for watch in &last.watches {
+                watch.arm_for_gather();
+            }
+            (last.paged, last.written) = (None, None);
+            // Its scatter leaves what the image holds, which no digest read.
+            last.digest_next |= last.bytes.take().is_some();
+            last.stale = false;
+        }
+        // A render target the GPU only wrote never gathered, so each read
+        // after its publication gathered it back (run 474: most of 20,000
+        // gathers per 10 s, the largest 2560x1440 targets).
+        _ => {
+            if let Some(watches) = watch_bytes(texture, pages) {
+                for watch in &watches {
+                    watch.arm_for_gather();
+                }
+                *gathered = Some(Gathered {
+                    seen,
+                    tiles: texture.residency.backed_tiles(),
+                    pages: pages.to_vec(),
+                    watches,
+                    paged: None,
+                    written: None,
+                    bytes: None,
+                    digest_next: false,
+                    stale: false,
+                });
+            }
+        }
+    }
 }
 
 /// Whether an image still holds its pages' bytes from its last gather, with
@@ -325,22 +445,51 @@ fn unchanged(texture: &Texture, pending: &PendingBindings, counter: u64) -> bool
     let mut gathered = lock(&texture.gathered);
     let Some(last) = gathered.as_mut().filter(|last| !last.stale) else { return false };
     if !last.watches.iter().all(|watch| matches!(watch.state(), tracking::State::Clean | tracking::State::Held))
-        || last.tiles != texture.residency.backed_tiles()
+        && !same_bytes_since(texture, last)
     {
+        last.digest_next |=
+            last.watches.iter().all(|watch| watch.state() != tracking::State::Check || watch.written_only());
+        return false;
+    }
+    if last.tiles != texture.residency.backed_tiles() {
         return false;
     }
     // Read before the checks: a change during them moves a generation on.
-    let now = (crate::commands::page_mapping::generations(), gpu_writes::generation());
-    if last.checked == Some(now) {
-        return true;
+    let (paged, written) = (crate::commands::page_mapping::generations(), gpu_writes::generation());
+    let same_pages = last.paged == Some(paged)
+        || !pending.touches(&texture.range()) && gpu_hosts(texture).is_some_and(|pages| pages == last.pages);
+    if !same_pages {
+        return false;
     }
-    let same = !pending.touches(&texture.range())
-        && gpu_hosts(texture).is_some_and(|pages| pages == last.pages)
-        && !gpu_writes::written_any_since_moving(core::slice::from_ref(&texture.range()), &mut last.seen, counter);
-    if same {
-        last.checked = Some(now);
+    last.paged = Some(paged);
+    let unwritten = last.written == Some(written)
+        || !gpu_writes::written_any_since_moving(core::slice::from_ref(&texture.range()), &mut last.seen, counter);
+    if unwritten {
+        last.written = Some(written);
     }
-    same
+    unwritten
+}
+
+/// Whether bytes the watches say were written still hold what the last
+/// gather read: then the watches are armed again and the image's other
+/// checks decide. Only for an image with a digest, and watches that mark a
+/// write and nothing else.
+fn same_bytes_since(texture: &Texture, last: &Gathered) -> bool {
+    let Some(before) = last.bytes else { return false };
+    if !last.watches.iter().all(|watch| watch.state() != tracking::State::Check || watch.written_only()) {
+        return false;
+    }
+    // Armed before the read: a write after it is seen next time.
+    for watch in &last.watches {
+        watch.arm_for_gather();
+    }
+    same_bytes::digest(texture, &last.pages) == Some(before)
+}
+
+/// The host pages the GPU read under the image at its last gather, without
+/// making a page buffer it has none of.
+pub(super) fn gathered_pages(texture: &Texture) -> Vec<u64> {
+    lock(&texture.gathered).as_ref().map(|last| last.pages.iter().flatten().copied().collect()).unwrap_or_default()
 }
 
 /// Arm the watches before the GPU reads the pages: a write after this is seen.
@@ -350,9 +499,10 @@ fn note_gather(texture: &Texture, seen: u64) {
     let Some(pages) = gpu_hosts(texture) else {
         return;
     };
+    let digested = last.as_ref().is_some_and(|last| last.digest_next || last.bytes.is_some());
     let watches = match last {
         Some(last) if last.pages == pages => Some(last.watches),
-        _ => watch_pages(&pages),
+        _ => watch_bytes(texture, &pages),
     };
     let Some(watches) = watches else {
         return;
@@ -360,40 +510,36 @@ fn note_gather(texture: &Texture, seen: u64) {
     for watch in &watches {
         watch.arm_for_gather();
     }
-    *gathered =
-        Some(Gathered { seen, tiles: texture.residency.backed_tiles(), pages, watches, checked: None, stale: false });
+    // Read after the watches are armed, as the gather's copy reads them.
+    let bytes = if digested { same_bytes::digest(texture, &pages) } else { None };
+    *gathered = Some(Gathered {
+        seen,
+        tiles: texture.residency.backed_tiles(),
+        pages,
+        watches,
+        paged: None,
+        written: None,
+        bytes,
+        digest_next: digested && bytes.is_none(),
+        stale: false,
+    });
+    drop(gathered);
+    // A gather fills the image's shared tiles with their pages' bytes.
+    super::shared_tiles::gathered(texture, seen);
 }
 
-/// How many of a batch's scattered images land on each host page, each image
-/// once however many of its pages share one.
-pub(super) fn landing_counts<'a>(landers: impl IntoIterator<Item = &'a [Option<u64>]>) -> HashMap<u64, u32> {
-    let mut counts = HashMap::new();
-    for pages in landers {
-        let own: HashSet<u64> = pages.iter().flatten().copied().collect();
-        for page in own {
-            *counts.entry(page).or_insert(0) += 1;
-        }
-    }
-    counts
+/// What a sole lander's gather record becomes once its scatter is recorded.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Takeback {
+    /// Its record over the same pages: armed again past its own note.
+    Same,
+    /// A new record over its pages: it never gathered, or gathered other
+    /// pages. Its scatter leaves them holding what it does all the same.
+    Fresh,
 }
 
-/// Whether an image over `pages` (`None` if unknown) has a page another
-/// publication of the batch lands on. `own` says whether it is published
-/// itself: its own landing leaves the pages holding what the image does,
-/// except at a null page, where the store is dropped.
-pub(super) fn landed_on(landing: &HashMap<u64, u32>, pages: Option<&[Option<u64>]>, own: bool) -> bool {
-    let Some(pages) = pages else { return !landing.is_empty() };
-    pages.iter().any(|page| match page {
-        None => own,
-        Some(page) => landing.get(page).is_some_and(|&count| count > u32::from(own)),
-    })
-}
-
-/// Whether a scattered image's pages hold what it does once its scatter has
-/// landed: every page is backed, and no other scatter of the batch lands on
-/// one (`landing_counts`).
-pub(super) fn sole_lander(counts: &HashMap<u64, u32>, pages: &[Option<u64>]) -> bool {
-    !pages.is_empty() && pages.iter().all(|page| page.is_some_and(|page| counts.get(&page) == Some(&1)))
+pub(super) fn takeback(last: Option<&[Option<u64>]>, pages: &[Option<u64>]) -> Takeback {
+    if last == Some(pages) { Takeback::Same } else { Takeback::Fresh }
 }
 
 /// What one image of a batch needs (see `moves`).
@@ -441,9 +587,12 @@ pub(super) struct Deferral<'a> {
     /// Images to publish before the gathers, in order.
     pub(super) publish: &'a [Arc<Texture>],
     /// Reads that are their pages' current copy, by `ahead::key`.
-    pub(super) current: &'a HashSet<usize>,
+    pub(super) current: &'a super::ahead::Keys,
     /// Whether writers leave their scatter to a later publication.
     pub(super) defer: bool,
+    /// When the plan's scan arrived (`queue_use::plan_after_scan`); a
+    /// recording that had none scans for itself.
+    pub(super) arrival: Option<tracking::Arrival>,
 }
 
 /// How one mip moves between its pages and its footprint in scratch.
@@ -578,18 +727,23 @@ fn scatter_into(
     // memory, which goes back in one copy per range. The pages are
     // usually host memory over the bus, where the kernel's stores
     // ran at a tenth of a plain copy's speed or less. The copy
-    // first takes the pages' bytes, so those between runs are kept.
-    let staged = merged(
-        mips.iter()
-            .filter(|mip| matches!(mip.way, Move::Kernel(_)))
-            .map(|mip| mip.start..mip.start + (mip.mip.source.end - mip.mip.source.start))
-            .collect(),
-    );
+    // first takes the pages' bytes where the runs leave gaps, so
+    // those between runs are kept.
+    let kernel_mips = || {
+        mips.iter().filter_map(|mip| match &mip.way {
+            Move::Kernel((_, table)) => {
+                let bytes = mip.mip.source.end - mip.mip.source.start;
+                Some((mip.start..mip.start + bytes, table.covers(bytes)))
+            }
+            Move::Copies(_) => None,
+        })
+    };
+    let staged = merged(kernel_mips().map(|(range, _)| range).collect());
     let pages = match staging.filter(|_| !staged.is_empty()) {
         Some(staging) => {
             scatter_states.to(scatter, raw, D3D12_RESOURCE_STATE_COPY_SOURCE);
             scatter_states.to(scatter, staging, D3D12_RESOURCE_STATE_COPY_DEST);
-            for range in &staged {
+            for range in &kept(kernel_mips(), gated.is_some()) {
                 // SAFETY: the range lies inside the texture's pages, and staging was sized to them.
                 unsafe { scatter.CopyBufferRegion(staging, range.start, raw, range.start, range.end - range.start) };
             }
@@ -669,7 +823,7 @@ impl QueuedCopies {
         if may_skip.is_some() && reads.iter().any(|texture| lock(&texture.gathered).as_ref().is_some_and(|g| !g.stale))
         {
             // XMem's marks of CPU writes arrive with a scan.
-            tracking::scan_since(tracking::arrival());
+            tracking::scan_since(deferral.arrival.unwrap_or_else(tracking::arrival));
         }
         // Use one fence snapshot for this recording. A completion seen later
         // keeps overlapping textures eligible for a new gather.
@@ -681,8 +835,9 @@ impl QueuedCopies {
         tally.add(begin, crate::submit_profile::Step::RecordFresh, reads.len() as u64, 0);
         let begin = tally.begin();
         // A publication lands on pages other images may have gathered.
-        let published_pages: Vec<Vec<Option<u64>>> = deferral.publish.iter().filter_map(|t| gpu_hosts(t)).collect();
-        let landing = landing_counts(published_pages.iter().map(Vec::as_slice));
+        let published_pages: Vec<(&Arc<Texture>, Vec<Option<u64>>)> =
+            deferral.publish.iter().filter_map(|t| Some((t, gpu_hosts(t)?))).collect();
+        let landing = Landing::new(published_pages.iter().map(|(t, pages)| Footprint::of(t, pages)));
         let plan: Vec<Moves> = reads
             .iter()
             .zip(&fresh)
@@ -696,7 +851,7 @@ impl QueuedCopies {
                     touched: !landing.is_empty()
                         && landed_on(
                             &landing,
-                            gpu_hosts(texture).as_deref(),
+                            gpu_hosts(texture).as_deref().map(|pages| Footprint::of(texture, pages)),
                             published.contains(&Arc::as_ptr(texture)),
                         ),
                     published: published.contains(&Arc::as_ptr(texture)),
@@ -705,8 +860,9 @@ impl QueuedCopies {
             })
             .collect();
         tally.add(begin, crate::submit_profile::Step::RecordMoves, reads.len() as u64, 0);
+        let lists = tally.begin();
         // Each texture moves through scratch on its own: size it to the largest.
-        let (mut bytes, mut page_span) = (0, 0);
+        let (mut bytes, mut page_span, mut gather_span) = (0, 0, 0);
         for (texture, moves) in reads.iter().zip(&plan) {
             let writes = moves.after || moves.before;
             if !moves.gather && !writes {
@@ -721,26 +877,48 @@ impl QueuedCopies {
                 end = next_footprint(end, mip.bytes)?.end;
             }
             bytes = bytes.max(end);
-            if writes && dispatches {
+            if dispatches {
                 let subpage =
                     texture.queue_offset() + texture.address % u64::from(D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES);
                 let last = texture.mips.iter().map(|mip| mip.source.end).max().unwrap_or(0);
-                page_span = page_span.max(subpage.checked_add(last).ok_or(E_INVALIDARG)?);
+                let span = subpage.checked_add(last).ok_or(E_INVALIDARG)?;
+                if writes {
+                    page_span = page_span.max(span);
+                }
+                if moves.gather {
+                    gather_span = gather_span.max(span);
+                }
             }
         }
         if bytes == 0 {
             holds.textures = reads.iter().map(|texture| (texture.clone(), texture.hold())).collect();
+            tally.add(lists, crate::submit_profile::Step::RecordLists, reads.len() as u64, 0);
             return Ok(holds);
         }
         let staging = (page_span != 0).then(|| scratch.at_least(device, Slot::Pages, page_span, true)).transpose()?;
+        let gather_pages =
+            (gather_span != 0).then(|| scratch.at_least(device, Slot::GatherPages, gather_span, false)).transpose()?;
         let recordings = scratch.1.clone();
         let scratch = scratch.at_least(device, Slot::Footprints, bytes, dispatches)?;
         let mut recording = || recordings.list(device, kind, &mut holds);
         let publication = (!deferral.publish.is_empty()).then(&mut recording).transpose()?;
         let gather = recording()?;
         let scatter = plan.iter().any(|moves| moves.after).then(&mut recording).transpose()?;
-        // Images whose scatter or publication this batch records, over which pages.
-        let mut scattered: Vec<(&Arc<Texture>, Vec<Option<u64>>)> = Vec::new();
+        // The pages under each image whose scatter or publication this batch
+        // records, and which of them land alone on their bytes, all backed:
+        // those leave their pages holding what they do, and need not gather
+        // them back. Decided before any scatter is noted, so that no check on
+        // another thread finds such an image stale in between: one taken back
+        // only after the whole batch was recorded was gathered again ~40 times
+        // per 10 s by the other queue (run 515, the small render targets).
+        let landers: Vec<Option<Vec<Option<u64>>>> = reads
+            .iter()
+            .zip(&plan)
+            .map(|(texture, moves)| (moves.before || moves.after).then(|| gpu_hosts(texture)).flatten())
+            .collect();
+        let counts = Landing::new(
+            reads.iter().zip(&landers).filter_map(|(texture, pages)| Some(Footprint::of(texture, pages.as_ref()?))),
+        );
         let (mut gather_states, mut scatter_states) = (States(Vec::new()), States(Vec::new()));
         let mut publication_states = States(Vec::new());
         // A copy queue's barriers name copy states only.
@@ -749,22 +927,50 @@ impl QueuedCopies {
         } else {
             D3D12_RESOURCE_STATE_COPY_SOURCE
         };
-        for (texture, moves) in reads.iter().zip(&plan) {
+        for (index, (texture, moves)) in reads.iter().zip(&plan).enumerate() {
+            let sole = landers[index].as_ref().is_some_and(|pages| sole_lander(&counts, Footprint::of(texture, pages)));
             let raw = texture.queue_backing().ok_or(E_INVALIDARG)?;
             let subpage = texture.queue_offset() + texture.address % u64::from(D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES);
             // Only a writer the batch may not have written is gated. A
             // publication is not: its batch's bitmaps are gone, and its image
             // is its pages' current copy.
-            let gated = if moves.after && !moves.before { gates.get(&texture.native.as_raw().addr()) } else { None };
+            let gated = if moves.after && !moves.before { gates.of(texture.native.as_raw().addr()) } else { None };
             holds.textures.push((texture.clone(), texture.hold()));
             if !moves.gather && !moves.after && !moves.before {
                 continue;
             }
             holds.moved.push(texture.native.as_raw().addr());
+            if moves.after {
+                holds.scattered.push(texture.native.as_raw().addr());
+            }
             let mips = mip_moves(device, texture, subpage, dispatches, gated.is_some(), &mut holds.tables)?;
             if moves.gather {
                 // Pages to scratch, then scratch to the image. Reads of the
-                // pages promote from the common state; scratch is ours.
+                // pages promote from the common state; scratch is ours. The
+                // kernel reads a copy of the pages in video memory: the pages
+                // are usually host memory, where its scattered reads ran far
+                // slower than one copy of the whole range.
+                let staged = merged(
+                    mips.iter()
+                        .filter(|mip| matches!(mip.way, Move::Kernel(_)))
+                        .map(|mip| mip.start..mip.start + (mip.mip.source.end - mip.mip.source.start))
+                        .collect(),
+                );
+                let source = match gather_pages.as_ref().filter(|_| !staged.is_empty()) {
+                    Some(pages) => {
+                        gather_states.to(&gather, raw, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                        gather_states.to(&gather, pages, D3D12_RESOURCE_STATE_COPY_DEST);
+                        for range in &staged {
+                            // SAFETY: the range lies inside the texture's pages, and the copy was sized to them.
+                            unsafe {
+                                gather.CopyBufferRegion(pages, range.start, raw, range.start, range.end - range.start)
+                            };
+                        }
+                        gather_states.to(&gather, pages, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                        pages
+                    }
+                    None => raw,
+                };
                 for MipMove { mip, footprint, start, way, .. } in &mips {
                     let pitch = mip.footprint.Footprint.RowPitch;
                     match way {
@@ -773,7 +979,7 @@ impl QueuedCopies {
                             detile::record(
                                 &gather,
                                 kernel,
-                                (raw, subpage, *start),
+                                (source, subpage, *start),
                                 (&scratch, footprint.start, pitch),
                                 true,
                                 None,
@@ -799,7 +1005,7 @@ impl QueuedCopies {
                 (scatter.as_ref().filter(|_| moves.after), &mut scatter_states),
             ] {
                 let Some(scatter) = scatter else { continue };
-                let gates = gated.map(Vec::as_slice);
+                let gates = gated.as_deref();
                 scatter_into(
                     scatter,
                     scatter_states,
@@ -812,42 +1018,29 @@ impl QueuedCopies {
                     read_state,
                     gates,
                 )?;
-                // Other images over these pages, at this address or another,
-                // must gather again. A queue mapping can put the pages the GPU
-                // wrote at other host addresses than the image's own, so mark
-                // those too.
+                // Other images over these bytes, at this address or another,
+                // must gather again; those beside them on the same pages need
+                // not. A queue mapping can put the pages the GPU wrote at
+                // other host addresses than the image's own, so mark those too.
                 tracking::note(texture.address, texture.size);
-                for run in gpu_hosts(texture).as_deref().map(host_runs).unwrap_or_default() {
+                for run in landers[index]
+                    .as_deref()
+                    .map(|pages| host_byte_runs(Footprint::of(texture, pages)))
+                    .unwrap_or_default()
+                {
                     tracking::note(run.start, run.end - run.start);
                 }
-                // So must this one: a store to a null page is dropped, which
-                // leaves the image holding bytes its pages do not. One whose
-                // pages are all its own takes its record back below.
-                if let Some(last) = lock(&texture.gathered).as_mut() {
+                // So must this one, unless it lands alone: a store to a null
+                // page is dropped, which leaves the image holding bytes its
+                // pages do not.
+                if !sole && let Some(last) = lock(&texture.gathered).as_mut() {
                     last.stale = true;
                 }
             }
-            if (moves.before || moves.after)
-                && let Some(pages) = gpu_hosts(texture)
-            {
-                scattered.push((texture, pages));
-            }
-        }
-        // An image whose scatter alone lands on its pages, all backed, leaves
-        // them holding what it does: it need not gather them back. Its own
-        // note marked its watches; arm them again past it. This comes after
-        // every note of the batch, so another image's still counts.
-        let counts = landing_counts(scattered.iter().map(|(_, pages)| pages.as_slice()));
-        for (texture, pages) in &scattered {
-            if !sole_lander(&counts, pages) {
-                continue;
-            }
-            if let Some(last) = lock(&texture.gathered).as_mut().filter(|last| last.pages == *pages) {
-                for watch in &last.watches {
-                    watch.arm_for_gather();
-                }
-                last.checked = None;
-                last.stale = false;
+            // Its own notes marked its watches: arm them again past them. No
+            // other scatter of the batch lands on its bytes.
+            if sole && let Some(pages) = &landers[index] {
+                take_back(texture, pages, seen);
             }
         }
         gather_states.finish(&gather);
@@ -862,7 +1055,9 @@ impl QueuedCopies {
         }
         holds.scratch = Some(scratch);
         holds.staging = staging;
+        holds.gather_pages = gather_pages;
         holds.give_back(&recordings);
+        tally.add(lists, crate::submit_profile::Step::RecordLists, reads.len() as u64, 0);
         Ok(holds)
     }
 }

@@ -1,5 +1,5 @@
 use super::super::budget::{Meter, Room};
-use super::{Place, Region, parse, regions, reserve};
+use super::{Place, Region, card_charge, parse, regions, reserve};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
@@ -269,4 +269,47 @@ fn gpu_residency_generation_check_skips_unchanged_and_rechecks_after_advance_or_
     assert!(!residency.needs_check(1));
     residency.need_whole();
     assert!(residency.needs_check(1), "need_whole forces check regardless of generation");
+}
+
+/// Free tiles in the card pool are card memory already held, so a small image
+/// takes them even with no room left (run 378: 2.9 GiB of them sat free while
+/// 4.3 GiB of images went to system memory).
+#[test]
+#[cfg_attr(miri, ignore = "calls CreateDXGIFactory1, which Miri cannot emulate")]
+fn gpu_a_small_image_without_room_takes_card_tiles_the_pool_already_holds() {
+    let Some(device) = hardware_device() else { return };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 256,
+        Height: 256,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        ..Default::default()
+    };
+    let (Some((first, held)), Some((second, small))) =
+        (reserve(&device, &desc, None, &Default::default()), reserve(&device, &desc, None, &Default::default()))
+    else {
+        return; // No reserved images on this adapter.
+    };
+    // Four tiles from a pool heap of 512 leave the rest of it free.
+    assert!(held.map(&device, &first, desc.Flags, 0, &mut Room(None)).unwrap());
+    assert!(matches!(held.place(), Place::Card(_)));
+    assert!(small.map(&device, &second, desc.Flags, 0, &mut Room(Some(0))).unwrap());
+    assert!(matches!(small.place(), Place::Card(_)), "{:?}", small.place());
+}
+
+/// A small image the card pool has no free tiles for makes a new pool heap,
+/// and the tiles it leaves free are taken later without a charge. Charging
+/// only the image let one batch take sixteen times its room (run 387: 37 pool
+/// heaps in 5 s with under 500 MiB of room, until the card was full).
+#[test]
+fn a_pooled_image_that_needs_a_new_pool_heap_charges_the_whole_heap() {
+    let heap = u64::from(super::super::tile_pool::HEAP_TILES) * super::TILE;
+    assert_eq!(card_charge(4, true), heap);
+    assert_eq!(card_charge(4, false), 4 * super::TILE);
+    assert_eq!(card_charge(600, false), 600 * super::TILE);
+    // With room for the image but not for a pool heap, it goes to system memory.
+    assert!(Room(Some(heap - 1)).spill(card_charge(4, true), D3D12_RESOURCE_FLAG_NONE));
 }

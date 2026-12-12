@@ -14,8 +14,10 @@
 //! work behind it starts when a later signal opens it, and every later signal
 //! follows the binding: a queue's through the wait above, the CPU's
 //! (`cpu_signal`) by waiting for the binding first.
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
+use std::time::Instant;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{Interface, Result};
 
@@ -50,12 +52,95 @@ struct State {
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
+/// The thread holding `STATE`, and since when (`clock` ns), for stall dumps,
+/// which must not wait for the lock.
+static HOLDER: AtomicU32 = AtomicU32::new(0);
+static HELD_SINCE: AtomicU64 = AtomicU64::new(0);
+
+/// A binding not yet seen done, and the queue fences it waits for.
+struct Outstanding {
+    value: u64,
+    fence: ID3D12Fence,
+    queued: u64,
+    waits: Vec<(usize, ID3D12Fence, u64)>,
+}
+
+/// Bindings not yet seen done, oldest first, apart from `STATE` so that a
+/// stall dump can read them while the order is held.
+static OUTSTANDING: Mutex<VecDeque<Outstanding>> = Mutex::new(VecDeque::new());
+const OUTSTANDING_KEPT: usize = 256;
+
+fn clock() -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    u64::try_from(START.get_or_init(Instant::now).elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
 fn key<T: Interface>(object: &T) -> usize {
     object.as_raw().addr()
 }
 
-fn state() -> MutexGuard<'static, Option<State>> {
-    STATE.lock().unwrap_or_else(|e| e.into_inner())
+/// `STATE`, locked, with its holder noted until the guard drops.
+struct Held(MutexGuard<'static, Option<State>>);
+
+impl core::ops::Deref for Held {
+    type Target = Option<State>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl core::ops::DerefMut for Held {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        HOLDER.store(0, Ordering::Release);
+    }
+}
+
+fn state() -> Held {
+    let guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    HELD_SINCE.store(clock(), Ordering::Relaxed);
+    // SAFETY: the call takes no arguments.
+    HOLDER.store(unsafe { windows::Win32::System::Threading::GetCurrentThreadId() }, Ordering::Release);
+    Held(guard)
+}
+
+/// For a stall dump: the thread holding the order, and each binding not yet
+/// done with the queue fences it waits for. Never waits for a lock.
+pub(crate) fn report() -> Vec<String> {
+    let mut lines = Vec::new();
+    let holder = HOLDER.load(Ordering::Acquire);
+    if holder != 0 {
+        let ms = clock().saturating_sub(HELD_SINCE.load(Ordering::Relaxed)) / 1_000_000;
+        lines.push(format!("tile binding order held by tid {holder:04x} for {ms} ms"));
+    }
+    let Ok(outstanding) = OUTSTANDING.try_lock() else {
+        lines.push("tile bindings outstanding: list busy".to_owned());
+        return lines;
+    };
+    let now = clock();
+    for binding in outstanding.iter().filter(|binding| completed(&binding.fence) < binding.value) {
+        let waits: Vec<String> = binding
+            .waits
+            .iter()
+            .map(|(queue, fence, target)| {
+                format!("queue {queue:#x} fence {:p} {target} (now {})", fence.as_raw(), completed(fence))
+            })
+            .collect();
+        lines.push(format!(
+            "tile binding {} on fence {:p} (now {}) queued {} ms ago, after: {}",
+            binding.value,
+            binding.fence.as_raw(),
+            completed(&binding.fence),
+            now.saturating_sub(binding.queued) / 1_000_000,
+            if waits.is_empty() { "nothing".to_owned() } else { waits.join(", ") }
+        ));
+    }
+    lines
 }
 
 fn completed(fence: &ID3D12Fence) -> u64 {
@@ -234,11 +319,13 @@ fn ordered_bind(
         entry.insert(Binder { queue, fence, value: 0 });
     }
     let binder = &state.binders[&at];
+    let mut waits = Vec::new();
     for (&queue, track) in state.tracks.iter().filter(|(_, track)| track.device == at) {
         let target = state.graph.gate(queue).map_or(track.last, |gate| gate.before);
         if completed(&track.fence) < target {
             // SAFETY: the binder's queue and the track's fence are live, and the wait takes a value.
             unsafe { binder.queue.Wait(&track.fence, target)? };
+            waits.push((queue, track.fence.clone(), target));
         }
     }
     let bound = op(&binder.queue);
@@ -250,6 +337,15 @@ fn ordered_bind(
     state.note(&fence);
     state.graph.signal(BINDS, key(&fence), value);
     state.prune();
+    {
+        let mut outstanding = OUTSTANDING.lock().unwrap_or_else(|e| e.into_inner());
+        let done = completed(&fence);
+        outstanding.retain(|binding| key(&binding.fence) != key(&fence) || binding.value > done);
+        if outstanding.len() >= OUTSTANDING_KEPT {
+            outstanding.pop_front();
+        }
+        outstanding.push_back(Outstanding { value, fence: fence.clone(), queued: clock(), waits });
+    }
     bound?;
     Ok(Some((fence, value)))
 }

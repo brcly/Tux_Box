@@ -1,6 +1,12 @@
 //! Finding or materialising the shader-visible copy of a guest table.
 use super::*;
 
+#[cfg(test)]
+thread_local! {
+    /// Called as a table copies each record, to see which locks it holds.
+    pub(super) static ON_COPY: std::cell::Cell<Option<fn(&Arc<Arena>)>> = const { std::cell::Cell::new(None) };
+}
+
 impl Arena {
     pub(crate) fn gpu(
         self: &Arc<Self>,
@@ -90,6 +96,12 @@ impl Arena {
         if let Some(handle) = self.resident_table(address, first, length, active, leases) {
             return Ok(handle);
         }
+        if self.inline
+            && self.native.is_some()
+            && let Some(result) = self.fresh_inline_table(address, first, length, active, leases)
+        {
+            return result;
+        }
         let mut retired = RetiredViews::default();
         let result = (|| -> Result<D3D12_GPU_DESCRIPTOR_HANDLE> {
             let mut tables_guard = self.tables_mut();
@@ -157,6 +169,10 @@ impl Arena {
                             continue;
                         }
                         super::lock_stats::COPIED.fetch_add(1, Ordering::Relaxed);
+                        #[cfg(test)]
+                        if let Some(hook) = ON_COPY.get() {
+                            hook(self);
+                        }
                         let destination = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + slot * self.stride };
                         if self.copy_record(record, |source| self.copy_native_view(destination, source, &mut retired)) {
                             materialized += usize::from(record.source != cell || INLINE_BYTES != self.stride);
@@ -208,5 +224,125 @@ impl Arena {
         })();
         drop(retired);
         result
+    }
+
+    /// A new inline table, with its records copied while no lock is held: the
+    /// title writes thousands of new tables a frame, and copying them under
+    /// the write lock held it half of all wall time (run 500). Its slots are
+    /// taken under the write lock, are this thread's alone until the table is
+    /// published under it again, and no eviction reaches them before that.
+    /// `None` when the table is resident before or after the copy, for the
+    /// caller's path under the write lock.
+    fn fresh_inline_table(
+        self: &Arc<Self>,
+        address: u64,
+        first: u32,
+        length: u32,
+        active: &[std::ops::Range<u32>],
+        leases: &mut DescriptorLeases,
+    ) -> Option<Result<D3D12_GPU_DESCRIPTOR_HANDLE>> {
+        let key = (first, length);
+        let mut retired = RetiredViews::default();
+        // A resident table whose records changed is refreshed in place on
+        // `gpu_table`'s path.
+        if self.tables().ranges.contains_key(&key) {
+            return None;
+        }
+        super::lock_stats::SLOW_FRESH.fetch_add(1, Ordering::Relaxed);
+        super::lock_stats::LENGTH.fetch_add(u64::from(length), Ordering::Relaxed);
+        let alloc_started = Instant::now();
+        let slot = self.fresh_slots(length, &mut retired);
+        super::lock_stats::ALLOC_NS.fetch_add(super::lock_stats::nanos(alloc_started.elapsed()), Ordering::Relaxed);
+        let slot = match slot {
+            Ok(slot) => slot,
+            Err(error) => return Some(Err(error)),
+        };
+        let copied = self.copy_inline_records(address, slot, length, active, &mut retired);
+        let mut tables = self.tables_mut();
+        let result = match copied {
+            Ok(_) if tables.ranges.contains_key(&key) => {
+                // Another thread published the same table meanwhile.
+                tables.release_slots(self, slot, length, &mut retired);
+                None
+            }
+            Ok(records) => {
+                let id = tables.alloc_id();
+                let tick = tables.next_tick();
+                let pins: Arc<AtomicU32> = Arc::default();
+                pins.fetch_add(1, Ordering::AcqRel);
+                tables.insert_entry(
+                    self,
+                    key,
+                    TableEntry { id, slot, pins, direct_pinned: false, last_used: tick, used: AtomicU64::new(tick) },
+                );
+                tables.resident_records.extend(records);
+                leases.insert_reserved(self, id);
+                Some(Ok(self.gpu_handle(slot)))
+            }
+            Err(error) => {
+                tables.release_slots(self, slot, length, &mut retired);
+                Some(Err(error))
+            }
+        };
+        drop(tables);
+        drop(retired);
+        result
+    }
+
+    /// Copy the records of the guest table at `address` that `active` names
+    /// into the visible slots from `slot`, and return them by slot.
+    fn copy_inline_records(
+        self: &Arc<Self>,
+        address: u64,
+        slot: u32,
+        length: u32,
+        active: &[std::ops::Range<u32>],
+        retired: &mut RetiredViews,
+    ) -> Result<Vec<(usize, InlineDescriptor)>> {
+        let Some(native) = &self.native else {
+            return Ok(Vec::new());
+        };
+        let inline_started = Instant::now();
+        let mut records = Vec::new();
+        let mut materialized = 0;
+        for index in active.iter().flat_map(|range| range.clone().take_while(|&i| i < length)) {
+            let index = index as usize;
+            let cell = usize::try_from(address).expect("64-bit usize") + index * INLINE_BYTES;
+            let record = self.inline_record(cell);
+            let at = slot as usize + index;
+            super::lock_stats::COPIED.fetch_add(1, Ordering::Relaxed);
+            #[cfg(test)]
+            if let Some(hook) = ON_COPY.get() {
+                hook(self);
+            }
+            let destination = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: native.visible_cpu_start + at * self.stride };
+            if self.copy_record(record, |source| self.copy_native_view(destination, source, retired)) {
+                materialized += usize::from(record.source != cell || INLINE_BYTES != self.stride);
+            } else if record == InlineDescriptor::default() {
+                self.null_view(destination, retired);
+            } else {
+                if crate::diagnostics::display::trace_views() {
+                    crate::diagnostics::log_once(&std::sync::Once::new(), || {
+                        format!(
+                            "unresolved inline descriptor at {cell:#x}, source {:#x}, version {} (table entry {index}/{length})",
+                            record.source, record.version,
+                        )
+                    });
+                }
+                return Err(E_INVALIDARG.into());
+            }
+            records.push((at, record));
+        }
+        super::lock_stats::INLINE_NS.fetch_add(super::lock_stats::nanos(inline_started.elapsed()), Ordering::Relaxed);
+        if materialized != 0 {
+            static FIRST: std::sync::Once = std::sync::Once::new();
+            crate::diagnostics::log_once(&FIRST, || {
+                format!(
+                    "materialized {materialized} CPU-authored descriptor records (table length {length}, native stride {})",
+                    self.stride
+                )
+            });
+        }
+        Ok(records)
     }
 }

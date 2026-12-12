@@ -38,6 +38,10 @@ use windows_sys::Win32::System::Memory::{
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, WaitForSingleObject};
 
+mod home;
+pub(crate) use home::before_unmap;
+pub(super) use home::write_home;
+
 /// How long a touch waits for a copy back before it goes on regardless.
 const WAIT_MS: u32 = 10_000;
 
@@ -52,6 +56,9 @@ pub(super) enum State {
     Written,
     /// The GPU copies the copy back into the page; the event says when.
     Demoting(Arc<OwnedHandle>),
+    /// The copy has the title view's address (`home`): the CPU and the GPU
+    /// use it alone.
+    Home(home::Home),
 }
 
 pub(super) struct Record {
@@ -65,6 +72,9 @@ pub(super) struct Record {
     /// The page's bytes when the CPU began writing it, while the copy may
     /// still take GPU writes: a byte that differs from it is the CPU's.
     pub(super) base: Option<Box<[u8]>>,
+    /// The D3D12 layer asked for the copy to be the page's home
+    /// (`TuxBoxVramHome`): once guarded again, the page goes home again.
+    pub(super) wants_home: bool,
 }
 
 #[derive(Default)]
@@ -88,6 +98,8 @@ pub(super) struct Guards {
     /// The tokens of each physical access hold (`TuxBoxAcquirePhysicalAccess`),
     /// counted in `kernel_writes` until it is released.
     physical: HashMap<u64, Vec<u64>>,
+    /// Pages whose copy is their home, by title address.
+    homes: home::Homes,
 }
 
 static GUARDS: Mutex<Option<Guards>> = Mutex::new(None);
@@ -184,6 +196,11 @@ impl Guards {
 
     /// Forgets `token`'s record and gives its views their old protection.
     fn remove(&mut self, token: u64) -> Option<Record> {
+        if self.tokens.get(&token).is_some_and(|record| matches!(record.state, State::Home(_))) {
+            // The guard ends with no copy back: the page takes the copy's bytes.
+            home::leave(self, token, home::Why::Finished);
+            Self::sync(&self.tokens[&token]);
+        }
         let record = self.tokens.remove(&token)?;
         for &(view, old) in &record.views {
             if !matches!(record.state, State::Written) {
@@ -192,6 +209,11 @@ impl Guards {
             self.views.remove(&view);
         }
         self.hosts.remove(&record.host);
+        // A touch not yet taken names a guard that is gone: nothing to demote.
+        if let Some(at) = self.touched.iter().position(|&host| host == record.host) {
+            self.touched.remove(at);
+            PENDING.fetch_sub(1, Ordering::AcqRel);
+        }
         LIVE.fetch_sub(1, Ordering::AcqRel);
         Some(record)
     }
@@ -200,10 +222,18 @@ impl Guards {
     /// them only with `read`: brings the copy's bytes in first, unless a copy
     /// back is under way, and lifts the guard as a touch would. Returns the
     /// copy back to wait for, if there is one.
-    fn release(&mut self, token: u64, read: bool) -> Option<Arc<OwnedHandle>> {
+    fn release(&mut self, token: u64, read: bool, title_view: bool) -> Option<Arc<OwnedHandle>> {
+        // An access through another view (XMem's own, or an independent
+        // writable one) sees the page and not the copy: the page leaves its
+        // home, guarded, and takes the copy's bytes as below. At the title's
+        // address the copy itself is reached.
+        if !title_view {
+            home::leave(self, token, home::Why::Kernel);
+        }
         let record = self.tokens.get_mut(&token)?;
         match &record.state {
             State::Demoting(event) => return Some(event.clone()),
+            State::Home(_) => return None,
             State::Guarded => Self::sync(record),
             State::Read if read => return None,
             State::Read => {}
@@ -270,7 +300,7 @@ pub(super) fn holds_view(view: usize) -> bool {
         .views
         .get(&view)
         .and_then(|token| guards.tokens.get(token))
-        .is_some_and(|r| !matches!(r.state, State::Written))
+        .is_some_and(|r| !matches!(r.state, State::Written | State::Home(_)))
 }
 
 /// For `section_watch`, which keeps its write watch by protection: gives
@@ -283,7 +313,7 @@ pub(super) fn protect_or_defer(token: u64, views: &[usize], protection: PAGE_PRO
     let record = guards
         .as_mut()
         .and_then(|guards| guards.tokens.get_mut(&token))
-        .filter(|record| !matches!(record.state, State::Written));
+        .filter(|record| !matches!(record.state, State::Written | State::Home(_)));
     let Some(record) = record else { return super::section_watch::protect_views(views, protection) };
     let mut ok = true;
     for &view in views {
@@ -360,7 +390,9 @@ pub(super) fn guard(pool: &Pool, guards: &mut Guards, host: usize, copy: usize) 
         guards.known.insert(view);
     }
     guards.hosts.insert(host, token);
-    guards.tokens.insert(token, Record { host, copy, views: list, state: State::Guarded, base: None });
+    guards
+        .tokens
+        .insert(token, Record { host, copy, views: list, state: State::Guarded, base: None, wants_home: false });
     guards.touched.reserve(1);
     LIVE.fetch_add(1, Ordering::AcqRel);
     Ok(())
@@ -372,7 +404,11 @@ pub(super) fn view_added(token: u64) {
     if LIVE.load(Ordering::Acquire) == 0 {
         return;
     }
-    let event = lock().as_mut().and_then(|guards| guards.release(token, false));
+    let event = lock().as_mut().and_then(|guards| {
+        // A second view cannot show the copy: the page leaves its home first.
+        home::leave(guards, token, home::Why::NewView);
+        guards.release(token, false, false)
+    });
     if let Some(event) = event {
         after_copy_back(token, &event);
     }
@@ -401,6 +437,7 @@ pub(super) fn token_freed(token: u64) {
     let mut guards = lock();
     let Some(guards) = guards.as_mut() else { return };
     guards.claimed.remove(&token);
+    home::leave(guards, token, home::Why::Freed);
     if let Some(record) = guards.tokens.get_mut(&token) {
         record.state = State::Written;
         let host = record.host;
@@ -411,22 +448,125 @@ pub(super) fn token_freed(token: u64) {
 
 /// The tokens a kernel access to `start..end` reaches, by title view or by
 /// XMem's own view, while any page is guarded.
-pub(super) fn kernel_tokens(pool: &Pool, start: usize, end: usize) -> Vec<u64> {
+pub(super) fn kernel_tokens(pool: &Pool, start: usize, end: usize) -> Vec<Reach> {
     if LIVE.load(Ordering::Acquire) == 0 {
         return Vec::new();
     }
     (start & !(PAGE - 1)..end)
         .step_by(PAGE)
-        .filter_map(|at| pool.mappings.get(&at).copied().or_else(|| pool.tile_token(at)))
+        .filter_map(|at| {
+            pool.mappings
+                .get(&at)
+                .map(|&token| Reach { token, title_view: true })
+                .or_else(|| pool.tile_token(at).map(|token| Reach { token, title_view: false }))
+        })
         .collect()
+}
+
+/// The pages a physical hold over `[start, end)` reaches, as `kernel_tokens`.
+/// A hold's run is the title view only where that view is read-write
+/// (`Pool::resolve_backings`); elsewhere it is an independent view of the page.
+pub(super) fn hold_tokens(pool: &Pool, start: usize, end: usize) -> Vec<Reach> {
+    if LIVE.load(Ordering::Acquire) == 0 {
+        return Vec::new();
+    }
+    (start & !(PAGE - 1)..end)
+        .step_by(PAGE)
+        .filter_map(|at| {
+            pool.mappings
+                .get(&at)
+                .map(|&token| Reach { token, title_view: pool.view_protection(at) == PAGE_READWRITE })
+                .or_else(|| pool.tile_token(at).map(|token| Reach { token, title_view: false }))
+        })
+        .collect()
+}
+
+/// Before a host import of `reaches`: the GPU imports the page, never a copy
+/// at the title's address, so each page at home leaves it. Then the guard
+/// lifts, as for a kernel write: the copy's bytes come into the page and its
+/// views open. The import pins the title's view, and through a view with no
+/// access the GPU read zeros (run 452). The copy ends before the next batch
+/// (`TuxBoxVramClaim`), merged by byte with what the import writes.
+///
+/// A page whose copy is going back stays guarded: an import never waits for
+/// a copy back, which may run behind GPU work that waits for the importer.
+pub(super) fn before_import(reaches: &[Reach]) {
+    if LIVE.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut locked = lock();
+    let Some(guards) = locked.as_mut() else { return };
+    for reach in reaches {
+        home::leave(guards, reach.token, home::Why::Import);
+        if guards.tokens.get(&reach.token).is_some_and(|record| !matches!(record.state, State::Demoting(_))) {
+            let waits = guards.release(reach.token, false, true);
+            debug_assert!(waits.is_none(), "only a copy going back is waited for");
+        }
+    }
+}
+
+/// A page a kernel access reaches, and whether at a title view of it, where
+/// a page at home shows its copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Reach {
+    pub(super) token: u64,
+    pub(super) title_view: bool,
+}
+
+/// What XMem knows of the page the title maps at `address`, for a report:
+/// bit 0 mapped, 1 guarded (a record), 2 at home, 3 claimed by a host import,
+/// 4 guarded and untouched, 5 read, 6 written, 7 its copy going back, 8 a home
+/// wanted, 9 a kernel write in flight. 0 for no page.
+#[unsafe(export_name = "TuxBoxVramPageState")]
+pub extern "system" fn page_state_export(address: u64) -> u32 {
+    let Ok(address) = usize::try_from(address) else { return 0 };
+    let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(&token) = pool.mappings.get(&(address & !(PAGE - 1))) else { return 0 };
+    drop(pool);
+    let locked = lock();
+    let Some(guards) = locked.as_ref() else { return 1 };
+    let mut state = 1;
+    if guards.claimed.contains(&token) {
+        state |= 1 << 3;
+    }
+    if guards.kernel_writes.contains_key(&token) {
+        state |= 1 << 9;
+    }
+    if let Some(record) = guards.tokens.get(&token) {
+        state |= 1 << 1;
+        state |= match record.state {
+            State::Home(_) => 1 << 2,
+            State::Guarded => 1 << 4,
+            State::Read => 1 << 5,
+            State::Written => 1 << 6,
+            State::Demoting(_) => 1 << 7,
+        };
+        if record.wants_home {
+            state |= 1 << 8;
+        }
+    }
+    state
+}
+
+/// Whether `token`'s bytes are in its GPU copy and not in the page: a write
+/// into the page must bring them in first (`kernel_access`). A page at home
+/// takes writes in its copy (`write_home`) instead.
+pub(super) fn copy_holds_bytes(token: u64) -> bool {
+    if LIVE.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    lock()
+        .as_ref()
+        .and_then(|guards| guards.tokens.get(&token))
+        .is_some_and(|record| matches!(record.state, State::Guarded | State::Read | State::Demoting(_)))
 }
 
 /// Before a kernel access to `tokens`, which does not fault, to read only
 /// with `read`: the copy's bytes come into each guarded page and its guard
 /// goes. Call without the pool lock.
-pub(super) fn kernel_access(tokens: Vec<u64>, read: bool) {
-    for token in tokens {
-        let event = lock().as_mut().and_then(|guards| guards.release(token, read));
+pub(super) fn kernel_access(reaches: Vec<Reach>, read: bool) {
+    for Reach { token, title_view } in reaches {
+        let event = lock().as_mut().and_then(|guards| guards.release(token, read, title_view));
         if let Some(event) = event {
             after_copy_back(token, &event);
         }
@@ -606,7 +746,6 @@ pub extern "system" fn refresh_export(host: u64, keep: i32) -> i32 {
         return 0;
     }
     let list = if guardable { guard_again(&pool, guards, token, host) } else { None };
-    drop(pool);
     let Some(list) = list else {
         Guards::bring_in(guards.tokens.get_mut(&token).expect("checked above"));
         guards.note_touched(host);
@@ -616,6 +755,9 @@ pub extern "system" fn refresh_export(host: u64, keep: i32) -> i32 {
     Guards::bring_in(record);
     record.base = None;
     record.state = State::Guarded;
+    if record.wants_home {
+        home::enter_again(&pool, guards, token);
+    }
     1
 }
 
@@ -716,6 +858,8 @@ pub extern "system" fn demote_export(host: u64, event: HANDLE) -> i32 {
     let mut guards = lock();
     let Some(guards) = guards.as_mut() else { return 0 };
     let Some(&token) = guards.hosts.get(&host) else { return 0 };
+    // The copy goes: the page leaves its home, guarded, and takes the copy back as any guarded page.
+    home::leave(guards, token, home::Why::Demoted);
     let record = guards.tokens.get_mut(&token).expect("hosts names a live record");
     match record.state {
         State::Guarded | State::Read => {
@@ -743,7 +887,7 @@ pub extern "system" fn demote_export(host: u64, event: HANDLE) -> i32 {
             guards.rebook(token, list).state = State::Demoting(own);
             0
         }
-        State::Written | State::Demoting(_) => {
+        State::Written | State::Demoting(_) | State::Home(_) => {
             guards.remove(token);
             0
         }
@@ -844,7 +988,8 @@ pub(super) unsafe extern "system" fn fault(info: *mut EXCEPTION_POINTERS) -> i32
             None
         }
         State::Demoting(event) => Some(event.clone()),
-        State::Read | State::Written => {
+        // A fault on a home page is the title's own protection, or a section watch's.
+        State::Read | State::Written | State::Home(_) => {
             return if super::private_alias_veh::page_allows_access(page, write) {
                 CONTINUE_EXECUTION
             } else {

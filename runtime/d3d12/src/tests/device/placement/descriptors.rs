@@ -1,4 +1,4 @@
-use super::{DescriptorMap, PlacedView, coalesce, outside};
+use super::{DescriptorMap, Narrow, PlacedView, coalesce, outside};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -11,6 +11,11 @@ fn slot(index: usize) -> usize {
 
 fn heap(count: usize) -> std::ops::Range<usize> {
     BASE..slot(count)
+}
+
+/// Narrowing that may keep any texture, then keeps what `keep` says.
+fn keeping(keep: &dyn Fn(&u32) -> bool) -> Narrow<'_, u32> {
+    Narrow { maybe: &|_| true, keep }
 }
 
 fn gather(
@@ -135,7 +140,7 @@ fn reach_only_noting_programs_have_is_narrowed_to_what_they_read() {
     for (index, texture) in textures.iter().enumerate() {
         map.set(slot(index), Some(texture), false);
     }
-    let gather_fed = |read: &[std::ops::Range<usize>], narrow: Option<&dyn Fn(&u32) -> bool>| {
+    let gather_fed = |read: &[std::ops::Range<usize>], narrow: Option<Narrow<'_, u32>>| {
         let (mut reads, mut writes) = (Vec::new(), Vec::new());
         map.gather(&[], read, &[heap(10)], narrow, &mut reads, &mut writes);
         let mut values: Vec<u32> = reads.iter().map(|t| **t).collect();
@@ -144,14 +149,46 @@ fn reach_only_noting_programs_have_is_narrowed_to_what_they_read() {
     };
     // Only the textures the programs read lately join the batch.
     let read_lately = |texture: &u32| [2, 7].contains(texture);
-    assert_eq!(gather_fed(&[], Some(&read_lately)), (vec![2, 7], 0));
+    assert_eq!(gather_fed(&[], Some(keeping(&read_lately))), (vec![2, 7], 0));
     // Without narrowing (feedback unreliable) the reach counts whole, as a read.
     assert_eq!(gather_fed(&[], None), ((0..10).collect(), 0));
     // Where a program that does not note its reads reaches too, nothing is narrowed.
-    assert_eq!(gather_fed(&[slot(4)..slot(6)], Some(&read_lately)), (vec![2, 4, 5, 7], 0));
+    assert_eq!(gather_fed(&[slot(4)..slot(6)], Some(keeping(&read_lately))), (vec![2, 4, 5, 7], 0));
     // A writable view stays, as a read: a program may store to it unread.
     map.set(slot(3), Some(&textures[3]), true);
-    assert_eq!(gather_fed(&[], Some(&read_lately)), (vec![2, 3, 7], 0));
+    assert_eq!(gather_fed(&[], Some(keeping(&read_lately))), (vec![2, 3, 7], 0));
+}
+
+#[test]
+fn a_view_of_a_texture_that_cannot_have_been_read_is_left_out_untouched() {
+    // Upgrading each view's texture to check it cost the submit thread a tenth
+    // of its time: a whole heap's textures, most left out. One whose address
+    // narrowing rules out must not be upgraded, and so not be checked.
+    let map = DescriptorMap::<PlacedView<u32>>::default();
+    let textures: Vec<_> = (0..10u32).map(Arc::new).collect();
+    for (index, texture) in textures.iter().enumerate() {
+        map.set(slot(index), Some(texture), index == 4);
+    }
+    let lately = [Arc::as_ptr(&textures[2]), Arc::as_ptr(&textures[7])];
+    let maybe = |texture: *const u32| lately.contains(&texture);
+    let checked = std::cell::RefCell::new(Vec::new());
+    let keep = |texture: &u32| {
+        checked.borrow_mut().push(*texture);
+        *texture == 7
+    };
+    let (mut reads, mut writes) = (Vec::new(), Vec::new());
+    map.gather(&[], &[], &[heap(10)], Some(Narrow { maybe: &maybe, keep: &keep }), &mut reads, &mut writes);
+    let mut values: Vec<u32> = reads.iter().map(|t| **t).collect();
+    values.sort_unstable();
+    // The writable view stays without either check; 2 may have been read and was not.
+    assert_eq!((values, writes.len()), (vec![4, 7], 0));
+    let mut checked = checked.into_inner();
+    checked.sort_unstable();
+    assert_eq!(checked, [2, 7], "only textures that may have been read are checked");
+    // Read and sampled reach is never narrowed.
+    let (mut reads, mut writes) = (Vec::new(), Vec::new());
+    map.gather(&[], &[heap(10)], &[], Some(Narrow { maybe: &|_| false, keep: &|_| false }), &mut reads, &mut writes);
+    assert_eq!((reads.len(), writes.len()), (10, 0));
 }
 
 #[test]
@@ -242,7 +279,7 @@ fn a_heap_mostly_reached_gives_each_texture_once_and_follows_every_change() {
     {
         let (mut reads, mut writes) = (Vec::new(), Vec::new());
         let narrow = |texture: &u32| *texture == 2;
-        map.gather(&[], &[], &[heap(64)], Some(&narrow), &mut reads, &mut writes);
+        map.gather(&[], &[], &[heap(64)], Some(keeping(&narrow)), &mut reads, &mut writes);
         let mut fed: Vec<u32> = reads.iter().map(|t| **t).collect();
         fed.sort_unstable();
         assert_eq!((fed, writes.len()), (vec![1, 2, 3], 0));
@@ -278,4 +315,67 @@ fn a_heap_mostly_reached_gives_each_texture_once_and_follows_every_change() {
     }
     let _range = map.as_heap(heap(64));
     assert_eq!(raw(&[], &[heap(64)]), (vec![9], vec![]));
+}
+
+/// Run 502: an eviction pass cleared each evicted table's views on its own,
+/// ~60% of the pass. One clear takes a pass's spans in any order, adjacent
+/// or not, and leaves the views between them.
+#[test]
+fn one_clear_takes_many_spans_and_leaves_the_views_between_them() {
+    let map = DescriptorMap::<PlacedView<u32>>::placed();
+    let textures: Vec<Arc<u32>> = (0..20).map(Arc::new).collect();
+    for (index, texture) in textures.iter().enumerate() {
+        map.set(slot(index), Some(texture), false);
+    }
+    drop(map.clear_spans_deferred(STRIDE, &mut vec![(slot(10), 1), (slot(5), 2), (slot(2), 3), (slot(18), 0)]));
+    let (reads, _) = gather(&map, &[], &[heap(20)]);
+    let left: Vec<u32> = (0..20).filter(|index| !(2..7).contains(index) && *index != 10).collect();
+    assert_eq!(reads, left);
+}
+
+#[test]
+fn a_copy_between_untracked_slots_takes_only_the_views_lock() {
+    let map = Arc::new(DescriptorMap::<PlacedView<u32>>::default());
+    let a = Arc::new(1);
+    map.set(slot(3), Some(&a), false);
+    // Another copy holds the map's other locks for a while.
+    let noted = map.2.lock().unwrap();
+    let distinct = map.4.lock().unwrap();
+    let (done, finished) = std::sync::mpsc::channel();
+    let copier = map.clone();
+    let thread = std::thread::spawn(move || {
+        copier.copy(STRIDE, std::iter::once((slot(8), 2)), std::iter::once((slot(5), 2)));
+        done.send(()).unwrap();
+    });
+    let waited = finished.recv_timeout(std::time::Duration::from_secs(5));
+    drop((noted, distinct));
+    thread.join().unwrap();
+    assert!(waited.is_ok(), "a copy of untracked slots waited for the map's other locks");
+    // A tracked view still moves with its copy.
+    map.copy(STRIDE, std::iter::once((slot(9), 1)), std::iter::once((slot(3), 1)));
+    assert_eq!(gather(&map, &[slot(9)..slot(10)], &[]), (vec![1], vec![]));
+}
+
+/// The submit thread walks a map's views for each batch while the title's
+/// recording threads copy descriptors through it: a copy between untracked
+/// slots does not wait for a walk that only reads (run 523).
+#[test]
+fn a_copy_between_untracked_slots_is_made_while_another_thread_reads_the_views() {
+    let map = Arc::new(DescriptorMap::<PlacedView<u32>>::default());
+    let a = Arc::new(1);
+    map.set(slot(3), Some(&a), true);
+    let reading = map.reading();
+    let (done, finished) = std::sync::mpsc::channel();
+    let copier = map.clone();
+    let thread = std::thread::spawn(move || {
+        copier.copy(STRIDE, std::iter::once((slot(8), 2)), std::iter::once((slot(5), 2)));
+        done.send(()).unwrap();
+    });
+    let waited = finished.recv_timeout(std::time::Duration::from_secs(5));
+    drop(reading);
+    thread.join().unwrap();
+    assert!(waited.is_ok(), "a copy of untracked slots waited for a reader of the views");
+    // A copy over a tracked view still replaces it.
+    map.copy(STRIDE, std::iter::once((slot(3), 1)), std::iter::once((slot(6), 1)));
+    assert_eq!(gather(&map, &[slot(3)..slot(4)], &[]), (vec![], vec![]));
 }

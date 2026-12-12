@@ -1,5 +1,6 @@
 //! Identify XMem graphics reservations across page maps and address reuse.
 use super::{PAGE, POOL, shared_pages};
+pub(crate) mod graphics_heaps;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_NOACCESS};
 

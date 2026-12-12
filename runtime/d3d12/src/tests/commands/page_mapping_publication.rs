@@ -106,3 +106,22 @@ fn a_batch_asks_about_queued_remaps_without_waiting_for_the_mapping_state() {
     drop(state);
     assert!(!buffers.bindings_pending());
 }
+
+/// Run 392: every placed image the title made walked every texture mapping
+/// to drop those whose texture was gone, 11% of the submitting thread's time.
+/// Dead entries are dropped once as many were added as the state holds.
+#[test]
+fn dead_entries_are_dropped_once_as_many_were_added_as_there_are() {
+    let mut state = State::default();
+    for key in 0..1000 {
+        let mapping = TextureMapping { texture: std::sync::Weak::new(), reservation: 0, range: 0..1, reset: false };
+        state.textures.insert(key, mapping);
+    }
+    state.added = 999;
+    state.prune_dead();
+    assert_eq!(state.textures.len(), 1000, "fewer added than held: nothing is walked");
+    state.added += 1;
+    state.prune_dead();
+    assert!(state.textures.is_empty());
+    assert_eq!(state.added, 0);
+}

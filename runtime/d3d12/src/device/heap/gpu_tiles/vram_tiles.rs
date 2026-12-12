@@ -43,13 +43,16 @@ type Guard = unsafe extern "system" fn(u64, u64) -> i32;
 type Pending = unsafe extern "system" fn() -> u64;
 type Touched = unsafe extern "system" fn(*mut u64, u32) -> u32;
 type Demote = unsafe extern "system" fn(u64, HANDLE) -> i32;
-type Finish = unsafe extern "system" fn(u64);
+pub(crate) type Finish = unsafe extern "system" fn(u64);
 type Counts = unsafe extern "system" fn(*mut [u64; 6]);
 type KernelRead = unsafe extern "system" fn(u64, u64);
 type Claim = unsafe extern "system" fn(u64, u64) -> u32;
 type Protection = unsafe extern "system" fn(u64) -> u32;
 type Current = unsafe extern "system" fn(u64) -> i32;
 type Refresh = unsafe extern "system" fn(u64, i32) -> i32;
+type Home = unsafe extern "system" fn(u64, u64) -> i32;
+type Access = unsafe extern "system" fn(u64, u64, *mut u8, u64, i32) -> i32;
+type HomeCounts = unsafe extern "system" fn(*mut [u64; 4]);
 
 #[derive(Clone, Copy)]
 pub(crate) struct Exports {
@@ -64,6 +67,8 @@ pub(crate) struct Exports {
     protection: Protection,
     current: Current,
     refresh: Refresh,
+    /// XMem's homes in video memory (step 3e), where it has them.
+    pub(crate) home: Option<(Home, Access, HomeCounts)>,
 }
 
 fn exports() -> Option<Exports> {
@@ -96,6 +101,13 @@ fn exports() -> Option<Exports> {
                 )?),
                 current: core::mem::transmute::<Symbol, Current>(GetProcAddress(module, s!("TuxBoxVramCurrent"))?),
                 refresh: core::mem::transmute::<Symbol, Refresh>(GetProcAddress(module, s!("TuxBoxVramRefresh"))?),
+                home: (|| {
+                    Some((
+                        core::mem::transmute::<Symbol, Home>(GetProcAddress(module, s!("TuxBoxVramHome"))?),
+                        core::mem::transmute::<Symbol, Access>(GetProcAddress(module, s!("TuxBoxVramCopyAccess"))?),
+                        core::mem::transmute::<Symbol, HomeCounts>(GetProcAddress(module, s!("TuxBoxVramHomeCounts"))?),
+                    ))
+                })(),
             })
         }
     });
@@ -128,7 +140,20 @@ impl Exports {
         unsafe extern "system" fn refresh(_: u64, _: i32) -> i32 {
             0
         }
-        Self { guard, pending, touched, demote, finish, counts, kernel_read, claim, protection, current, refresh }
+        Self {
+            guard,
+            pending,
+            touched,
+            demote,
+            finish,
+            counts,
+            kernel_read,
+            claim,
+            protection,
+            current,
+            refresh,
+            home: None,
+        }
     }
 
     /// These stand-ins with `claim` for XMem's `TuxBoxVramClaim`.
@@ -142,6 +167,15 @@ pub(crate) fn enabled() -> bool {
     static ON: std::sync::LazyLock<bool> =
         std::sync::LazyLock::new(|| std::env::var("TUXBOX_VRAM_TILES").as_deref() == Ok("1"));
     (*ON || cfg!(test)) && exports().is_some()
+}
+
+/// Whether a copy becomes its page's home where XMem can make it one:
+/// `TUXBOX_VRAM_HOME=1` (step 3e). The CPU then uses the copy at the title's
+/// address, with no guard, and nothing here may use the copy's own mapping.
+fn homes() -> Option<Home> {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("TUXBOX_VRAM_HOME").as_deref() == Ok("1"));
+    exports()?.home.filter(|_| *ON || cfg!(test)).map(|(home, _, _)| home)
 }
 
 fn budget() -> u64 {
@@ -189,6 +223,7 @@ impl Slab {
         // SAFETY: the description and output are locals.
         unsafe { device.CreateHeap(&heap_desc, &mut heap)? };
         let heap = heap.ok_or(E_POINTER)?;
+        crate::device::charges::heap(&heap, crate::device::charges::Category::TileCopies);
         let buffer = placed_buffer(device, &heap, 0, SLAB_BYTES, D3D12_RESOURCE_FLAG_NONE)?;
         let mut mapped = core::ptr::null_mut();
         // SAFETY: the buffer is live and lies in a CPU-visible heap; `mapped` is a local.
@@ -231,7 +266,7 @@ pub(crate) struct Copy {
 }
 
 impl Copy {
-    /// The CPU's mapping of the copy.
+    /// The CPU's mapping of the copy in its heap.
     fn mapped(&self) -> usize {
         self.slab.mapped + usize::try_from(u64::from(self.slot) * TILE_BYTES).expect("64-bit usize")
     }
@@ -354,8 +389,13 @@ fn make_copy(
     };
     USED.fetch_add(TILE_BYTES, Ordering::AcqRel);
     let copy = Arc::new(Copy { slab, slot, host: GpuTile { slot: None, ..tile.clone() } });
-    // SAFETY: XMem's export, with the tile's host address and the copy's mapping.
-    if unsafe { (exports.guard)(tile.address, copy.mapped() as u64) } == 0 {
+    let made = match homes() {
+        // SAFETY: XMem's export, with the tile's host address and the copy's mapping.
+        Some(home) => unsafe { home(tile.address, copy.mapped() as u64) },
+        // SAFETY: as above.
+        None => unsafe { (exports.guard)(tile.address, copy.mapped() as u64) },
+    };
+    if made == 0 {
         return Ok(None);
     }
     Ok(Some(copy))
@@ -372,6 +412,7 @@ pub(crate) fn claim_guest(base: u64, bytes: u64) {
     let Some(exports) = exports() else { return };
     // SAFETY: XMem's export, with plain integers.
     let copied = unsafe { (exports.claim)(base, bytes) };
+    crate::diagnostics::watch("vram claim", base, bytes, || format!("copies ended {copied}"));
     COUNTS[3].fetch_add(u64::from(copied), Ordering::Relaxed);
 }
 
@@ -390,6 +431,18 @@ unsafe impl Send for Demotion {}
 impl Demotion {
     pub(crate) fn event(&self) -> HANDLE {
         self.event
+    }
+
+    /// The copies that end with no copy back, whose pages the CPU wrote:
+    /// XMem merges each into its page (`TuxBoxVramFinish`), with the export
+    /// that does it. `None` when every copy goes back on the GPU.
+    pub(crate) fn merges(&self) -> Option<(Finish, Vec<u64>)> {
+        let hosts: Vec<u64> =
+            self.copies.iter().filter(|(_, back)| !*back).map(|(copy, _)| copy.host.address).collect();
+        if hosts.is_empty() {
+            return None;
+        }
+        Some((exports()?.finish, hosts))
     }
 }
 
@@ -546,6 +599,12 @@ pub(crate) fn copies_back(native: &ID3D12Device, demotion: &Demotion) -> windows
     Ok(Some(CopiesBack { list, _allocator: allocator, _hosts: hosts }))
 }
 
+/// How many of the host `pages` have a video-memory copy.
+pub(crate) fn copied_among(pages: &HashSet<u64>) -> usize {
+    let registry = registry();
+    pages.iter().filter(|page| registry.active.contains_key(page)).count()
+}
+
 /// Logs the copies every five seconds, when the log is on.
 pub(crate) fn report() {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
@@ -578,6 +637,15 @@ pub(crate) fn report() {
         "video-memory tiles, XMem: guarded {}, refused {}, read touches {}, write touches {}, waits {}, releases {}",
         xmem[0], xmem[1], xmem[2], xmem[3], xmem[4], xmem[5]
     ));
+    if let Some((_, _, counts)) = exports().and_then(|exports| exports.home) {
+        let mut homes = [0u64; 4];
+        // SAFETY: the output has room for four values.
+        unsafe { counts(&mut homes) };
+        crate::diagnostics::log(&format!(
+            "video-memory homes: {} live; made {}, refused {}, left {}",
+            homes[0], homes[1], homes[2], homes[3]
+        ));
+    }
 }
 
 /// Before a `ReadProcessMemory` of title memory, which fails instead of
@@ -611,11 +679,45 @@ pub(crate) fn title_protection(address: u64, info: &mut windows::Win32::System::
     info.Protect = windows::Win32::System::Memory::PAGE_PROTECTION_FLAGS(old);
 }
 
+/// XMem's state bits for the page the title maps at `address`
+/// (`TuxBoxVramPageState`), for a report; `None` without the export.
+pub(crate) fn page_state(address: u64) -> Option<u32> {
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    type PageState = unsafe extern "system" fn(u64) -> u32;
+    // SAFETY: looks up an export of a module this process loaded; its signature is XMem's.
+    let state = unsafe {
+        let module = GetModuleHandleW(windows::core::w!("xmem.dll")).ok()?;
+        core::mem::transmute::<unsafe extern "system" fn() -> isize, PageState>(GetProcAddress(
+            module,
+            windows::core::s!("TuxBoxVramPageState"),
+        )?)
+    };
+    // SAFETY: XMem's export, with a plain integer.
+    Some(unsafe { state(address) })
+}
+
+/// Where a tile write went besides the host page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Wrote {
+    /// The page has no copy.
+    Nowhere,
+    /// Into the page's copy in its heap; the host page needs the bytes too.
+    Copy,
+    /// Into the copy at the title's address, the page's home: the host page,
+    /// out of date until the page leaves its home, does not.
+    Home,
+}
+
 /// A tile's bytes, read from its page's copy while it holds them: until the
 /// CPU writes the page, after which the page itself does.
 pub(crate) fn read(tile: &GpuTile, offset: u64, out: &mut [u8]) -> bool {
     let Some(copy) = tile.slot.as_ref().and_then(|slot| slot.copy()) else { return false };
     let Some(exports) = exports() else { return false };
+    if let Some((_, access, _)) = exports.home {
+        // SAFETY: XMem's export reads `out.len()` bytes of the copy into `out` under its lock,
+        // wherever the copy is; the caller checked the range is within the tile.
+        return unsafe { access(copy.host.host_address(), offset, out.as_mut_ptr(), out.len() as u64, 0) } != 0;
+    }
     // SAFETY: XMem's export, with a plain integer.
     if unsafe { (exports.current)(copy.host.host_address()) } == 0 {
         return false;
@@ -632,17 +734,28 @@ pub(crate) fn read(tile: &GpuTile, offset: u64, out: &mut [u8]) -> bool {
 }
 
 /// Writes into a tile's page's copy too, while it has one.
-pub(crate) fn write(tile: &GpuTile, offset: u64, bytes: &[u8]) {
-    if let Some(copy) = tile.slot.as_ref().and_then(|slot| slot.copy()) {
-        // SAFETY: `offset + bytes.len()` is within the tile (checked by the caller), and the copy is mapped.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                bytes.as_ptr(),
-                (copy.mapped() + usize::try_from(offset).expect("64-bit usize")) as *mut u8,
-                bytes.len(),
-            );
-        }
+pub(crate) fn write(tile: &GpuTile, offset: u64, bytes: &[u8]) -> Wrote {
+    let Some(copy) = tile.slot.as_ref().and_then(|slot| slot.copy()) else { return Wrote::Nowhere };
+    if let Some((_, access, _)) = exports().and_then(|exports| exports.home) {
+        // SAFETY: XMem's export copies `bytes.len()` bytes out of `bytes` into the copy under its lock,
+        // wherever the copy is; the caller checked the range is within the tile.
+        let wrote =
+            unsafe { access(copy.host.host_address(), offset, bytes.as_ptr().cast_mut(), bytes.len() as u64, 1) };
+        return match wrote {
+            2 => Wrote::Home,
+            1 => Wrote::Copy,
+            _ => Wrote::Nowhere,
+        };
     }
+    // SAFETY: `offset + bytes.len()` is within the tile (checked by the caller), and the copy is mapped.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            bytes.as_ptr(),
+            (copy.mapped() + usize::try_from(offset).expect("64-bit usize")) as *mut u8,
+            bytes.len(),
+        );
+    }
+    Wrote::Copy
 }
 
 #[cfg(test)]

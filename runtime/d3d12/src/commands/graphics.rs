@@ -58,6 +58,7 @@ pub(super) unsafe extern "system" fn pipeline(list: &List, guest: *mut c_void) {
             state.bindings.null_usage = data.null_usage.clone();
             state.bindings.trace_name = data.trace_name.clone();
             state.bindings.skip_draws = data.skip_draws;
+            state.bindings.writes_no_memory = data.writes_no_memory;
             state.bindings.pipeline = Some((native, data).into());
             state.bindings.draw_trace = data.draw_trace.clone();
             // SAFETY: the list's native list is open, and `native` is a live pipeline state.

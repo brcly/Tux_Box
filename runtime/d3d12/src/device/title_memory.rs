@@ -24,6 +24,10 @@ impl GuestMemory {
         // SAFETY: the title imports xmem, so it is loaded, and it exports `XMemAlloc` and `XMemFree` with
         // these signatures; the names are NUL-terminated literals.
         unsafe {
+            #[cfg(test)]
+            if GetModuleHandleW(w!("xmem.dll")).is_err() {
+                return Self::without_xmem(bytes, attributes);
+            }
             let module = GetModuleHandleW(w!("xmem.dll"))?;
             let alloc: Alloc = core::mem::transmute(GetProcAddress(module, s!("XMemAlloc")).ok_or(E_NOTIMPL)?);
             let free: Free = core::mem::transmute(GetProcAddress(module, s!("XMemFree")).ok_or(E_NOTIMPL)?);
@@ -33,5 +37,25 @@ impl GuestMemory {
             }
             Ok(Self { address, free, attributes })
         }
+    }
+
+    /// Unit tests have no title to load XMem, and loading it in their process
+    /// would change what every later test finds there: committed memory of
+    /// the process stands in.
+    #[cfg(test)]
+    fn without_xmem(bytes: usize, attributes: u64) -> Result<Self> {
+        use windows::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        unsafe extern "system" fn free(address: *mut c_void, _: u64) {
+            // SAFETY: `address` is the start of a `VirtualAlloc` reservation, released once.
+            let _ = unsafe { VirtualFree(address, 0, MEM_RELEASE) };
+        }
+        // SAFETY: the call takes values only.
+        let address = unsafe { VirtualAlloc(None, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.addr();
+        if address == 0 {
+            return Err(E_OUTOFMEMORY.into());
+        }
+        Ok(Self { address, free, attributes })
     }
 }
