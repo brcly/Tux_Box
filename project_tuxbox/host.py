@@ -35,8 +35,10 @@ OFFLINE_EXECUTABLES = ("game_scarlett_master.exe",)
 NVIDIA_CACHE_BYTES = 4 << 30
 
 # A launch starts a new cache file once the current one holds this much, which
-# leaves one launch 3 GiB before the file's 32-bit index is full.
-NVIDIA_CACHE_ROTATE_BYTES = 1 << 30
+# leaves one launch 1.5 GiB before the file's 32-bit index is full. One
+# ProjectScarlett prep from empty writes 1.39 GB, and a new file compiles every
+# pipeline again, so a file is kept well past one prep.
+NVIDIA_CACHE_ROTATE_BYTES = 5 << 29
 NVIDIA_CACHE_FILE = re.compile(r"tuxbox([0-9]+)[0-9]")
 
 # Room for the driver's compiled shaders on Mesa (RADV, ANV, NVK). One
@@ -337,14 +339,18 @@ def report_unindexed_nvidia_cache(cache, report):
 
 
 def rotate_nvidia_shader_cache(env, cache):
-    """Write this launch's pipelines to a file with room left, and read the others.
+    """Write this launch's pipelines to a file with room left, and read no other.
 
     The driver's index addresses a cache file with 32-bit offsets, so a file
     stops taking new pipelines at 4 GiB and every later launch compiles them
-    again. Each launch writes to a numbered file of TuxBox's own, starts the
-    next once that one holds NVIDIA_CACHE_ROTATE_BYTES, and has the driver read
-    every other file. Nothing is moved or deleted. Returns the name written and
-    how many files are only read, or None when the environment names its own.
+    again. Each launch writes to a numbered file of TuxBox's own and starts the
+    next once that one holds NVIDIA_CACHE_ROTATE_BYTES. No other file is named
+    read-only: the driver then compresses what it writes with the read file's
+    dictionary and stores none of its own, so the written file's pipelines are
+    lost once the other file goes, and their keys stop them being stored again
+    (runs 559-560: 1,338 of prep's entries). Nothing is moved or deleted.
+    Returns the name written and how many other files are left unread, or None
+    when the environment names its own.
     """
     if env.get("__GL_SHADER_DISK_CACHE_APP_NAME") or env.get("__GL_SHADER_DISK_CACHE_READ_ONLY_APP_NAME"):
         return None
@@ -356,8 +362,8 @@ def rotate_nvidia_shader_cache(env, cache):
                 sizes[blob.stem] = max(size, sizes.get(blob.stem, 0))
     except OSError:
         return None
-    # The driver appends one digit to the name it is given, and can keep
-    # several such files: a ProjectScarlett launch filled the one ending in 2.
+    # The driver appends a slot digit to the name it is given: each process
+    # with a Vulkan device locks the first free slot (see keep_nvidia_cache_slot).
     largest = {}
     for name, size in sizes.items():
         if match := NVIDIA_CACHE_FILE.fullmatch(name):
@@ -365,12 +371,21 @@ def rotate_nvidia_shader_cache(env, cache):
     number = max(largest, default=1)
     if largest.get(number, 0) >= NVIDIA_CACHE_ROTATE_BYTES:
         number += 1
-    older = sorted(name for name in sizes
-                   if not ((match := NVIDIA_CACHE_FILE.fullmatch(name)) and int(match[1]) == number))
+    unread = sum(1 for name in sizes
+                 if not ((match := NVIDIA_CACHE_FILE.fullmatch(name)) and int(match[1]) == number))
     env["__GL_SHADER_DISK_CACHE_APP_NAME"] = f"tuxbox{number}"
-    if older:
-        env["__GL_SHADER_DISK_CACHE_READ_ONLY_APP_NAME"] = ";".join(older)
-    return f"tuxbox{number}", len(older)
+    return f"tuxbox{number}", unread
+
+
+def _rotation_note(rotated):
+    """What a launch writes and leaves unread, for the cache report."""
+    name, unread = rotated
+    note = f"writing {name}"
+    if unread:
+        note += (f"; {unread} other file{'s' if unread != 1 else ''} "
+                 f"{'are' if unread != 1 else 'is'} not read, so {'their' if unread != 1 else 'its'} "
+                 "pipelines compile again")
+    return note
 
 
 def keep_nvidia_shader_cache(env):
@@ -495,8 +510,7 @@ def configure_nvidia_shader_cache(env, report=None):
         rotated = rotate_nvidia_shader_cache(env, explicit)
         if report:
             if rotated:
-                report(f"NVIDIA shader cache: {explicit} (path set by the environment; "
-                       f"writing {rotated[0]}, also reading {rotated[1]} earlier files)")
+                report(f"NVIDIA shader cache: {explicit} (path set by the environment; {_rotation_note(rotated)})")
             else:
                 report(f"NVIDIA shader cache: {explicit} (path set by the environment)")
                 report_unindexed_nvidia_cache(explicit, report)
@@ -521,7 +535,7 @@ def configure_nvidia_shader_cache(env, report=None):
     rotated = rotate_nvidia_shader_cache(env, cache)
     if report:
         if rotated:
-            report(f"NVIDIA shader cache: {cache} (writing {rotated[0]}, also reading {rotated[1]} earlier files)")
+            report(f"NVIDIA shader cache: {cache} ({_rotation_note(rotated)})")
         else:
             report(f"NVIDIA shader cache: {cache}")
             report_unindexed_nvidia_cache(cache, report)
@@ -560,6 +574,20 @@ def configure_mesa_shader_cache(env, report=None):
     env.setdefault("MESA_SHADER_CACHE_MAX_SIZE", MESA_CACHE_SIZE)
     if report:
         report(f"Mesa shader cache: {cache}")
+
+
+def keep_nvidia_cache_slot(env):
+    """Let the title take the same NVIDIA cache file on every launch.
+
+    The driver appends a slot digit to the cache's app name, and each process
+    that opens a Vulkan device locks the first free slot and reads only that
+    file. Under Proton, explorer.exe starts first and takes slot 0, then
+    xalia.exe (an accessibility helper) and the title race for slots 1 and 2.
+    Run 560's title missed the pipelines prep had stored, because each had
+    landed in a different slot. Without xalia the title always takes slot 1.
+    A setting the user chose is kept.
+    """
+    env.setdefault("PROTON_USE_XALIA", "0")
 
 
 def configure_kernel_stack(env):
@@ -632,6 +660,7 @@ class Host:
             tool = "umu-run"
             self.env.update(PROTONPATH=str(installation), GAMEID=f"umu-{PROTON_APP_ID}")
             configure_kernel_stack(self.env)
+            keep_nvidia_cache_slot(self.env)
             version = installation / "version"
             self.version = version.read_text().strip() if version.is_file() else installation.name
             prefix_name = installation.name

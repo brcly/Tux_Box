@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from project_tuxbox.console_cbv import configure_console_cbv, console_cbv_layer
-from project_tuxbox.host import PINNED_PROTON, SHADER_CACHE, Host, claim_package_drive, configure_mesa_shader_cache, configure_nvidia_shader_cache, configure_pipeline_cache, limit_malloc_growth, path_is_tmpfs, proton_installation, report_unindexed_nvidia_cache, requires_offline, seed_shader_cache, warn_scarlett_dxc, wrap_wine_server_dir
+from project_tuxbox.host import NVIDIA_CACHE_ROTATE_BYTES, PINNED_PROTON, SHADER_CACHE, Host, claim_package_drive, configure_mesa_shader_cache, configure_nvidia_shader_cache, configure_pipeline_cache, limit_malloc_growth, path_is_tmpfs, proton_installation, report_unindexed_nvidia_cache, requires_offline, seed_shader_cache, warn_scarlett_dxc, wrap_wine_server_dir
 
 
 class ScarlettWindowsDxc(unittest.TestCase):
@@ -524,6 +524,20 @@ class KernelStack(unittest.TestCase):
         self.assertNotIn("WINE_KERNEL_STACK_SIZE", self.host("wine", {}).env)
 
 
+class NvidiaCacheSlot(unittest.TestCase):
+    """The title must take the same NVIDIA cache file on every launch."""
+
+    host = KernelStack.host
+
+    def test_proton_starts_no_xalia_to_race_the_title_for_a_cache_file(self):
+        # Run 560: xalia.exe and the title each locked a numbered cache file,
+        # first come first served, so prep's pipelines sat in the other one.
+        self.assertEqual(self.host("proton", {}).env["PROTON_USE_XALIA"], "0")
+
+    def test_a_xalia_setting_the_user_chose_is_kept(self):
+        self.assertEqual(self.host("proton", {"PROTON_USE_XALIA": "1"}).env["PROTON_USE_XALIA"], "1")
+
+
 class MallocLimits(unittest.TestCase):
     def test_limits_are_added_and_a_user_value_is_kept(self):
         env = {"MALLOC_ARENA_MAX": "2"}
@@ -610,7 +624,7 @@ class NvidiaShaderCache(unittest.TestCase):
         self.assertEqual(sized["__GL_SHADER_DISK_CACHE_SKIP_CLEANUP"], "1")
         self.assertEqual(sized["__GL_SHADER_DISK_CACHE_APP_NAME"], "tuxbox1")
         self.assertEqual(reports, ["NVIDIA shader cache: /games/nv (path set by the environment; "
-                                   "writing tuxbox1, also reading 0 earlier files)"])
+                                   "writing tuxbox1)"])
         disabled = {"WINEPREFIX": "/unused", "__GL_SHADER_DISK_CACHE": "0"}
         configure_nvidia_shader_cache(disabled)
         self.assertEqual(list(disabled), ["WINEPREFIX", "__GL_SHADER_DISK_CACHE"])
@@ -666,7 +680,7 @@ class NvidiaShaderCache(unittest.TestCase):
             configure_nvidia_shader_cache({"__GL_SHADER_DISK_CACHE_PATH": str(cache), **own}, explicit.append)
             self.assertEqual(explicit[1:], reports[1:])
 
-    def test_a_launch_writes_a_file_with_room_and_reads_the_rest(self):
+    def test_a_launch_writes_a_file_with_room_and_reads_no_other(self):
         with tempfile.TemporaryDirectory() as tmp:
             prefix = Path(tmp) / "prefix"
             cache = prefix / "shadercache"
@@ -678,19 +692,18 @@ class NvidiaShaderCache(unittest.TestCase):
                         env.get("__GL_SHADER_DISK_CACHE_READ_ONLY_APP_NAME"))
 
             self.assertEqual(launch(), ("tuxbox1", None))
-            # The driver's own file, past its index, is still read. A bare header is not.
             self.driver_cache(cache, "92f74448a56b9fe8", [], 5 << 30)
             self.driver_cache(cache, "92f74448a56b9fe6", [], 32)
-            self.driver_cache(cache, "tuxbox10", [], (1 << 30) - 1)
-            self.assertEqual(launch(), ("tuxbox1", "92f74448a56b9fe8"))
-            self.driver_cache(cache, "tuxbox12", [], 1 << 30)
-            self.assertEqual(launch(), ("tuxbox2", "92f74448a56b9fe8;tuxbox10;tuxbox12"))
+            # One ProjectScarlett prep from empty wrote 1.39 GB to one file.
+            self.driver_cache(cache, "tuxbox10", [], 1393662792)
+            self.assertEqual(launch(), ("tuxbox1", None))
+            self.driver_cache(cache, "tuxbox12", [], NVIDIA_CACHE_ROTATE_BYTES)
+            # Run 560: a file read beside the one written lent it a
+            # compression dictionary, so nothing else is ever read.
+            self.assertEqual(launch(), ("tuxbox2", None))
             for number in range(2, 11):
-                self.driver_cache(cache, f"tuxbox{number}0", [], 1 << 30 if number < 10 else 64)
-            name, read = launch()
-            self.assertEqual(name, "tuxbox10")
-            self.assertEqual(len(read.split(";")), 11)
-            self.assertNotIn("tuxbox100", read.split(";"))
+                self.driver_cache(cache, f"tuxbox{number}0", [], NVIDIA_CACHE_ROTATE_BYTES if number < 10 else 64)
+            self.assertEqual(launch(), ("tuxbox10", None))
             self.assertEqual(launch(__GL_SHADER_DISK_CACHE_APP_NAME="mine"), ("mine", None))
             self.assertEqual(launch(__GL_SHADER_DISK_CACHE_READ_ONLY_APP_NAME="theirs"), (None, "theirs"))
 
@@ -700,17 +713,15 @@ class NvidiaShaderCache(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cache = Path(tmp) / "nv"
             self.driver_cache(cache, "92f74448a56b9fe8", [], 5 << 30)
-            self.driver_cache(cache, "tuxbox12", [], 1 << 30)
+            self.driver_cache(cache, "tuxbox12", [], NVIDIA_CACHE_ROTATE_BYTES)
             env = {"__GL_SHADER_DISK_CACHE_PATH": str(cache)}
             reports = []
             configure_nvidia_shader_cache(env, reports.append)
             self.assertEqual(env["__GL_SHADER_DISK_CACHE_APP_NAME"], "tuxbox2")
-            self.assertEqual(env["__GL_SHADER_DISK_CACHE_READ_ONLY_APP_NAME"], "92f74448a56b9fe8;tuxbox12")
+            self.assertNotIn("__GL_SHADER_DISK_CACHE_READ_ONLY_APP_NAME", env)
             self.assertEqual(reports, [f"NVIDIA shader cache: {cache} (path set by the environment; "
-                                       "writing tuxbox2, also reading 2 earlier files)"])
-            own = {"__GL_SHADER_DISK_CACHE_PATH": str(cache), "__GL_SHADER_DISK_CACHE_APP_NAME": "mine"}
-            configure_nvidia_shader_cache(own)
-            self.assertNotIn("__GL_SHADER_DISK_CACHE_READ_ONLY_APP_NAME", own)
+                                       "writing tuxbox2; 2 other files are not read, so their pipelines "
+                                       "compile again)"])
 
     def test_a_cache_at_the_index_limit_is_reported(self):
         with tempfile.TemporaryDirectory() as tmp:
