@@ -244,6 +244,7 @@ impl SwapChain {
                 u64::try_from(waiting.elapsed().as_nanos()).unwrap_or(u64::MAX),
             );
             let buffer = self.chain.GetBuffer(index)?;
+            crate::progress::note_activity();
             if let Some(monitor) = &mut self.monitor {
                 monitor.frame();
             }

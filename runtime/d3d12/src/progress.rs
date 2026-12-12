@@ -8,7 +8,7 @@
 //! includes any translation wait and the driver's own compile.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
@@ -302,6 +302,51 @@ pub(crate) fn snapshot() -> Snapshot {
         longest,
         idle_ms: (last != 0).then(|| now_ms().saturating_sub(last - 1)),
     }
+}
+
+/// How long nothing may change before a busy stretch of translating and
+/// compiling counts as over. Compiles during loading come seconds apart.
+pub(crate) const SETTLE_MS: u64 = 5_000;
+static SETTLED: AtomicBool = AtomicBool::new(true);
+static BUSY_SINCE: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the settled state changes: `Some(false)` when work starts after a
+/// settled stretch, `Some(true)` once busy work has been quiet for `SETTLE_MS`.
+fn activity_change(settled: bool, snapshot: &Snapshot) -> Option<bool> {
+    if settled {
+        snapshot.working().then_some(false)
+    } else {
+        (!snapshot.working() && snapshot.idle_ms.is_some_and(|ms| ms >= SETTLE_MS)).then_some(true)
+    }
+}
+
+fn activity_line(settled: bool, snapshot: &Snapshot, busy_ms: u64) -> String {
+    if !settled {
+        return "pipeline compiles busy".to_owned();
+    }
+    format!(
+        "pipeline compiles settled after {:.1} s busy: built {}, failed {}, stand-ins {}",
+        busy_ms as f64 / 1000.0,
+        snapshot.built,
+        snapshot.failed,
+        snapshot.stand_ins
+    )
+}
+
+/// Log when translating and compiling start and when they settle, so a run
+/// can wait for loading's compiles before driving the title. Call once a frame.
+pub(crate) fn note_activity() {
+    let snapshot = snapshot();
+    let settled = SETTLED.load(Relaxed);
+    let Some(now) = activity_change(settled, &snapshot) else { return };
+    SETTLED.store(now, Relaxed);
+    let busy_ms = if now {
+        now_ms().saturating_sub(BUSY_SINCE.load(Relaxed))
+    } else {
+        BUSY_SINCE.store(now_ms(), Relaxed);
+        0
+    };
+    crate::diagnostics::log(&activity_line(now, &snapshot, busy_ms));
 }
 
 /// `TUXBOX_PROGRESS_OVERLAY`: unset or `auto` shows the panel while shaders are

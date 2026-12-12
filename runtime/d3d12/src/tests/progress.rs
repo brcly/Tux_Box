@@ -190,3 +190,27 @@ fn a_label_gives_its_program_hash() {
     assert_eq!(program_hash("CS 158f5f4c request=0123"), Some(0x158f_5f4c));
     assert_eq!(program_hash("CS null"), None);
 }
+
+#[test]
+fn compile_activity_is_noted_once_when_it_starts_and_once_it_settles() {
+    let compiling = Snapshot { compiling: 1, ..idle_for(0) };
+    // Work starting after a quiet stretch is noted once.
+    assert_eq!(activity_change(true, &compiling), Some(false));
+    assert_eq!(activity_change(false, &compiling), None);
+    // Idle, but not for long enough: a short gap between compiles is not the end.
+    assert_eq!(activity_change(false, &idle_for(SETTLE_MS - 1)), None);
+    assert_eq!(activity_change(false, &idle_for(SETTLE_MS)), Some(true));
+    assert_eq!(activity_change(true, &idle_for(SETTLE_MS * 4)), None);
+    // A run with no activity yet has nothing to settle.
+    assert_eq!(activity_change(true, &Snapshot::default()), None);
+}
+
+#[test]
+fn a_settled_line_names_what_was_built() {
+    let snapshot = Snapshot { built: 52_765, failed: 2, stand_ins: 3, ..idle_for(SETTLE_MS) };
+    assert_eq!(
+        activity_line(true, &snapshot, 81_240),
+        "pipeline compiles settled after 81.2 s busy: built 52765, failed 2, stand-ins 3"
+    );
+    assert_eq!(activity_line(false, &snapshot, 0), "pipeline compiles busy");
+}
