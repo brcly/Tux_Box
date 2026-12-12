@@ -285,6 +285,60 @@ fn view_window(address: u64, end: u64, same: impl Fn(u64, u64) -> bool) -> Optio
     [reach, fits].into_iter().find(|&window_end| same(start, window_end)).map(|window_end| (start, window_end))
 }
 
+/// Exact view buffers made lately, kept alive past their descriptors so that
+/// `covering_buffer` finds them for the next view of the same bytes.
+/// ProjectScarlett writes the same small writable views again every frame
+/// (run 568: 55 addresses, 96–576 bytes, 2,200–2,350 buffers per 10 s, each
+/// made again under 1 s after the last). A descriptor alone held each buffer,
+/// so the write dropped it, and the next view made a new sparse buffer whose
+/// tile binding held the CPU signals queued behind it (2.6–3.5 s per 10 s,
+/// run 567).
+const RECENT_VIEWS: usize = 256;
+
+/// The newest buffers by device and address, each with the reservation and
+/// byte count it was made for.
+pub(super) struct Recent<T> {
+    kept: std::collections::HashMap<(usize, u64), (u64, u64, Arc<T>)>,
+    order: std::collections::VecDeque<(usize, u64)>,
+    limit: usize,
+}
+
+impl<T> Recent<T> {
+    pub(super) fn new(limit: usize) -> Self {
+        Self { kept: Default::default(), order: Default::default(), limit }
+    }
+
+    /// Keeps `buffer` in place of any older one for `key`, and lets the
+    /// oldest go past the limit.
+    pub(super) fn keep(&mut self, key: (usize, u64), reservation: u64, bytes: u64, buffer: Arc<T>) {
+        if self.kept.insert(key, (reservation, bytes, buffer)).is_some() {
+            self.order.retain(|kept| *kept != key);
+        }
+        self.order.push_back(key);
+        while self.order.len() > self.limit {
+            if let Some(oldest) = self.order.pop_front() {
+                self.kept.remove(&oldest);
+            }
+        }
+    }
+
+    /// Lets go of every buffer whose bytes `current(address, bytes)` no
+    /// longer puts in the reservation it was made for.
+    pub(super) fn forget_moved(&mut self, current: impl Fn(u64, u64) -> u64) {
+        self.kept.retain(|&(_, address), (reservation, bytes, _)| current(address, *bytes) == *reservation);
+        let kept = &self.kept;
+        self.order.retain(|key| kept.contains_key(key));
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.kept.len()
+    }
+}
+
+static RECENT: std::sync::LazyLock<std::sync::Mutex<Recent<super::super::views::TextureAddress>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(Recent::new(RECENT_VIEWS)));
+
 pub(crate) fn gpu_buffer_for_view(
     device: &Device,
     address: u64,
@@ -304,8 +358,19 @@ pub(crate) fn gpu_buffer_for_view(
         ..Default::default()
     };
     let exact = || {
-        sparse_address(device, address, &desc(bytes), D3D12_RESOURCE_STATE_COMMON, true)
-            .map(|found| found.map(|(_, buffer)| buffer))
+        let made = sparse_address(device, address, &desc(bytes), D3D12_RESOURCE_STATE_COMMON, true)
+            .map(|found| found.map(|(_, buffer)| buffer));
+        if let Ok(Some(buffer)) = &made {
+            let mut recent = RECENT.lock().unwrap_or_else(|error| error.into_inner());
+            recent.forget_moved(gpu_reservation);
+            recent.keep(
+                (device.native.as_raw().addr(), address),
+                gpu_reservation(address, bytes),
+                bytes,
+                buffer.clone(),
+            );
+        }
+        made
     };
     let end = address.checked_add(bytes).ok_or(E_INVALIDARG)?;
     let reservation = gpu_reservation(address, bytes);

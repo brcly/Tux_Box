@@ -693,6 +693,11 @@ impl Drop for Publication {
 }
 
 impl BufferMapping {
+    /// The GPU reservation the buffer follows.
+    pub(crate) fn reservation(&self) -> u64 {
+        self.reservation
+    }
+
     /// The host page under each 64 KiB page `offsets` touch, through the last
     /// published tiles: what the GPU reads there. `None` is a null tile.
     pub(crate) fn page_hosts(&self, offsets: Range<u64>) -> Result<Vec<Option<u64>>> {

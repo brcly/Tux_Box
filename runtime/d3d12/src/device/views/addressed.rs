@@ -24,6 +24,15 @@ fn covering_buffer(
         if entry.is_stale() {
             return false;
         }
+        // A buffer over a reservation outlives its view (`gpu_tiles::Recent`);
+        // the reservation may have gone and another taken its addresses.
+        if entry
+            .gpu_mapping
+            .as_ref()
+            .is_some_and(|mapping| super::super::gpu_reservation(address, bytes) != mapping.reservation())
+        {
+            return false;
+        }
         // SAFETY: the resource is live; the call only reads its description.
         let host = unsafe { entry.native.GetDesc() };
         host.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
