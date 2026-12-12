@@ -15,11 +15,20 @@ use std::ops::Range;
 /// Windows are this large and aligned to it, unless a texture needs more.
 pub(super) const WINDOW: u64 = 4 << 20;
 
-/// Whether textures share window page buffers (`TUXBOX_TEXTURE_WINDOWS=1`).
+/// Whether textures share window page buffers. They do unless
+/// `TUXBOX_TEXTURE_WINDOWS=0`.
 pub(crate) fn enabled() -> bool {
     static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var("TUXBOX_TEXTURE_WINDOWS").as_deref() == Ok("1"));
+        std::sync::LazyLock::new(|| on(std::env::var("TUXBOX_TEXTURE_WINDOWS").ok().as_deref()));
     *ON
+}
+
+/// Windows were parked off while runs with them on ended in Xid 13. That
+/// fault was reads of destroyed placed images, which the recycle pool ended;
+/// ProjectScarlett runs 566–569 had windows on and no fault, and fewer frames
+/// over 2 s (6–7 against 13 in run 565).
+fn on(setting: Option<&str>) -> bool {
+    setting != Some("0")
 }
 
 /// Where a texture over `pages` finds its page buffer.

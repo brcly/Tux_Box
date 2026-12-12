@@ -43,3 +43,10 @@ fn pages_at_the_edge_of_a_reservation_get_a_buffer_of_their_own() {
     let early = BASE + 62 * MIB..BASE + 62 * MIB + 0x1_0000;
     assert_eq!(choose(&live, 7, &early, edge), Choice::New(early));
 }
+
+#[test]
+fn textures_share_windows_unless_turned_off() {
+    assert!(super::on(None));
+    assert!(super::on(Some("1")));
+    assert!(!super::on(Some("0")));
+}
