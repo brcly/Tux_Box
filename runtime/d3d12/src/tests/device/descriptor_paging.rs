@@ -664,6 +664,73 @@ fn index_map_follows_records_the_title_copies_with_ordinary_stores() {
 }
 
 #[test]
+fn index_map_reads_again_only_the_chunks_a_write_reached() {
+    use index_map::{CHUNK_RECORDS, ChunkWatch, Refresh};
+    use std::sync::atomic::AtomicBool;
+    struct Fake(Arc<AtomicBool>);
+    impl ChunkWatch for Fake {
+        fn take(&self) -> bool {
+            self.0.swap(false, Ordering::AcqRel)
+        }
+    }
+    let count = 2 * CHUNK_RECORDS;
+    let mut backing = vec![0u8; count * INLINE_BYTES];
+    let base = backing.as_mut_ptr() as usize;
+    let at = |index: usize| base + index * INLINE_BYTES;
+    let registry = Arc::new(Registry::default());
+    {
+        let arena = Arc::new(Arena {
+            base_address: base,
+            native: None,
+            registry: registry.clone(),
+            stride: 32,
+            count: count as u32,
+            limit: count as u32,
+            inline: true,
+            authored: authored::Authored::default(),
+            tables: RwLock::new(Tables::default()),
+            strides: Mutex::default(),
+            in_flight: Mutex::default(),
+            pins: Mutex::default(),
+        });
+        {
+            let mut entries = registry.arenas.write().unwrap();
+            entries.insert(base, Arc::downgrade(&arena));
+            registry.count.store(entries.len(), Ordering::Release);
+        }
+        let (first, second) = (1, CHUNK_RECORDS + 1);
+        for index in [first, 3, second] {
+            arena.author(at(index), 1);
+            arena.publish(at(index), 1);
+        }
+        {
+            let mut tables = arena.tables.write().unwrap();
+            let mut retired = RetiredViews::default();
+            index_map::activate_for_test(&arena, &mut tables, &mut retired).unwrap();
+        }
+        // The first chunk is watched; XMem cannot watch the second.
+        let written = Arc::new(AtomicBool::new(false));
+        let watch = written.clone();
+        index_map::watch_chunks_for_test(&arena, move |address, _| {
+            (address == base as u64).then(|| Box::new(Fake(watch.clone())) as Box<dyn ChunkWatch>)
+        });
+        // The first refresh after watching reads every chunk.
+        assert_eq!(arena.refresh_index_map(), Refresh::default());
+        // A copy the watch did not see is not read: nothing wrote the chunk.
+        unsafe { core::ptr::copy_nonoverlapping(at(3) as *const u8, at(first) as *mut u8, INLINE_BYTES) };
+        assert_eq!(arena.refresh_index_map(), Refresh::default());
+        // Once the watch says written, the chunk is read again, once.
+        written.store(true, Ordering::Release);
+        assert_eq!(arena.refresh_index_map(), Refresh { copies: 1, ..Refresh::default() });
+        assert_eq!(arena.refresh_index_map(), Refresh::default());
+        // A chunk without a watch is read every time.
+        unsafe { core::ptr::copy_nonoverlapping(at(3) as *const u8, at(second) as *mut u8, INLINE_BYTES) };
+        assert_eq!(arena.refresh_index_map(), Refresh { copies: 1, ..Refresh::default() });
+    }
+    drop(backing);
+}
+
+#[test]
 fn an_index_nobody_wrote_does_not_read_a_tables_view() {
     let arena = test_arena(32, 16);
     let mut leases = DescriptorLeases::default();

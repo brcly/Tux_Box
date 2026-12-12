@@ -68,8 +68,70 @@ impl Drop for Upload {
     }
 }
 
+/// Records in one watched chunk of the heap: 64 KiB of them.
+pub(super) const CHUNK_RECORDS: usize = (64 << 10) / INLINE_BYTES;
+
+/// Whether a write may have reached one chunk of the heap's records since a
+/// refresh last read it. `take` answers and arms the watch again in one step,
+/// before the records are read, so a write during the read is seen next time.
+pub(crate) trait ChunkWatch: Send + Sync {
+    fn take(&self) -> bool;
+}
+
+impl ChunkWatch for crate::device::placement::BytesWatch {
+    fn take(&self) -> bool {
+        crate::device::placement::BytesWatch::take(self)
+    }
+}
+
+type MakeWatch = Box<dyn Fn(u64, u64) -> Option<Box<dyn ChunkWatch>> + Send + Sync>;
+
+/// A watch per chunk of the heap's records, made at the first refresh. A
+/// chunk XMem cannot watch has none and is read every time.
+struct Watches {
+    make: MakeWatch,
+    chunks: Option<Vec<Option<Box<dyn ChunkWatch>>>>,
+}
+
+impl Default for Watches {
+    fn default() -> Self {
+        let make: MakeWatch = Box::new(|address, bytes| {
+            crate::device::placement::BytesWatch::new(address, bytes)
+                .map(|watch| Box::new(watch) as Box<dyn ChunkWatch>)
+        });
+        Self { make, chunks: None }
+    }
+}
+
+impl Watches {
+    /// Which chunks of `count` records at `base` a refresh reads: those a
+    /// write may have reached, every one the first time, and every chunk
+    /// without a watch. Their watches are armed again first.
+    fn written(&mut self, base: usize, count: usize) -> Vec<bool> {
+        let chunks = count.div_ceil(CHUNK_RECORDS);
+        let Some(watches) = &self.chunks else {
+            let made = (0..chunks)
+                .map(|chunk| {
+                    let first = chunk * CHUNK_RECORDS;
+                    let records = CHUNK_RECORDS.min(count - first);
+                    let watch = (self.make)((base + first * INLINE_BYTES) as u64, (records * INLINE_BYTES) as u64);
+                    watch.inspect(|watch| {
+                        watch.take();
+                    })
+                })
+                .collect();
+            self.chunks = Some(made);
+            return vec![true; chunks];
+        };
+        watches.iter().map(|watch| watch.as_ref().is_none_or(|watch| watch.take())).collect()
+    }
+}
+
 struct Resident {
     upload: Upload,
+    // Which chunks of the heap's records the title may have written since a
+    // refresh last read them.
+    watches: Watches,
     slots: Vec<u32>,
     // The index each slot was last given to, `u32::MAX` for none.
     owners: Vec<u32>,
@@ -170,9 +232,14 @@ impl Arena {
                 return refresh;
             };
             let base = self.base();
+            // Only the bytes at an index decide whether its slot is current,
+            // so a chunk no write reached since the last read still is
+            // (`Watches`). Its watch is armed again before the read.
+            let written = resident.watches.written(base, self.count as usize);
             let changed: Vec<(u32, InlineDescriptor)> = resident
                 .mapped
                 .iter()
+                .filter(|&&i| written[i as usize / CHUNK_RECORDS])
                 .filter_map(|&i| {
                     let address = base + i as usize * INLINE_BYTES;
                     let record = self.inline_record(address);
@@ -230,7 +297,15 @@ impl Resident {
         let mut copied = Vec::new();
         copied.try_reserve_exact((count as usize).div_ceil(64)).map_err(|_| E_OUTOFMEMORY)?;
         copied.resize((count as usize).div_ceil(64), 0);
-        Ok(Self { upload, slots, owners: Vec::new(), mapped: Vec::new(), copies: Vec::new(), copied })
+        Ok(Self {
+            upload,
+            watches: Watches::default(),
+            slots,
+            owners: Vec::new(),
+            mapped: Vec::new(),
+            copies: Vec::new(),
+            copied,
+        })
     }
 
     fn assign(&mut self, i: usize, slot: u32) {
@@ -514,4 +589,14 @@ impl Tables {
 pub(super) fn activate_for_test(arena: &Arena, tables: &mut Tables, retired: &mut RetiredViews) -> Result<()> {
     let resident = Resident::new(Upload::Mock(vec![0; 1 + arena.count as usize]), arena.count, arena.limit)?;
     activate_with_resident(arena, tables, resident, retired)
+}
+
+#[cfg(test)]
+pub(super) fn watch_chunks_for_test(
+    arena: &Arena,
+    make: impl Fn(u64, u64) -> Option<Box<dyn ChunkWatch>> + Send + Sync + 'static,
+) {
+    let mut tables = arena.tables_mut();
+    let resident = tables.direct.resident.as_mut().expect("an active index map");
+    resident.watches = Watches { make: Box::new(make), chunks: None };
 }

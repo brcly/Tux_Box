@@ -39,6 +39,7 @@ mod shared_tiles;
 mod spares;
 mod tile_pool;
 mod tracking;
+pub(crate) use tracking::{BytesWatch, scan_for_submission};
 mod upload;
 mod waits;
 mod writeback;

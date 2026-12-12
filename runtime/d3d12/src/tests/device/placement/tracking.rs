@@ -883,3 +883,56 @@ fn a_batch_plans_with_the_cpu_writes_made_before_it_was_submitted() {
     assert_eq!(SCANS.load(Ordering::Acquire) - scans, 1);
     tracking::TEST_EXPORTS.set(None);
 }
+
+#[test]
+fn a_submission_scans_once_for_its_index_maps_and_its_plans() {
+    // The descriptor heaps' index maps are refreshed before placement, and
+    // ask XMem's watches whether the title wrote their records. The scan that
+    // brings those marks serves the submission's plans too: a second scan
+    // per batch asks the OS about every watched allocation again.
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    tracking::TEST_EXPORTS.set(Some(Exports {
+        watch: fake_watch,
+        rearm: fake_rearm,
+        scan: fake_scan,
+        note: fake_note,
+        unwatch: fake_unwatch,
+        watch_held: None,
+    }));
+    let scans = SCANS.load(Ordering::Acquire);
+    {
+        let _submission = tracking::scan_for_submission();
+        assert_eq!(SCANS.load(Ordering::Acquire) - scans, 1);
+        let (_, arrival) = crate::device::placement::queue_use::plan_after_scan(true, || ());
+        assert_eq!(tracking::scan_since(arrival), Some(0));
+        assert_eq!(SCANS.load(Ordering::Acquire) - scans, 1, "the plan scanned again");
+    }
+    // Outside a submission, a plan scans for itself.
+    crate::device::placement::queue_use::plan_after_scan(true, || ());
+    assert_eq!(SCANS.load(Ordering::Acquire) - scans, 2);
+    tracking::TEST_EXPORTS.set(None);
+}
+
+#[test]
+fn a_byte_watch_says_written_once_per_write() {
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    tracking::TEST_EXPORTS.set(Some(Exports {
+        watch: fake_watch,
+        rearm: fake_rearm,
+        scan: fake_scan,
+        note: fake_note,
+        unwatch: fake_unwatch,
+        watch_held: None,
+    }));
+    let page = 0x7e00_0000_0000;
+    let watch = tracking::BytesWatch::new(page, PAGE).expect("the fake watches");
+    // A new watch has not been read yet.
+    assert!(watch.take());
+    assert!(!watch.take());
+    SEEN.lock().unwrap().push(page + 64);
+    assert!(!watch.take(), "the write is not known before a scan");
+    tracking::scan_since(tracking::arrival());
+    assert!(watch.take());
+    assert!(!watch.take());
+    tracking::TEST_EXPORTS.set(None);
+}

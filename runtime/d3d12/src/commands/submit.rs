@@ -373,6 +373,9 @@ unsafe fn execute_locked(queue: &Queue, count: u32, lists: *const *mut c_void, f
             };
             let phases = if uses.needs_single_scope || !splits.is_empty() { &[][..] } else { &uses.phases[..] };
             let all = uses.all.as_mut().ok_or(E_INVALIDARG)?;
+            // The title's CPU writes before this submission, for the index maps
+            // and placement's plans alike (`scan_for_submission`).
+            let _scan = placement::scan_for_submission();
             // Follow records the title copied into a mapped heap since the last
             // batch, before the views its programs can read are gathered.
             for arena in indexed.borrow().iter() {

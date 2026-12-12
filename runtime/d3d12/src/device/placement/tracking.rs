@@ -121,8 +121,36 @@ pub(super) enum Arrival {
     Noted,
 }
 
+thread_local! {
+    /// The scan count as this thread's submission began, while it lasts
+    /// (`scan_for_submission`).
+    static SUBMISSION: core::cell::Cell<Option<u64>> = const { core::cell::Cell::new(None) };
+}
+
 pub(super) fn arrival() -> Arrival {
-    Arrival::Submit(SCANNED.load(Ordering::Acquire))
+    Arrival::Submit(SUBMISSION.get().unwrap_or_else(|| SCANNED.load(Ordering::Acquire)))
+}
+
+/// A submission's own scan, made before the provider reads title memory for
+/// it: the descriptor heaps' index maps first, then placement's plans.
+pub(crate) struct SubmissionScan(Option<u64>);
+
+impl Drop for SubmissionScan {
+    fn drop(&mut self) {
+        SUBMISSION.set(self.0);
+    }
+}
+
+/// Brings XMem's marks of the title's CPU writes made before this submission,
+/// once. While the result lives, `arrival` on this thread answers with this
+/// scan's arrival, so the submission's plans find the scan done rather than
+/// asking the OS about every watched allocation again. The title's thread is
+/// inside the submission meanwhile, and another thread's stores are not
+/// ordered before it.
+pub(crate) fn scan_for_submission() -> SubmissionScan {
+    let start = SCANNED.load(Ordering::Acquire);
+    scan_since(Arrival::Submit(start));
+    SubmissionScan(SUBMISSION.replace(Some(start)))
 }
 
 pub(super) fn arrival_of_flush() -> Arrival {
@@ -301,6 +329,28 @@ impl Watch {
         let reason = unsafe { (self.rearm)(self.id) };
         self.last_reason.store(reason, Ordering::Release);
         (reason, written)
+    }
+}
+
+/// A watch over guest bytes that are not a texture's, such as a descriptor
+/// heap's records.
+pub(crate) struct BytesWatch(Watch);
+
+impl BytesWatch {
+    pub(crate) fn new(address: u64, bytes: u64) -> Option<Self> {
+        Watch::new(address, bytes).map(Self)
+    }
+
+    /// Whether a write may have reached the bytes since the last `take`, as of
+    /// the last scan. A watch that says so is armed again here, so read the
+    /// bytes after this, never before: a write during the read is seen next
+    /// time. A range XMem cannot track is always written.
+    pub(crate) fn take(&self) -> bool {
+        if self.0.state() == State::Clean {
+            return false;
+        }
+        self.0.rearm();
+        true
     }
 }
 
