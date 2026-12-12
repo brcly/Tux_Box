@@ -611,7 +611,8 @@ impl Recording {
             if !matches!(self.list_type, D3D12_COMMAND_LIST_TYPE_DIRECT | D3D12_COMMAND_LIST_TYPE_COMPUTE) {
                 return None;
             }
-            self.gpu_timer = crate::gpu_timing::ListTimer::new(&self.active.native).ok();
+            let queue = if self.list_type == D3D12_COMMAND_LIST_TYPE_COMPUTE { "compute" } else { "direct" };
+            self.gpu_timer = crate::gpu_timing::ListTimer::new(&self.active.native, queue).ok();
         }
         let pipeline = match &self.bindings.pipeline {
             Some(compute_bindings::Pipeline::Regular(pso, ..)) => pso.as_raw().addr(),

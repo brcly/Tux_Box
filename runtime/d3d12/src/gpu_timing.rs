@@ -41,7 +41,8 @@ pub(crate) struct Entry {
 
 #[derive(Default)]
 pub(crate) struct Totals {
-    by_label: HashMap<Arc<str>, Entry>,
+    /// Keyed by the queue type a list ran on and the pipeline label.
+    by_label: HashMap<(&'static str, Arc<str>), Entry>,
     window_ticks: u64,
     window_start: Option<Instant>,
     frequency: u64,
@@ -59,10 +60,12 @@ pub(crate) struct ListTimer {
     labels: Vec<Arc<str>>,
     /// Thread groups of each timed call, zero when not known.
     groups: Vec<u64>,
+    queue: &'static str,
 }
 
 impl ListTimer {
-    pub(crate) fn new(list: &ID3D12GraphicsCommandList) -> Result<Self> {
+    /// `queue`: the type of queue the list runs on, as the report names it.
+    pub(crate) fn new(list: &ID3D12GraphicsCommandList, queue: &'static str) -> Result<Self> {
         let mut device: Option<ID3D12Device> = None;
         // SAFETY: `list` is a live command list whose owning device stays alive.
         unsafe { list.GetDevice(&mut device)? };
@@ -105,7 +108,7 @@ impl ListTimer {
             &properties,
             crate::device::charges::Category::Diagnostics,
         );
-        Ok(Self { heap: heap.ok_or(E_POINTER)?, readback, labels: Vec::new(), groups: Vec::new() })
+        Ok(Self { heap: heap.ok_or(E_POINTER)?, readback, labels: Vec::new(), groups: Vec::new(), queue })
     }
 
     /// Open a timed call of `groups` thread groups (zero when not known);
@@ -149,6 +152,7 @@ impl ListTimer {
             readback: self.readback.clone(),
             labels: self.labels.clone(),
             groups: self.groups.clone(),
+            queue: self.queue,
             frequency,
         })
     }
@@ -160,6 +164,7 @@ pub(crate) struct Batch {
     readback: ID3D12Resource,
     labels: Vec<Arc<str>>,
     groups: Vec<u64>,
+    queue: &'static str,
     frequency: u64,
 }
 
@@ -178,7 +183,7 @@ impl Batch {
         // SAFETY: `readback` holds `PAIRS * 16` bytes and `labels.len() <= PAIRS`.
         let stamps = unsafe { core::slice::from_raw_parts(data.cast::<u64>(), self.labels.len() * 2) };
         let mut totals = totals().lock().unwrap_or_else(|e| e.into_inner());
-        accumulate(&mut totals, &self.labels, &self.groups, stamps, self.frequency);
+        accumulate(&mut totals, self.queue, &self.labels, &self.groups, stamps, self.frequency);
         // SAFETY: the buffer was mapped above and nothing written is kept.
         unsafe { self.readback.Unmap(0, Some(&D3D12_RANGE::default())) };
         report(&mut totals, Instant::now());
@@ -238,11 +243,18 @@ pub(crate) fn reap() {
     }
 }
 
-fn accumulate(totals: &mut Totals, labels: &[Arc<str>], groups: &[u64], stamps: &[u64], frequency: u64) {
+fn accumulate(
+    totals: &mut Totals,
+    queue: &'static str,
+    labels: &[Arc<str>],
+    groups: &[u64],
+    stamps: &[u64],
+    frequency: u64,
+) {
     totals.frequency = frequency;
     for ((label, &groups), pair) in labels.iter().zip(groups).zip(stamps.chunks_exact(2)) {
         let ticks = pair[1].saturating_sub(pair[0]);
-        let entry = totals.by_label.entry(label.clone()).or_default();
+        let entry = totals.by_label.entry((queue, label.clone())).or_default();
         entry.calls += 1;
         entry.ticks += ticks;
         if groups != 0 {
@@ -265,9 +277,9 @@ fn format_window(totals: &Totals, seconds: f64) -> Vec<String> {
     ));
     let mut ranked: Vec<_> = totals.by_label.iter().collect();
     ranked.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.1.ticks));
-    for (label, entry) in ranked.into_iter().take(TOP) {
+    for ((queue, label), entry) in ranked.into_iter().take(TOP) {
         let mut line = format!(
-            "gpu pso {label} calls={} total_us={} mean_us={}",
+            "gpu pso {label} queue={queue} calls={} total_us={} mean_us={}",
             entry.calls,
             us(entry.ticks),
             us(entry.ticks) / entry.calls.max(1)
