@@ -11,6 +11,7 @@ mod heavy_stages;
 mod pso_cache;
 use heavy_stages::largest_heavy_stage_lock;
 mod root_trace;
+mod strides;
 pub(super) use pso_cache::purge_device;
 use root_trace::{multi_table_trace, raster_root_diagnostic, report_pairing, unresolved_reason};
 
@@ -416,13 +417,28 @@ pub(super) unsafe fn create(
                     shader_cache::raster_with_root(source, payload)
                         .is_none_or(|variant| shader_cache::prepared(&variant).is_none())
                 });
-                multi_table_trace(match (&layout, untranslated) {
-                    (_, Some(0)) => "vertex untranslated, kept guest root",
-                    (_, Some(_)) => "pixel untranslated, kept guest root",
-                    (TableLayout::Reflected(_), None) => "reflected",
+                // A stage refused only for want of each heap slot's stride
+                // translates against the root with the stride table appended.
+                let choice = strides::untranslated_choice(
+                    untranslated,
+                    || strides::refused(vertex, pixel, payload),
+                    || strides::strided_table(device, root, vertex, pixel, node_mask),
+                );
+                multi_table_trace(match (&layout, untranslated, &choice) {
+                    (_, _, strides::Choice::Strided(_)) => "strided",
+                    (_, Some(0), _) => "vertex untranslated, kept guest root",
+                    (_, Some(_), _) => "pixel untranslated, kept guest root",
+                    (TableLayout::Reflected(_), None, _) => "reflected",
                     _ => "original",
                 });
-                if untranslated.is_none() { layout } else { TableLayout::Unsupported }
+                match choice {
+                    strides::Choice::Keep => layout,
+                    strides::Choice::Strided(strided) => TableLayout::Reflected(strided),
+                    strides::Choice::GuestRoot(why) => {
+                        multi_table_trace(why);
+                        TableLayout::Unsupported
+                    }
+                }
             }
             TableLayout::Unsupported if multi_table => {
                 multi_table_trace(if not_built {
@@ -472,36 +488,14 @@ pub(super) unsafe fn create(
                 // the direct compute path does. Only a stage whose refusal
                 // reason matches the missing stride (and whose translation
                 // succeeds against that root) takes that retry.
-                let untranslated = [Some(vertex), pixel].into_iter().flatten().any(|source| {
-                    shader_cache::raster_with_root(source, &payload)
-                        .is_none_or(|variant| shader_cache::prepared(&variant).is_none())
-                });
-                let strides_retry = if untranslated
-                    && [Some(vertex), pixel]
-                        .into_iter()
-                        .flatten()
-                        .any(|source| shader_cache::refused_for_heap_strides(source, &payload))
-                {
-                    let retry = super::compute_table::reflected_with_strides(
-                        &device.native,
-                        root,
-                        Program::Raster { vertex, pixel },
-                        node_mask,
-                    )
-                    .ok()
-                    .and_then(|layout| match layout {
-                        TableLayout::Reflected(strided) => Some(strided),
-                        TableLayout::Unsupported | TableLayout::Original(_) => None,
-                    });
-                    retry.filter(|strided| {
-                        let payload = strided.layout.payload().to_vec();
-                        [Some(vertex), pixel].into_iter().flatten().all(|source| {
-                            shader_cache::raster_with_root(source, &payload)
-                                .is_some_and(|variant| shader_cache::prepared(&variant).is_some())
-                        })
-                    })
-                } else {
-                    None
+                let untranslated = (!strides::translated(vertex, pixel, &payload)).then_some(0);
+                let strides_retry = match strides::untranslated_choice(
+                    untranslated,
+                    || strides::refused(vertex, pixel, &payload),
+                    || strides::strided_table(device, root, vertex, pixel, node_mask),
+                ) {
+                    strides::Choice::Strided(strided) => Some(strided),
+                    strides::Choice::Keep | strides::Choice::GuestRoot(_) => None,
                 };
                 let table = strides_retry.unwrap_or(table);
                 // SAFETY: `field` is this stream's root field inside the writable `storage`.

@@ -489,7 +489,13 @@ fn translate_compute(shader: &[u8]) -> Option<ComputeTranslation> {
 /// The cache key and request kind of program `source`: a compute program with
 /// double adds or binary32 FMA has its own on a host with doubles.
 fn request_key(shader: &[u8], stage: Stage, source: &str) -> (String, &'static str) {
-    native_doubles::ordinary(source, stage == Stage::Compute && native_doubles::wanted(shader))
+    stage_key(stage, source, native_doubles::wanted(shader))
+}
+
+/// As `request_key`, for a program of `stage` that would want host doubles if
+/// it were compute. Only compute keys carry them.
+fn stage_key(stage: Stage, source: &str, doubles: bool) -> (String, &'static str) {
+    native_doubles::ordinary(source, stage == Stage::Compute && doubles)
 }
 
 pub(super) fn compute_with_root(shader: &[u8], root: &[u8]) -> Option<ComputeTranslation> {
@@ -505,7 +511,11 @@ pub(super) fn refused_for_heap_strides(shader: &[u8], root: &[u8]) -> bool {
     let variant = with_root(shader, root);
     let shader = variant.as_deref().unwrap_or(shader);
     let Some(source) = source_digest(shader) else { return false };
-    let (key, _) = request_key(shader, Stage::Compute, &source);
+    // The key the stage's own translation was refused under: a pixel program
+    // with doubles was looked for under the compute `_f64` key and never found
+    // (run 588: VS 51d44051 + PS 5bdf13f9 never took the stride retry).
+    let Some((stage, _)) = shader_code(shader) else { return false };
+    let (key, _) = request_key(shader, stage, &source);
     compile::refusal_reason(&key).is_some_and(|reason| reason.contains("needs the console descriptor stride"))
 }
 
@@ -760,3 +770,7 @@ fn translate_as(
 #[cfg(test)]
 #[path = "../tests/device/shader_cache/portable.rs"]
 mod portable_tests;
+
+#[cfg(test)]
+#[path = "../tests/device/shader_cache/stage_keys.rs"]
+mod stage_key_tests;
