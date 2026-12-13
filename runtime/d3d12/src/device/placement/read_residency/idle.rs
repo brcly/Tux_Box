@@ -30,6 +30,15 @@
 //! [`PRESSURE_MS`], until the reserve is free again, and of every such image
 //! in system memory, whose next use finds room on the card.
 //!
+//! Images in use every frame never qualify, and a spill while the card is
+//! briefly full kept them in system memory for good: in ProjectScarlett's
+//! world 108 to 370 sampled images (179 to 215 MiB) that frames used, with
+//! 0.7 to 1.7 GB of the card free (runs 595 and 596). So once the card has
+//! room, the sweep also lets go of system images still in use, most recently
+//! used first, up to that room and [`BACK_BYTES`] a sweep. The next batch that
+//! uses one backs it on the card and uploads it again, as for any image let
+//! go; a bindless program's batch gathers the images it read lately first.
+//!
 //! The sweep runs under the submissions lock, before a batch looks at any
 //! image's memory, so no batch is between backing an image and running.
 use super::super::residency::Backing;
@@ -76,6 +85,7 @@ static SWEEPER: Mutex<Sweeper> = Mutex::new(Sweeper { last: 0, history: VecDeque
 static IDLE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static DRAINED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static PRESSED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static BACK: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Frames, and milliseconds of wall time, no batch may have used an image
 /// before it goes while the card is short.
@@ -83,9 +93,13 @@ pub(super) const PRESSURE_FRAMES: u64 = 8;
 const PRESSURE_MS: u64 = 3_000;
 /// Card memory freed past the shortfall, so sweeps don't hover at its edge.
 const PRESSURE_MARGIN: u64 = 256 << 20;
+/// Bytes of system images one sweep sends back to the card, at most: their
+/// next batches upload them again.
+const BACK_BYTES: u64 = 64 << 20;
 
 /// An image that may go while the card is short: when a batch last used it
 /// (`Order::used`), and the card and system bytes under it.
+#[derive(Clone, Copy)]
 pub(super) struct Candidate {
     pub(super) used: u64,
     pub(super) card: u64,
@@ -128,6 +142,27 @@ pub(super) fn under_pressure(
             covered += candidate.card;
             picked.push(index);
         }
+    }
+    picked
+}
+
+/// Which of `candidates` in system memory go so that their next use backs
+/// them on the card, which has `room` bytes free past its reserve: most
+/// recently used first, while their bytes fit in `room` less
+/// [`PRESSURE_MARGIN`] and in `cap`.
+pub(super) fn back_to_card(candidates: &[Candidate], room: u64, cap: u64) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..candidates.len()).filter(|&index| candidates[index].system > 0).collect();
+    order.sort_by_key(|&index| core::cmp::Reverse(candidates[index].used));
+    let mut left = room.saturating_sub(PRESSURE_MARGIN).min(cap);
+    let mut picked = Vec::new();
+    for index in order {
+        // An image with tiles on the card too comes back whole.
+        let bytes = candidates[index].system + candidates[index].card;
+        if bytes > left {
+            continue;
+        }
+        left -= bytes;
+        picked.push(index);
     }
     picked
 }
@@ -216,21 +251,27 @@ pub(in crate::device::placement) fn sweep(device: &ID3D12Device, images: &Images
         .collect();
     count(&DRAINED, &let_go(device, &draining));
     let Some(recent) = recent else { return };
-    let short = super::super::budget::Meter::new(device)
-        .shortfall()
-        .map_or(0, |short| if short == 0 { 0 } else { short + PRESSURE_MARGIN });
+    let meter = super::super::budget::Meter::new(device);
+    let short = meter.shortfall().map_or(0, |short| if short == 0 { 0 } else { short + PRESSURE_MARGIN });
     let mut pressed = Vec::new();
     let mut candidates = Vec::new();
+    let mut spilled = Vec::new();
+    let mut spilled_textures = Vec::new();
     for texture in &refillable {
-        if kept(&texture.read, frame, now, *super::WINDOW_MS, *super::PLACED_MS) {
-            continue;
-        }
         let (card, system) = match texture.residency.place() {
             super::super::residency::Place::Card(bytes) => (bytes, 0),
             super::super::residency::Place::System(bytes) => (0, bytes),
             super::super::residency::Place::Committed | super::super::residency::Place::Unbacked(_) => continue,
         };
-        candidates.push(Candidate { used: lock(&texture.order).used, card, system });
+        let candidate = Candidate { used: lock(&texture.order).used, card, system };
+        if system > 0 {
+            spilled.push(candidate);
+            spilled_textures.push((*texture).clone());
+        }
+        if kept(&texture.read, frame, now, *super::WINDOW_MS, *super::PLACED_MS) {
+            continue;
+        }
+        candidates.push(candidate);
         pressed.push((*texture).clone());
     }
     let picked: Vec<_> = under_pressure(&candidates, frame, recent, short, LIMIT)
@@ -238,6 +279,15 @@ pub(in crate::device::placement) fn sweep(device: &ID3D12Device, images: &Images
         .map(|index| pressed[index].clone())
         .collect();
     count(&PRESSED, &let_go(device, &picked));
+    // Room is measured before the images just let go are backed again, so a
+    // sweep never sends back more than the card held free.
+    let room = if short == 0 { meter.room().0.unwrap_or(0) } else { 0 };
+    let back: Vec<_> = back_to_card(&spilled, room, BACK_BYTES)
+        .into_iter()
+        .take(LIMIT)
+        .map(|index| spilled_textures[index].clone())
+        .collect();
+    count(&BACK, &let_go(device, &back));
 }
 
 fn count(counters: &[AtomicU64; 3], gone: &Gone) {
@@ -325,10 +375,11 @@ pub(in crate::device::placement) fn text() -> String {
         format!("{images} ({} MiB card, {} MiB system)", card >> 20, system >> 20)
     };
     format!(
-        "{} idle, {} in draining heaps and {} with the card short let go",
+        "{} idle, {} in draining heaps, {} with the card short and {} back to the card let go",
         text(&IDLE),
         text(&DRAINED),
-        text(&PRESSED)
+        text(&PRESSED),
+        text(&BACK)
     )
 }
 

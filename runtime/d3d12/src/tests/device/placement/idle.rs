@@ -1,4 +1,4 @@
-use super::{Candidate, PRESSURE_FRAMES, frame_at, idle, idle_before, under_pressure};
+use super::{Candidate, PRESSURE_FRAMES, back_to_card, frame_at, idle, idle_before, under_pressure};
 use std::collections::VecDeque;
 
 /// The cutoff is the frame current `idle_ms` ago, found among the frames
@@ -58,4 +58,27 @@ fn under_pressure_the_oldest_idle_images_go_until_the_card_has_its_reserve() {
     assert_eq!(under_pressure(&candidates, frame, before, 0, 16), [3]);
     // At most `limit` images a sweep.
     assert_eq!(under_pressure(&candidates, frame, before, 1_000, 2), [2, 0]);
+}
+
+/// System images in use every frame come back to the card once it has room:
+/// most recently used first, while they fit in the room past the margin and
+/// in the sweep's cap. Images on the card stay.
+#[test]
+fn system_images_in_use_go_back_to_the_card_while_it_has_room() {
+    const MIB: u64 = 1 << 20;
+    let at = |used, card, system| Candidate { used, card, system };
+    let candidates = [
+        at(99, 0, 40 * MIB),  // used last frame
+        at(100, 0, 30 * MIB), // used this frame: first
+        at(100, 80 * MIB, 0), // on the card: stays
+        at(10, 0, 20 * MIB),  // used long ago: last
+    ];
+    let margin = 256 * MIB;
+    assert_eq!(back_to_card(&candidates, margin + 1_000 * MIB, 64 * MIB), [1, 3]);
+    assert_eq!(back_to_card(&candidates, margin + 1_000 * MIB, 1_000 * MIB), [1, 0, 3]);
+    // The room past the margin bounds them as the cap does.
+    assert_eq!(back_to_card(&candidates, margin + 50 * MIB, 1_000 * MIB), [1, 3]);
+    // Without room past the margin none go.
+    assert!(back_to_card(&candidates, margin, 1_000 * MIB).is_empty());
+    assert!(back_to_card(&candidates, 0, 1_000 * MIB).is_empty());
 }
