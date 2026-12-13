@@ -11,6 +11,11 @@
 //! after it waits for it. XMem holds touches of the pages still guarded
 //! until it has run.
 //!
+//! A page whose copy ended and that the CPU then leaves alone for a while
+//! gets a copy again (`promote_vram`): the same binding fills it from the
+//! page on the GPU, after the work queued before, then binds every tile of
+//! the page to it.
+//!
 //! Every bind into these buffers runs under the state lock, so no tile binds
 //! an ended copy after the scan here. Two kinds of bind are outside the
 //! buffers' tiles at that time, and are bound again too: a queue's live bind
@@ -38,8 +43,11 @@ struct Orphan {
 // SAFETY: D3D12 objects are free-threaded, and the tiles are behind a mutex.
 unsafe impl Send for Orphan {}
 
+/// Whether a tile of `tiles` must be bound again when its page's copy ends,
+/// or, where pages get copies again, when one begins.
 fn binds_copy(tiles: &[Option<GpuTile>]) -> bool {
-    tiles.iter().flatten().any(|tile| tile.page_slot().is_some_and(|slot| slot.copy().is_some()))
+    let promotes = vram_tiles::promotes();
+    tiles.iter().flatten().any(|tile| tile.page_slot().is_some_and(|slot| promotes || slot.copy().is_some()))
 }
 
 impl Drop for BufferMapping {
@@ -81,8 +89,14 @@ static RUNNING: Mutex<Vec<Running>> = Mutex::new(Vec::new());
 struct Running {
     fence: ID3D12Fence,
     value: u64,
-    _demotion: vram_tiles::Demotion,
-    _back: Option<vram_tiles::CopiesBack>,
+    _change: Change,
+    _copies: Option<vram_tiles::CopiesBack>,
+}
+
+/// What a binding changes: copies that end, or copies made again.
+enum Change {
+    Demotion(#[allow(dead_code, reason = "held until the GPU has run it")] vram_tiles::Demotion),
+    Promotion(#[allow(dead_code, reason = "held until the GPU has run it")] vram_tiles::Promotion),
 }
 
 // SAFETY: D3D12 objects are free-threaded, and a demotion is `Send`.
@@ -142,7 +156,8 @@ fn register(native: &ID3D12Device, state: &Arc<Mutex<State>>) {
 fn demote_everywhere() -> Result<()> {
     reap();
     prune_orphans();
-    if !vram_tiles::wanted() {
+    let promote = promotions_due();
+    if !promote && !vram_tiles::wanted() {
         return Ok(());
     }
     let states: Vec<_> = STATES
@@ -152,9 +167,30 @@ fn demote_everywhere() -> Result<()> {
         .filter_map(|(native, state)| Some((native.clone(), state.upgrade()?)))
         .collect();
     for (native, state) in states {
-        state.lock().unwrap_or_else(|e| e.into_inner()).demote_vram(&native)?;
+        let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+        if vram_tiles::wanted() {
+            state.demote_vram(&native)?;
+        }
+        if promote {
+            state.promote_vram(&native)?;
+        }
     }
     Ok(())
+}
+
+/// Whether to look for pages to give copies again: a few times a second.
+fn promotions_due() -> bool {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    if !vram_tiles::promotes() {
+        return false;
+    }
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    if last.is_some_and(|at| now.duration_since(at) < std::time::Duration::from_millis(250)) {
+        return false;
+    }
+    *last = Some(now);
+    true
 }
 
 /// Before a queue held at a label wait goes on: the CPU may have touched
@@ -184,50 +220,7 @@ impl State {
         reap();
         let Some(demotion) = vram_tiles::take_demotions()? else { return Ok(()) };
         let ended: HashSet<usize> = demotion.slots.iter().map(|slot| Arc::as_ptr(slot).addr()).collect();
-        let mut rebinds = Vec::new();
-        for buffer in self.buffers.iter().filter_map(Weak::upgrade) {
-            let tiles = buffer.tiles.lock().unwrap_or_else(|e| e.into_inner());
-            let binds: Vec<(u32, GpuTile)> = (0u32..)
-                .zip(tiles.iter())
-                .filter_map(|(index, tile)| {
-                    let tile = tile.as_ref()?;
-                    ended.contains(&Arc::as_ptr(tile.page_slot()?).addr()).then(|| (index, tile.clone()))
-                })
-                .collect();
-            if !binds.is_empty() {
-                rebinds.push((buffer.native.clone(), binds));
-            }
-        }
-        // Buffers whose mapping went.
-        let device = native.as_raw();
-        for orphan in ORPHANS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-            let mut owner: Option<ID3D12Device> = None;
-            // SAFETY: the resource is live; the call returns its device.
-            if unsafe { orphan.native.GetDevice(&mut owner) }.is_err()
-                || owner.is_none_or(|owner| owner.as_raw() != device)
-            {
-                continue;
-            }
-            let tiles = orphan.tiles.lock().unwrap_or_else(|e| e.into_inner());
-            let binds: Vec<(u32, GpuTile)> = (0u32..)
-                .zip(tiles.iter())
-                .filter_map(|(index, tile)| {
-                    let tile = tile.as_ref()?;
-                    ended.contains(&Arc::as_ptr(tile.page_slot()?).addr()).then(|| (index, tile.clone()))
-                })
-                .collect();
-            if !binds.is_empty() {
-                rebinds.push((orphan.native.clone(), binds));
-            }
-        }
-        // Binds still on their way to the buffers' tiles.
-        for (buffer, index, tile) in self.ended_copy_binds(&ended) {
-            match rebinds.iter_mut().find(|(native, _)| native.as_raw() == buffer.native.as_raw()) {
-                Some((_, binds)) if binds.iter().any(|(at, _)| *at == index) => {}
-                Some((_, binds)) => binds.push((index, tile)),
-                None => rebinds.push((buffer.native.clone(), vec![(index, tile)])),
-            }
-        }
+        let rebinds = self.tiles_of(native, &ended);
         let back = vram_tiles::copies_back(native, &demotion)?;
         let merge = demotion.merges().map(|(finish, hosts)| Merge::new(native, finish, hosts)).transpose()?;
         let bound = crate::device::gpu_order::bind(native, |queue| {
@@ -270,10 +263,104 @@ impl State {
         RUNNING.lock().unwrap_or_else(|e| e.into_inner()).push(Running {
             fence,
             value,
-            _demotion: demotion,
-            _back: back,
+            _change: Change::Demotion(demotion),
+            _copies: back,
         });
         Ok(())
+    }
+
+    /// Gives copies again to pages left alone (`vram_tiles::take_promotions`):
+    /// fills each from its page on the GPU after the work queued before,
+    /// then binds every tile of those pages to the copy.
+    pub(super) fn promote_vram(&mut self, native: &ID3D12Device) -> Result<()> {
+        let Some(promotion) = vram_tiles::take_promotions(native, vram_tiles::QUIET)? else { return Ok(()) };
+        let begun: HashSet<usize> = promotion.slots.iter().map(|slot| Arc::as_ptr(slot).addr()).collect();
+        let rebinds = self.tiles_of(native, &begun);
+        let fill = vram_tiles::copies_in(native, &promotion)?;
+        let bound = crate::device::gpu_order::bind(native, |queue| {
+            if let Some(vram_tiles::CopiesBack { list, .. }) = &fill {
+                let lists = [Some(windows::core::Interface::cast::<ID3D12CommandList>(list)?)];
+                // SAFETY: the closed list runs once, on a queue of its type.
+                unsafe { queue.ExecuteCommandLists(&lists) };
+            }
+            for (resource, binds) in &rebinds {
+                let binds: Vec<_> = binds.iter().map(|(index, tile)| (*index, Some(tile))).collect();
+                update_tiles(queue, resource, &binds, D3D12_TILE_MAPPING_FLAG_NONE);
+            }
+            Ok(())
+        });
+        // Until the event is set, XMem leaves touches of these pages to the
+        // pages themselves; a page touched meanwhile is ended or refreshed.
+        let (fence, value) = bound?;
+        // SAFETY: the fence is live, and the event is the promotion's live handle.
+        if let Err(error) = unsafe { fence.SetEventOnCompletion(value, promotion.event()) } {
+            crate::device::gpu_order::finish(&fence, value)?;
+            // SAFETY: as above.
+            let _ = unsafe { windows::Win32::System::Threading::SetEvent(promotion.event()) };
+            crate::diagnostics::log(&format!("video-memory tiles: no completion event: {error}"));
+        }
+        RUNNING.lock().unwrap_or_else(|e| e.into_inner()).push(Running {
+            fence,
+            value,
+            _change: Change::Promotion(promotion),
+            _copies: fill,
+        });
+        Ok(())
+    }
+
+    /// Every tile that binds one of `slots`' pages, by buffer: in the
+    /// buffers, in those whose mapping went while a recording may hold them,
+    /// and in live binds that have not published yet.
+    fn tiles_of(
+        &mut self,
+        native: &ID3D12Device,
+        slots: &HashSet<usize>,
+    ) -> Vec<(ID3D12Resource, Vec<(u32, GpuTile)>)> {
+        let mut rebinds = Vec::new();
+        for buffer in self.buffers.iter().filter_map(Weak::upgrade) {
+            let tiles = buffer.tiles.lock().unwrap_or_else(|e| e.into_inner());
+            let binds: Vec<(u32, GpuTile)> = (0u32..)
+                .zip(tiles.iter())
+                .filter_map(|(index, tile)| {
+                    let tile = tile.as_ref()?;
+                    slots.contains(&Arc::as_ptr(tile.page_slot()?).addr()).then(|| (index, tile.clone()))
+                })
+                .collect();
+            if !binds.is_empty() {
+                rebinds.push((buffer.native.clone(), binds));
+            }
+        }
+        // Buffers whose mapping went.
+        let device = native.as_raw();
+        for orphan in ORPHANS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            let mut owner: Option<ID3D12Device> = None;
+            // SAFETY: the resource is live; the call returns its device.
+            if unsafe { orphan.native.GetDevice(&mut owner) }.is_err()
+                || owner.is_none_or(|owner| owner.as_raw() != device)
+            {
+                continue;
+            }
+            let tiles = orphan.tiles.lock().unwrap_or_else(|e| e.into_inner());
+            let binds: Vec<(u32, GpuTile)> = (0u32..)
+                .zip(tiles.iter())
+                .filter_map(|(index, tile)| {
+                    let tile = tile.as_ref()?;
+                    slots.contains(&Arc::as_ptr(tile.page_slot()?).addr()).then(|| (index, tile.clone()))
+                })
+                .collect();
+            if !binds.is_empty() {
+                rebinds.push((orphan.native.clone(), binds));
+            }
+        }
+        // Binds still on their way to the buffers' tiles.
+        for (buffer, index, tile) in self.copy_binds_of(slots) {
+            match rebinds.iter_mut().find(|(native, _)| native.as_raw() == buffer.native.as_raw()) {
+                Some((_, binds)) if binds.iter().any(|(at, _)| *at == index) => {}
+                Some((_, binds)) => binds.push((index, tile)),
+                None => rebinds.push((buffer.native.clone(), vec![(index, tile)])),
+            }
+        }
+        rebinds
     }
 }
 
@@ -368,14 +455,16 @@ pub(super) struct CopyBind {
 }
 
 impl State {
-    /// Notes the binds in `live` that bound a page's copy. They reach the
-    /// buffers' tiles only when they publish, after the queue runs them; a
-    /// copy that ends before then must have them bound again too.
+    /// Notes the binds in `live` that bound a page's copy, or, where pages
+    /// get copies again, any page with a slot. They reach the buffers' tiles
+    /// only when they publish, after the queue runs them; a copy that ends or
+    /// begins before then must have them bound again too.
     pub(super) fn note_copy_binds(&mut self, live: &[(Arc<BufferMapping>, Vec<(u32, Option<&GpuTile>)>)]) {
+        let promotes = vram_tiles::promotes();
         if self.copy_binds.len() >= 1024 && self.copy_binds.len() == self.copy_binds.capacity() {
             // Those published since are in the buffers' tiles.
             self.copy_binds.retain(|bind| {
-                bind.tile.page_slot().is_some_and(|slot| slot.copy().is_some())
+                bind.tile.page_slot().is_some_and(|slot| promotes || slot.copy().is_some())
                     && bind.buffer.upgrade().is_some_and(|buffer| {
                         let tiles = buffer.tiles.lock().unwrap_or_else(|e| e.into_inner());
                         tiles[bind.index as usize]
@@ -387,23 +476,25 @@ impl State {
         for (buffer, binds) in live {
             for &(index, tile) in binds {
                 let Some(tile) = tile else { continue };
-                if tile.page_slot().is_some_and(|slot| slot.copy().is_some()) {
+                if tile.page_slot().is_some_and(|slot| promotes || slot.copy().is_some()) {
                     self.copy_binds.push(CopyBind { buffer: Arc::downgrade(buffer), index, tile: tile.clone() });
                 }
             }
         }
     }
 
-    /// The live copy binds of `ended` slots that are still the newest
-    /// mapping of their page, to bind again; forgets those whose copy ended.
-    fn ended_copy_binds(&mut self, ended: &HashSet<usize>) -> Vec<(Arc<BufferMapping>, u32, GpuTile)> {
+    /// The live binds of `slots`, whose copies end or begin, that are still
+    /// the newest mapping of their page, to bind again; forgets them, and
+    /// those of other pages with no copy unless pages get copies again.
+    fn copy_binds_of(&mut self, slots: &HashSet<usize>) -> Vec<(Arc<BufferMapping>, u32, GpuTile)> {
+        let promotes = vram_tiles::promotes();
         let mut again = Vec::new();
         let reservations = &self.reservations;
         self.copy_binds.retain(|bind| {
             let Some(buffer) = bind.buffer.upgrade() else { return false };
             let Some(slot) = bind.tile.page_slot() else { return false };
-            if !ended.contains(&Arc::as_ptr(slot).addr()) {
-                return slot.copy().is_some();
+            if !slots.contains(&Arc::as_ptr(slot).addr()) {
+                return promotes || slot.copy().is_some();
             }
             let va = buffer.range.start + u64::from(bind.index) * PAGE;
             let newest = reservations

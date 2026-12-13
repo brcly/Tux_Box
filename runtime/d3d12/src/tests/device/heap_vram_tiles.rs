@@ -411,3 +411,96 @@ fn a_tile_on_a_home_copy_reads_and_writes_it_at_the_title_address() {
     core::mem::forget(page);
     TEST_EXPORTS.set(None);
 }
+
+unsafe extern "system" fn promote(_: u64, _: u64, _: HANDLE) -> i32 {
+    // XMem guards the page and leaves the copy for the GPU to fill.
+    1
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "calls CreateDXGIFactory1, which Miri cannot emulate")]
+fn a_page_whose_copy_ended_gets_one_again_once_quiet_filled_on_the_gpu() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(device) = hardware_device() else { return };
+    TEST_EXPORTS.set(Some(Exports::new(guard, pending, touched, demote, finish).with_promote(promote)));
+    let page = HostPage::new(0xaa);
+    let host: ID3D12Heap = unsafe {
+        device.cast::<ID3D12Device13>().unwrap().OpenExistingHeapFromAddress1(page.0.cast(), TILE_BYTES as usize)
+    }
+    .unwrap();
+    let tile = attach(&device, GpuTile::for_test(host.clone(), 0, page.0 as u64));
+    TOUCHED.lock().unwrap().push(page.0 as u64);
+    drop(take_demotions().unwrap().expect("the touched page's copy ends"));
+    assert_eq!(tile.bound().0.as_raw(), host.as_raw());
+
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: TILE_BYTES,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let mut reserved: Option<ID3D12Resource> = None;
+    unsafe { device.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut reserved) }.unwrap();
+    let reserved = reserved.unwrap();
+    let queue: ID3D12CommandQueue = unsafe {
+        device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            ..Default::default()
+        })
+    }
+    .unwrap();
+    let bind = |queue: &ID3D12CommandQueue| {
+        crate::commands::page_mapping::update_tiles(
+            queue,
+            &reserved,
+            &[(0, Some(&tile))],
+            D3D12_TILE_MAPPING_FLAG_NONE,
+        );
+    };
+    let upload = |fill: u8| {
+        let upload = buffer(&device, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let mut mapped = core::ptr::null_mut();
+        unsafe { upload.Map(0, None, Some(&mut mapped)) }.unwrap();
+        unsafe { core::ptr::write_bytes(mapped.cast::<u8>(), fill, TILE_BYTES as usize) };
+        upload
+    };
+    // GPU work writes the page in host memory, where its tiles bind it.
+    let first = upload(0x55);
+    run(&device, &queue, bind, |list| unsafe { list.CopyBufferRegion(&reserved, 0, &first, 0, TILE_BYTES) });
+    assert!(page.bytes().iter().all(|&b| b == 0x55));
+
+    assert!(
+        take_promotions(&device, std::time::Duration::from_secs(3600)).unwrap().is_none(),
+        "a page touched just now stays in host memory"
+    );
+    let promotion =
+        take_promotions(&device, std::time::Duration::ZERO).unwrap().expect("a quiet page gets a copy again");
+    let slot = tile.page_slot().unwrap();
+    assert!(promotion.slots.iter().any(|promoted| Arc::ptr_eq(promoted, slot)));
+    assert_ne!(tile.bound().0.as_raw(), host.as_raw(), "its tiles bind the copy from now on");
+    let fill = copies_in(&device, &promotion).unwrap().expect("the GPU fills the copy from the page");
+    let fill_and_bind = |queue: &ID3D12CommandQueue| {
+        unsafe { queue.ExecuteCommandLists(&[Some(fill.list.cast().unwrap())]) };
+        bind(queue);
+    };
+    let second = upload(0x66);
+    run(&device, &queue, fill_and_bind, |list| unsafe { list.CopyBufferRegion(&reserved, 0, &second, 0, 256) });
+    assert!(page.bytes().iter().all(|&b| b == 0x55), "GPU work after the binding writes the copy");
+    let mut seen = [0u8; 4];
+    assert!(read(&tile, 252, &mut seen));
+    assert_eq!(seen, [0x66; 4]);
+    assert!(read(&tile, 256, &mut seen));
+    assert_eq!(seen, [0x55; 4], "the fill brought in what GPU work wrote to the page");
+    drop(promotion);
+    // The page goes as a freed one would: its copy ends, and a later test
+    // that gets the same address back starts afresh.
+    TOUCHED.lock().unwrap().push(page.0 as u64);
+    drop(take_demotions().unwrap().expect("the copy ends"));
+    forget_address(page.0 as u64);
+    TEST_EXPORTS.set(None);
+}

@@ -53,6 +53,7 @@ type Refresh = unsafe extern "system" fn(u64, i32) -> i32;
 type Home = unsafe extern "system" fn(u64, u64) -> i32;
 type Access = unsafe extern "system" fn(u64, u64, *mut u8, u64, i32) -> i32;
 type HomeCounts = unsafe extern "system" fn(*mut [u64; 4]);
+type Promote = unsafe extern "system" fn(u64, u64, HANDLE) -> i32;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Exports {
@@ -69,6 +70,8 @@ pub(crate) struct Exports {
     refresh: Refresh,
     /// XMem's homes in video memory (step 3e), where it has them.
     pub(crate) home: Option<(Home, Access, HomeCounts)>,
+    /// XMem's guard for a page whose tiles already bind it, where it has it.
+    promote: Option<Promote>,
 }
 
 fn exports() -> Option<Exports> {
@@ -108,6 +111,8 @@ fn exports() -> Option<Exports> {
                         core::mem::transmute::<Symbol, HomeCounts>(GetProcAddress(module, s!("TuxBoxVramHomeCounts"))?),
                     ))
                 })(),
+                promote: GetProcAddress(module, s!("TuxBoxVramPromote"))
+                    .map(|symbol| core::mem::transmute::<Symbol, Promote>(symbol)),
             })
         }
     });
@@ -153,7 +158,13 @@ impl Exports {
             current,
             refresh,
             home: None,
+            promote: None,
         }
+    }
+
+    /// These stand-ins with `promote` for XMem's `TuxBoxVramPromote`.
+    pub(crate) fn with_promote(self, promote: Promote) -> Self {
+        Self { promote: Some(promote), ..self }
     }
 
     /// These stand-ins with `claim` for XMem's `TuxBoxVramClaim`.
@@ -186,8 +197,17 @@ fn budget() -> u64 {
 }
 
 /// Copies made, refused by XMem, and ended for a CPU touch, for a host
-/// import, and for room; then video memory the live copies hold.
-static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// import, and for room; copies refreshed; tiles left on the host because the
+/// budget was spent; copies made again for pages left alone (`take_promotions`).
+static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// How long the CPU leaves a page alone after its copy ended before it may
+/// get one again. A page the title wrote during loading stays in host memory
+/// otherwise, where GPU work reads and writes it many times slower (run 583:
+/// the pool the costliest compute shaders write). Short enough that such a
+/// page gets its copy while loading, before new pages fill the budget: at
+/// 30 s, run 585 found no room left.
+pub(crate) const QUIET: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// How many times one page may be guarded again within `REFRESH_WINDOW`
 /// before its copy ends instead: a page the CPU writes that often costs more
@@ -298,6 +318,8 @@ impl Drop for Copy {
 /// one. Ending the copy here ends it for every tile at once.
 pub(crate) struct PageSlot {
     host: u64,
+    /// A tile of the host page, for a copy made after the first tile.
+    tile: GpuTile,
     copy: Mutex<Option<Arc<Copy>>>,
 }
 
@@ -313,8 +335,9 @@ struct Registry {
     /// Slots with a copy, by host page, in the order made.
     active: HashMap<u64, (u64, Arc<PageSlot>)>,
     made: u64,
-    /// Host pages that may not have a copy again.
-    never: HashSet<u64>,
+    /// Host pages with no copy now: since when their copy ended, or `None`
+    /// for those that may not have one again (XMem refused it).
+    never: HashMap<u64, Option<std::time::Instant>>,
     /// Recent refreshes of each page's copy: since when, and how many.
     refreshes: HashMap<u64, (std::time::Instant, u32)>,
     slabs: HashMap<usize, Vec<Arc<Slab>>>,
@@ -338,12 +361,12 @@ pub(crate) fn attach(device: &ID3D12Device, mut tile: GpuTile) -> GpuTile {
         tile.slot = Some(slot);
         return tile;
     }
-    let slot = Arc::new(PageSlot { host, copy: Mutex::new(None) });
+    let slot = Arc::new(PageSlot { host, tile: GpuTile { slot: None, ..tile.clone() }, copy: Mutex::new(None) });
     if registry.slots.len() == registry.slots.capacity() {
         registry.slots.retain(|_, slot| slot.strong_count() != 0);
     }
     registry.slots.insert(host, Arc::downgrade(&slot));
-    if !registry.never.contains(&host) && USED.load(Ordering::Acquire) + TILE_BYTES <= budget() {
+    if !registry.never.contains_key(&host) && USED.load(Ordering::Acquire) + TILE_BYTES <= budget() {
         match make_copy(&mut registry, device, &tile) {
             Ok(Some(copy)) => {
                 *slot.copy.lock().unwrap_or_else(|e| e.into_inner()) = Some(copy);
@@ -353,15 +376,17 @@ pub(crate) fn attach(device: &ID3D12Device, mut tile: GpuTile) -> GpuTile {
                 COUNTS[0].fetch_add(1, Ordering::Relaxed);
             }
             Ok(None) => {
-                registry.never.insert(host);
+                registry.never.insert(host, None);
                 COUNTS[1].fetch_add(1, Ordering::Relaxed);
             }
             Err(error) => {
                 static FAILED: std::sync::Once = std::sync::Once::new();
                 crate::diagnostics::log_once(&FAILED, || format!("video-memory tiles: no slab: {error}"));
-                registry.never.insert(host);
+                registry.never.insert(host, None);
             }
         }
+    } else if !registry.never.contains_key(&host) {
+        COUNTS[6].fetch_add(1, Ordering::Relaxed);
     }
     tile.slot = Some(slot);
     tile
@@ -373,6 +398,21 @@ fn make_copy(
     tile: &GpuTile,
 ) -> windows::core::Result<Option<Arc<Copy>>> {
     let exports = exports().ok_or(E_NOTIMPL)?;
+    let copy = new_copy(registry, device, tile)?;
+    let made = match homes() {
+        // SAFETY: XMem's export, with the tile's host address and the copy's mapping.
+        Some(home) => unsafe { home(tile.address, copy.mapped() as u64) },
+        // SAFETY: as above.
+        None => unsafe { (exports.guard)(tile.address, copy.mapped() as u64) },
+    };
+    if made == 0 {
+        return Ok(None);
+    }
+    Ok(Some(copy))
+}
+
+/// A copy of `tile`'s page in a free slot of a slab, not yet filled.
+fn new_copy(registry: &mut Registry, device: &ID3D12Device, tile: &GpuTile) -> windows::core::Result<Arc<Copy>> {
     let slabs = registry.slabs.entry(device.as_raw().addr()).or_default();
     let found = slabs.iter().find_map(|slab| {
         let slot = slab.free.lock().unwrap_or_else(|e| e.into_inner()).pop()?;
@@ -388,17 +428,7 @@ fn make_copy(
         }
     };
     USED.fetch_add(TILE_BYTES, Ordering::AcqRel);
-    let copy = Arc::new(Copy { slab, slot, host: GpuTile { slot: None, ..tile.clone() } });
-    let made = match homes() {
-        // SAFETY: XMem's export, with the tile's host address and the copy's mapping.
-        Some(home) => unsafe { home(tile.address, copy.mapped() as u64) },
-        // SAFETY: as above.
-        None => unsafe { (exports.guard)(tile.address, copy.mapped() as u64) },
-    };
-    if made == 0 {
-        return Ok(None);
-    }
-    Ok(Some(copy))
+    Ok(Arc::new(Copy { slab, slot, host: GpuTile { slot: None, ..tile.clone() } }))
 }
 
 /// Notes that GPU work reaches the title range `base..base + bytes` in host
@@ -520,7 +550,7 @@ pub(crate) fn take_demotions() -> windows::core::Result<Option<Demotion>> {
     }
     let touched = hosts.len();
     for &host in &hosts {
-        registry.never.insert(host);
+        registry.never.insert(host, Some(now));
         registry.refreshes.remove(&host);
     }
     // Near the budget, the oldest copies no tile holds make room.
@@ -564,6 +594,94 @@ pub(crate) fn take_demotions() -> windows::core::Result<Option<Demotion>> {
     Ok(Some(Demotion { slots, copies, event }))
 }
 
+/// Copies made again for pages left alone, which GPU work may still write
+/// in host memory: the caller fills each on the GPU from its page, after the
+/// work queued before, then binds the slots' tiles to the copies, and sets
+/// the event once both have run. XMem holds touches of a page that early to
+/// the page itself.
+pub(crate) struct Promotion {
+    pub(crate) slots: Vec<Arc<PageSlot>>,
+    event: HANDLE,
+}
+
+// SAFETY: the event is a kernel handle, usable from any thread.
+unsafe impl Send for Promotion {}
+
+impl Promotion {
+    pub(crate) fn event(&self) -> HANDLE {
+        self.event
+    }
+}
+
+impl Drop for Promotion {
+    fn drop(&mut self) {
+        // SAFETY: the event is this promotion's own handle.
+        let _ = unsafe { CloseHandle(self.event) };
+    }
+}
+
+/// Whether pages whose copy ended may get one again: XMem has the guard for it.
+pub(crate) fn promotes() -> bool {
+    enabled() && exports().is_some_and(|exports| exports.promote.is_some())
+}
+
+/// Gives a copy again, up to a batch and within the budget, to each page
+/// whose copy ended at least `quiet` ago and whose tiles live; forgets the
+/// others, which get one at their next first tile.
+pub(crate) fn take_promotions(
+    device: &ID3D12Device,
+    quiet: std::time::Duration,
+) -> windows::core::Result<Option<Promotion>> {
+    const BATCH: usize = 256;
+    let Some(promote) = exports().and_then(|exports| exports.promote).filter(|_| enabled()) else {
+        return Ok(None);
+    };
+    let now = std::time::Instant::now();
+    let mut registry = registry();
+    // A quarter of the budget stays for pages' first tiles: run 584 spent it
+    // all here, and new pages stayed in host memory.
+    let room = ((budget() / 4 * 3).saturating_sub(USED.load(Ordering::Acquire)) / TILE_BYTES).saturating_sub(64);
+    let due: Vec<u64> = registry
+        .never
+        .iter()
+        .filter(|(_, ended)| ended.is_some_and(|ended| now.duration_since(ended) >= quiet))
+        .map(|(&host, _)| host)
+        .collect();
+    let mut slots = Vec::new();
+    for host in due {
+        let Some(slot) = registry.slots.get(&host).and_then(Weak::upgrade) else {
+            registry.never.remove(&host);
+            continue;
+        };
+        if slots.len() < BATCH.min(usize::try_from(room).unwrap_or(usize::MAX)) && slot.copy().is_none() {
+            slots.push(slot);
+        }
+    }
+    if slots.is_empty() {
+        return Ok(None);
+    }
+    // SAFETY: a new unnamed manual-reset event.
+    let event = unsafe { windows::Win32::System::Threading::CreateEventW(None, true, false, None)? };
+    let mut promotion = Promotion { slots: Vec::with_capacity(slots.len()), event };
+    for slot in slots {
+        let host = slot.host;
+        let copy = new_copy(&mut registry, device, &slot.tile)?;
+        // SAFETY: XMem's export, with the tile's host address, the copy's mapping and a live event.
+        if unsafe { promote(host, copy.mapped() as u64, event) } == 0 {
+            registry.never.insert(host, None);
+            continue;
+        }
+        *slot.copy.lock().unwrap_or_else(|e| e.into_inner()) = Some(copy);
+        registry.never.remove(&host);
+        registry.made += 1;
+        let order = registry.made;
+        registry.active.insert(host, (order, slot.clone()));
+        promotion.slots.push(slot);
+    }
+    COUNTS[7].fetch_add(promotion.slots.len() as u64, Ordering::Relaxed);
+    Ok((!promotion.slots.is_empty()).then_some(promotion))
+}
+
 /// A demotion's copies back into the host pages, recorded, and what they use.
 pub(crate) struct CopiesBack {
     pub(crate) list: ID3D12GraphicsCommandList,
@@ -574,8 +692,24 @@ pub(crate) struct CopiesBack {
 /// Records the copies back `demotion` needs, for a direct queue; `None` when
 /// the CPU wrote every one of its pages.
 pub(crate) fn copies_back(native: &ID3D12Device, demotion: &Demotion) -> windows::core::Result<Option<CopiesBack>> {
-    let backs: Vec<_> = demotion.copies.iter().filter(|(_, back)| *back).map(|(copy, _)| copy).collect();
-    if backs.is_empty() {
+    let backs: Vec<_> = demotion.copies.iter().filter(|(_, back)| *back).map(|(copy, _)| copy.clone()).collect();
+    record_copies(native, &backs, false)
+}
+
+/// Records the fills of `promotion`'s copies from their pages, for a direct
+/// queue; `None` when it has none.
+pub(crate) fn copies_in(native: &ID3D12Device, promotion: &Promotion) -> windows::core::Result<Option<CopiesBack>> {
+    let copies: Vec<_> = promotion.slots.iter().filter_map(|slot| slot.copy()).collect();
+    record_copies(native, &copies, true)
+}
+
+/// Records a copy of each of `copies` from its page with `into_copy`, else back into it.
+fn record_copies(
+    native: &ID3D12Device,
+    copies: &[Arc<Copy>],
+    into_copy: bool,
+) -> windows::core::Result<Option<CopiesBack>> {
+    if copies.is_empty() {
         return Ok(None);
     }
     // SAFETY: the device is live; the calls take values and return new objects.
@@ -585,13 +719,19 @@ pub(crate) fn copies_back(native: &ID3D12Device, demotion: &Demotion) -> windows
             native.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
         (allocator, list)
     };
-    let mut hosts = Vec::with_capacity(backs.len());
-    for copy in backs {
+    let mut hosts = Vec::with_capacity(copies.len());
+    for copy in copies {
         let (heap, offset) = copy.host();
         let host = placed_buffer(native, heap, offset, TILE_BYTES, D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER)?;
-        let (source, at) = copy.source();
+        let (slab, at) = copy.source();
         // SAFETY: the list is open; both buffers are live and hold a whole tile at these offsets.
-        unsafe { list.CopyBufferRegion(&host, 0, source, at, TILE_BYTES) };
+        unsafe {
+            if into_copy {
+                list.CopyBufferRegion(slab, at, &host, 0, TILE_BYTES);
+            } else {
+                list.CopyBufferRegion(&host, 0, slab, at, TILE_BYTES);
+            }
+        }
         hosts.push(host);
     }
     // SAFETY: the list was recorded above on this thread.
@@ -623,14 +763,15 @@ pub(crate) fn report() {
         // SAFETY: the output has room for six values.
         unsafe { (exports.counts)(&mut xmem) };
     }
-    let [made, refused, touched, claimed, spare, refreshed] =
+    let [made, refused, touched, claimed, spare, refreshed, over, promoted] =
         core::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
-    let (live, never) = {
+    let (live, never, on_host) = {
         let registry = registry();
-        (registry.active.len(), registry.never.len())
+        let held = registry.slots.values().filter(|slot| slot.strong_count() != 0).count();
+        (registry.active.len(), registry.never.len(), held.saturating_sub(registry.active.len()))
     };
     crate::diagnostics::log(&format!(
-        "video-memory tiles: {live} live, {} MiB; made {made}, refused {refused}; refreshed {refreshed}; ended for a touch {touched}, a host import {claimed}, room {spare}; never {never}",
+        "video-memory tiles: {live} live, {} MiB; made {made}, refused {refused}; refreshed {refreshed}; ended for a touch {touched}, a host import {claimed}, room {spare}; made again {promoted}; without a copy {never}; over budget {over}; held tiles on the host {on_host}",
         USED.load(Ordering::Acquire) >> 20,
     ));
     crate::diagnostics::log(&format!(

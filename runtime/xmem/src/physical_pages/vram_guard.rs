@@ -38,7 +38,9 @@ use windows_sys::Win32::System::Memory::{
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, WaitForSingleObject};
 
+mod flush;
 mod home;
+mod promote;
 pub(crate) use home::before_unmap;
 pub(super) use home::write_home;
 
@@ -56,6 +58,10 @@ pub(super) enum State {
     Written,
     /// The GPU copies the copy back into the page; the event says when.
     Demoting(Arc<OwnedHandle>),
+    /// Every CPU view is inaccessible, and the GPU fills the copy from the
+    /// page after the GPU work queued before (`TuxBoxVramPromote`); the
+    /// event says when. Until then the page holds its own bytes.
+    Promoting(Arc<OwnedHandle>),
     /// The copy has the title view's address (`home`): the CPU and the GPU
     /// use it alone.
     Home(home::Home),
@@ -75,6 +81,10 @@ pub(super) struct Record {
     /// The D3D12 layer asked for the copy to be the page's home
     /// (`TuxBoxVramHome`): once guarded again, the page goes home again.
     pub(super) wants_home: bool,
+    /// The GPU's fill of the copy from the page (`TuxBoxVramPromote`), until
+    /// it has run: the copy holds nothing of the page before then, so a page
+    /// touched meanwhile may not be guarded again.
+    pub(super) fill: Option<Arc<OwnedHandle>>,
 }
 
 #[derive(Default)]
@@ -231,10 +241,13 @@ impl Guards {
             home::leave(self, token, home::Why::Kernel);
         }
         let record = self.tokens.get_mut(&token)?;
+        record.settle();
         match &record.state {
             State::Demoting(event) => return Some(event.clone()),
             State::Home(_) => return None,
             State::Guarded => Self::sync(record),
+            // The page holds its bytes: nothing to bring in.
+            State::Promoting(_) => {}
             State::Read if read => return None,
             State::Read => {}
             State::Written => return None,
@@ -342,7 +355,16 @@ fn after_copy_back(token: u64, event: &Arc<OwnedHandle>) {
 
 /// Guards `token`, shown by XMem's view `host`, with `copy` as the CPU's
 /// mapping of its GPU copy, and fills the copy from the page.
-pub(super) fn guard(pool: &Pool, guards: &mut Guards, host: usize, copy: usize) -> Result<(), &'static str> {
+///
+/// With `fill`, the GPU fills the copy instead, and sets the event once it
+/// has (`State::Promoting`).
+pub(super) fn guard(
+    pool: &Pool,
+    guards: &mut Guards,
+    host: usize,
+    copy: usize,
+    fill: Option<Arc<OwnedHandle>>,
+) -> Result<(), &'static str> {
     let token = pool.tile_token(host).ok_or("no tile")?;
     if guards.tokens.contains_key(&token) || guards.hosts.contains_key(&host) {
         return Err("already guarded");
@@ -383,16 +405,20 @@ pub(super) fn guard(pool: &Pool, guards: &mut Guards, host: usize, copy: usize) 
         list.push((view, old));
     }
     // No title view can change the page now; a touch waits for this lock.
-    // SAFETY: XMem's view and the copy each map `PAGE` bytes.
-    unsafe { core::ptr::copy_nonoverlapping(host as *const u8, copy as *mut u8, PAGE) };
+    let state = match fill.clone() {
+        Some(event) => State::Promoting(event),
+        None => {
+            // SAFETY: XMem's view and the copy each map `PAGE` bytes.
+            unsafe { core::ptr::copy_nonoverlapping(host as *const u8, copy as *mut u8, PAGE) };
+            State::Guarded
+        }
+    };
     for &(view, _) in &list {
         guards.views.insert(view, token);
         guards.known.insert(view);
     }
     guards.hosts.insert(host, token);
-    guards
-        .tokens
-        .insert(token, Record { host, copy, views: list, state: State::Guarded, base: None, wants_home: false });
+    guards.tokens.insert(token, Record { host, copy, views: list, state, base: None, wants_home: false, fill });
     guards.touched.reserve(1);
     LIVE.fetch_add(1, Ordering::AcqRel);
     Ok(())
@@ -516,7 +542,7 @@ pub(super) struct Reach {
 /// What XMem knows of the page the title maps at `address`, for a report:
 /// bit 0 mapped, 1 guarded (a record), 2 at home, 3 claimed by a host import,
 /// 4 guarded and untouched, 5 read, 6 written, 7 its copy going back, 8 a home
-/// wanted, 9 a kernel write in flight. 0 for no page.
+/// wanted, 9 a kernel write in flight, 10 its copy not yet filled. 0 for no page.
 #[unsafe(export_name = "TuxBoxVramPageState")]
 pub extern "system" fn page_state_export(address: u64) -> u32 {
     let Ok(address) = usize::try_from(address) else { return 0 };
@@ -540,6 +566,7 @@ pub extern "system" fn page_state_export(address: u64) -> u32 {
             State::Read => 1 << 5,
             State::Written => 1 << 6,
             State::Demoting(_) => 1 << 7,
+            State::Promoting(_) => 1 << 10,
         };
         if record.wants_home {
             state |= 1 << 8;
@@ -555,10 +582,11 @@ pub(super) fn copy_holds_bytes(token: u64) -> bool {
     if LIVE.load(Ordering::Acquire) == 0 {
         return false;
     }
-    lock()
-        .as_ref()
-        .and_then(|guards| guards.tokens.get(&token))
-        .is_some_and(|record| matches!(record.state, State::Guarded | State::Read | State::Demoting(_)))
+    lock().as_ref().and_then(|guards| guards.tokens.get(&token)).is_some_and(|record| match &record.state {
+        State::Guarded | State::Read | State::Demoting(_) => true,
+        State::Promoting(event) => promote::filled(event),
+        State::Written | State::Home(_) => false,
+    })
 }
 
 /// Before a kernel access to `tokens`, which does not fault, to read only
@@ -578,16 +606,11 @@ pub(super) fn kernel_access(reaches: Vec<Reach>, read: bool) {
 /// Returns 1, or 0 when the page cannot be guarded; then nothing changed.
 #[unsafe(export_name = "TuxBoxVramGuard")]
 pub extern "system" fn guard_export(host: u64, copy: u64) -> i32 {
-    HANDLER.call_once(|| {
-        // A guarded view fails a kernel write instead of faulting.
-        super::kernel_io::install();
-        // SAFETY: the handler only reads the exception record and this module's state.
-        unsafe { AddVectoredExceptionHandler(1, Some(fault)) };
-    });
+    install();
     let (Ok(host), Ok(copy)) = (usize::try_from(host), usize::try_from(copy)) else { return 0 };
     let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     let mut guards = lock();
-    match guard(&pool, guards.get_or_insert_with(Default::default), host, copy) {
+    match guard(&pool, guards.get_or_insert_with(Default::default), host, copy, None) {
         Ok(()) => {
             COUNTS[0].fetch_add(1, Ordering::Relaxed);
             1
@@ -597,6 +620,15 @@ pub extern "system" fn guard_export(host: u64, copy: u64) -> i32 {
             0
         }
     }
+}
+
+fn install() {
+    HANDLER.call_once(|| {
+        // A guarded view fails a kernel write instead of faulting.
+        super::kernel_io::install();
+        // SAFETY: the handler only reads the exception record and this module's state.
+        unsafe { AddVectoredExceptionHandler(1, Some(fault)) };
+    });
 }
 
 /// Notes that a host import reaches the title range `address..address +
@@ -653,6 +685,10 @@ pub extern "system" fn current_export(host: u64) -> i32 {
     let Some(guards) = guards.as_mut() else { return 0 };
     let Some(&token) = guards.hosts.get(&host) else { return 0 };
     let record = guards.tokens.get_mut(&token).expect("hosts names a live record");
+    record.settle();
+    if matches!(record.state, State::Promoting(_)) {
+        return 0;
+    }
     if matches!(record.state, State::Written) {
         if guards.claimed.contains(&token) {
             return 0;
@@ -738,12 +774,26 @@ pub extern "system" fn refresh_export(host: u64, keep: i32) -> i32 {
     let mut locked = lock();
     let Some(guards) = locked.as_mut() else { return 0 };
     let Some(&token) = guards.hosts.get(&host) else { return 0 };
-    if !matches!(guards.tokens[&token].state, State::Written) || guards.claimed.contains(&token) {
+    let record = guards.tokens.get_mut(&token).expect("hosts names a live record");
+    record.settle();
+    if record.fill.is_some() {
+        // Guarded now, the next touch would bring in a copy not yet filled.
+        return 0;
+    }
+    let read = match guards.tokens[&token].state {
+        State::Written => false,
+        State::Read => true,
+        State::Guarded | State::Demoting(_) | State::Promoting(_) | State::Home(_) => return 0,
+    };
+    if guards.claimed.contains(&token) {
         return 0;
     }
     let guardable = may_guard(&pool, guards, token, host);
     if keep == 0 && guardable {
         return 0;
+    }
+    if read {
+        return guard_read_again(&pool, guards, token, host);
     }
     let list = if guardable { guard_again(&pool, guards, token, host) } else { None };
     let Some(list) = list else {
@@ -757,6 +807,23 @@ pub extern "system" fn refresh_export(host: u64, keep: i32) -> i32 {
     record.state = State::Guarded;
     if record.wants_home {
         home::enter_again(&pool, guards, token);
+    }
+    1
+}
+
+/// Guards `token`, a page the CPU only read, again. The CPU stored nothing,
+/// so nothing is brought in, and GPU writes to the copy since the read stay;
+/// a later touch copies them in first, as for any guarded page. Each view
+/// keeps the protection it had before its first guard, not the read-only one
+/// the read left. A page something unguarded may write ends its copy instead.
+fn guard_read_again(pool: &Pool, guards: &mut Guards, token: u64, host: usize) -> i32 {
+    let Some(list) = guard_again(pool, guards, token, host) else { return 0 };
+    let before: HashMap<usize, PAGE_PROTECTION_FLAGS> = guards.tokens[&token].views.iter().copied().collect();
+    let list = list.into_iter().map(|(view, now)| (view, before.get(&view).copied().unwrap_or(now))).collect();
+    let record = guards.rebook(token, list);
+    record.state = State::Guarded;
+    if record.wants_home {
+        home::enter_again(pool, guards, token);
     }
     1
 }
@@ -862,7 +929,8 @@ pub extern "system" fn demote_export(host: u64, event: HANDLE) -> i32 {
     home::leave(guards, token, home::Why::Demoted);
     let record = guards.tokens.get_mut(&token).expect("hosts names a live record");
     match record.state {
-        State::Guarded | State::Read => {
+        // A copy not yet filled goes back after its fill, on the same queue.
+        State::Guarded | State::Read | State::Promoting(_) => {
             let Some(own) = own_event(event) else {
                 // Without an event nothing could wait: lift the guard now.
                 Guards::sync(record);
@@ -966,9 +1034,14 @@ pub(super) unsafe extern "system" fn fault(info: *mut EXCEPTION_POINTERS) -> i32
         return if lifted { CONTINUE_EXECUTION } else { CONTINUE_SEARCH };
     };
     let entry = guards.tokens.get_mut(&token).expect("views names a live record");
+    entry.settle();
     let wait = match &entry.state {
-        State::Guarded => {
-            Guards::sync(entry);
+        State::Guarded if !write && step_over_flush(info) => return CONTINUE_EXECUTION,
+        State::Guarded | State::Promoting(_) => {
+            // A copy not yet filled holds nothing the page lacks.
+            if matches!(entry.state, State::Guarded) {
+                Guards::sync(entry);
+            }
             // Before any view lets a store through.
             if write {
                 Guards::begin_writes(entry);
@@ -1008,6 +1081,24 @@ pub(super) unsafe extern "system" fn fault(info: *mut EXCEPTION_POINTERS) -> i32
     CONTINUE_EXECUTION
 }
 
+/// Steps the faulting thread over a cache-line flush (`flush`): true when the
+/// instruction at its `Rip` is one.
+fn step_over_flush(info: *mut EXCEPTION_POINTERS) -> bool {
+    // SAFETY: the system passes a valid context for the duration of the fault.
+    let Some(context) = (unsafe { info.as_ref() }).and_then(|info| unsafe { info.ContextRecord.as_mut() }) else {
+        return false;
+    };
+    // SAFETY: `Rip` is the faulting instruction, on an executable page.
+    let Some(length) = flush::flush_len(unsafe { flush::code_at(context.Rip) }) else { return false };
+    context.Rip += length as u64;
+    flush::note_skipped();
+    true
+}
+
 #[cfg(test)]
 #[path = "../tests/vram_guard.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../tests/vram_promote.rs"]
+mod promote_tests;

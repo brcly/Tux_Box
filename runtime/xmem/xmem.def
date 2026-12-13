@@ -79,6 +79,7 @@ EXPORTS
     TuxBoxVramHomeCounts PRIVATE
     TuxBoxVramPageState PRIVATE
     TuxBoxVramPending PRIVATE
+    TuxBoxVramPromote PRIVATE
     TuxBoxVramProtection PRIVATE
     TuxBoxVramRefresh PRIVATE
     TuxBoxVramTouched PRIVATE

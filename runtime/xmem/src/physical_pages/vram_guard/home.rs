@@ -375,7 +375,7 @@ pub extern "system" fn address_export(host: u64) -> u64 {
     let Some(record) = guards.hosts.get(&host).and_then(|token| guards.tokens.get(token)) else { return 0 };
     match record.state {
         State::Home(home) => home.title as u64,
-        State::Guarded | State::Read | State::Written | State::Demoting(_) => record.copy as u64,
+        State::Guarded | State::Read | State::Written | State::Demoting(_) | State::Promoting(_) => record.copy as u64,
     }
 }
 
@@ -412,7 +412,10 @@ pub unsafe extern "system" fn copy_access_export(
     let Some(&token) = guards.hosts.get(&host) else { return 0 };
     let claimed = guards.claimed.contains(&token);
     let record = guards.tokens.get_mut(&token).expect("hosts names a live record");
+    record.settle();
     let (at, home) = match &record.state {
+        // The copy is not filled yet: the page holds the bytes.
+        State::Promoting(_) => return 0,
         State::Home(home) => (home.title, true),
         State::Written if claimed => return 0,
         State::Written => {

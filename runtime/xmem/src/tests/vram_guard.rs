@@ -11,17 +11,17 @@ use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentProcess, Set
 
 /// One section page mapped in a CPU aperture, its GPU tile, and a buffer
 /// standing for the CPU's mapping of its copy in video memory.
-struct Page {
-    cpu: *mut u8,
+pub(super) struct Page {
+    pub(super) cpu: *mut u8,
     token: u64,
-    host: *mut u8,
+    pub(super) host: *mut u8,
     hold: u64,
-    copy: *mut u8,
+    pub(super) copy: *mut u8,
     _serial: std::sync::MutexGuard<'static, ()>,
 }
 
 impl Page {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let serial = crate::physical_pages::backing_mode(true);
         let mut token = 0u64;
         let mut count = 1;
@@ -41,17 +41,17 @@ impl Page {
         guard_export(self.host as u64, self.copy as u64)
     }
 
-    fn read(&self, offset: usize) -> u8 {
+    pub(super) fn read(&self, offset: usize) -> u8 {
         // SAFETY: inside the mapped page; a guard's fault is resolved by its handler.
         unsafe { self.cpu.add(offset).read_volatile() }
     }
 
-    fn write(&self, offset: usize, value: u8) {
+    pub(super) fn write(&self, offset: usize, value: u8) {
         // SAFETY: as above.
         unsafe { self.cpu.add(offset).write_volatile(value) };
     }
 
-    fn touched(&self) -> Vec<u64> {
+    pub(super) fn touched(&self) -> Vec<u64> {
         let mut out = [0u64; 8];
         let count = unsafe { touched_export(out.as_mut_ptr(), 8) } as usize;
         out[..count].to_vec()
@@ -1024,5 +1024,79 @@ fn a_single_run_import_of_a_guarded_page_opens_it_with_the_copys_bytes_first() {
     release_physical_backing(hold);
     assert_ne!(info.Protect, windows_sys::Win32::System::Memory::PAGE_NOACCESS, "the import's view is open");
     assert_eq!(brought, 0x5a, "the page holds what the GPU wrote to its copy");
+    let _ = page.touched();
+}
+
+#[test]
+fn cache_line_flushes_are_told_from_other_instructions() {
+    use super::flush::flush_len;
+    // clwb [rax], clflushopt [rcx], clflush [rax], each with what follows.
+    assert_eq!(flush_len(&[0x66, 0x0f, 0xae, 0x30, 0x90]), Some(4));
+    assert_eq!(flush_len(&[0x66, 0x0f, 0xae, 0x39, 0x90]), Some(4));
+    assert_eq!(flush_len(&[0x0f, 0xae, 0x38, 0x90]), Some(3));
+    // REX, SIB, displacements and RIP-relative operands.
+    assert_eq!(flush_len(&[0x66, 0x41, 0x0f, 0xae, 0x30]), Some(5));
+    assert_eq!(flush_len(&[0x66, 0x0f, 0xae, 0x34, 0x24]), Some(5));
+    assert_eq!(flush_len(&[0x66, 0x0f, 0xae, 0x70, 0x40]), Some(5));
+    assert_eq!(flush_len(&[0x66, 0x0f, 0xae, 0xb0, 1, 2, 3, 4]), Some(8));
+    assert_eq!(flush_len(&[0x66, 0x0f, 0xae, 0x35, 1, 2, 3, 4]), Some(8));
+    assert_eq!(flush_len(&[0x66, 0x0f, 0xae, 0x34, 0x25, 1, 2, 3, 4]), Some(9));
+    // xsaveopt [rax] stores; mfence and sfence have no memory operand; a load is a load.
+    assert_eq!(flush_len(&[0x0f, 0xae, 0x30]), None);
+    assert_eq!(flush_len(&[0x0f, 0xae, 0xf0]), None);
+    assert_eq!(flush_len(&[0x0f, 0xae, 0xf8]), None);
+    assert_eq!(flush_len(&[0x8b, 0x00]), None);
+    // Cut short by the end of the code page.
+    assert_eq!(flush_len(&[0x66, 0x0f, 0xae, 0xb0, 1, 2]), None);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "calls VirtualAlloc, which Miri cannot emulate")]
+fn a_cache_line_flush_of_a_guarded_page_keeps_its_copy() {
+    let page = Page::new();
+    assert_eq!(page.guard(), 1);
+    let before = super::flush::skipped();
+    let line = unsafe { page.cpu.add(256) };
+    // SAFETY: each instruction only writes back the line at `line`, inside the
+    // mapped page; its guard's fault is resolved by the handler.
+    unsafe {
+        core::arch::asm!("clwb [{0}]", in(reg) line, options(nostack));
+        core::arch::asm!("clflushopt [{0}]", in(reg) line, options(nostack));
+        core::arch::asm!("clflush [{0}]", in(reg) line, options(nostack));
+    }
+    assert_eq!(super::flush::skipped() - before, 3, "each flush faulted and was stepped over");
+    assert_eq!(page.touched(), [], "a flush is not a touch");
+    // The copy still holds the page: a real read afterwards sees what the GPU wrote.
+    unsafe { page.copy.add(256).write(0x5a) };
+    assert_eq!(page.read(256), 0x5a, "the page was still guarded");
+    assert_eq!(page.touched(), [page.host as u64]);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "calls VirtualAlloc, which Miri cannot emulate")]
+fn a_page_the_cpu_read_is_guarded_again_and_keeps_the_gpu_writes() {
+    let page = Page::new();
+    let protection = || {
+        let mut info = unsafe { core::mem::zeroed::<windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION>() };
+        unsafe { windows_sys::Win32::System::Memory::VirtualQuery(page.cpu.cast(), &mut info, size_of_val(&info)) };
+        info.Protect
+    };
+    let open = protection();
+    assert_eq!(page.guard(), 1);
+    unsafe { page.copy.add(8).write(0x22) };
+    assert_eq!(page.read(8), 0x22, "a read sees the GPU's write");
+    assert_eq!(page.touched(), [page.host as u64]);
+    // GPU work still running writes the copy after the read.
+    unsafe { page.copy.add(40).write(0x66) };
+    assert_eq!(refresh_export(page.host as u64, 1), 1, "a read page keeps its copy");
+    assert!(holds_view(page.cpu as usize), "and is guarded again");
+    assert_eq!(unsafe { page.copy.add(40).read() }, 0x66, "nothing is brought in over the GPU's write");
+    unsafe { page.copy.add(8).write(0x33) };
+    assert_eq!(page.read(8), 0x33, "the next read sees the GPU's later write");
+    assert_eq!(page.read(40), 0x66);
+    assert_eq!(page.touched(), [page.host as u64]);
+    // A write after the read still works, and the view gets its own protection back.
+    page.write(16, 0x44);
+    assert_eq!(protection(), open, "the view has the protection it had before any guard");
     let _ = page.touched();
 }
