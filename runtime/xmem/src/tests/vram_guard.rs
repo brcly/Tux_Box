@@ -1100,3 +1100,26 @@ fn a_page_the_cpu_read_is_guarded_again_and_keeps_the_gpu_writes() {
     assert_eq!(protection(), open, "the view has the protection it had before any guard");
     let _ = page.touched();
 }
+
+/// The title maps a guarded page at a second address (runs 593–594: 830 pages
+/// under the heaviest compute shaders lost their copies this way during
+/// loading, and the full budget never gave them back). The copy stays, and
+/// the new view is guarded like the first.
+#[test]
+#[cfg_attr(miri, ignore = "calls VirtualAlloc, which Miri cannot emulate")]
+fn a_guarded_page_mapped_again_keeps_its_copy_and_guards_the_new_view() {
+    let page = Page::new();
+    assert_eq!(page.guard(), 1);
+    // The GPU writes the copy only.
+    unsafe { page.copy.add(8).write(0x22) };
+    let second: *mut u8 = unsafe { virtual_alloc(ptr::null_mut(), PAGE, 0x2040_2000, 0x23, 0x2404) }.cast();
+    assert!(!second.is_null());
+    assert_eq!(unsafe { map(second.cast(), 1, &page.token) }, second.cast());
+    assert_eq!(page.touched(), [], "a new view is not a touch");
+    assert_eq!(unsafe { page.host.add(8).read() }, 0, "the copy was not brought back");
+    // SAFETY: inside the mapped view; the guard's fault brings the copy's bytes in.
+    assert_eq!(unsafe { second.add(8).read_volatile() }, 0x22, "a read through the new view sees the GPU's write");
+    assert_eq!(page.touched(), [page.host as u64], "and is a touch");
+    assert_eq!(unsafe { map(second.cast(), 1, ptr::null()) }, second.cast());
+    assert_ne!(unsafe { VirtualFree(second.cast(), 0, MEM_RELEASE) }, 0);
+}

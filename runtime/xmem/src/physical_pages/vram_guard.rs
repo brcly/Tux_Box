@@ -40,6 +40,7 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, WaitForSingleObje
 
 mod flush;
 mod home;
+mod new_view;
 mod promote;
 pub(crate) use home::before_unmap;
 pub(super) use home::write_home;

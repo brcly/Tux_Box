@@ -311,7 +311,7 @@ impl Pool {
         page.aliases += 1;
         page.cpu_views += 1;
         page.backing = PageBacking::SharedSection;
-        self.set_mapping(at, token);
+        self.set_section_mapping(at, token);
         self.apertures.entry(base).or_insert((extent, 0)).1 += 1;
         self.mapped_at(at, token);
         Ok(true)
@@ -365,7 +365,7 @@ impl Pool {
             p.cpu_views += 1;
             p.has_section_data = true;
             p.backing = PageBacking::SharedSection;
-            self.set_mapping(start + i * PAGE, token);
+            self.set_section_mapping(start + i * PAGE, token);
             self.mapped_at(start + i * PAGE, token);
         }
         Ok(true)
