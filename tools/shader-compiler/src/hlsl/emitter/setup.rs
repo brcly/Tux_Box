@@ -283,6 +283,7 @@ impl<'a> Emitter<'a> {
             // in the same register still occupies an attribute slot; d26fd88ff8712f9e).
             pulled_attrs: BTreeSet::new(),
             pixel_wave: false,
+            pixel_host_wave: false,
             straight_pixel_quad: None,
             quad_coverage: false,
             dispatched: false,

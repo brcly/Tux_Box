@@ -487,3 +487,40 @@ fn converge_only_execz_arms_with_predicated_quad_broadcasts() {
         assert_eq!(code[0].mnemonic, if converged { "s_nop" } else { &original });
     }
 }
+
+mod wave_or {
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/support/pixel_wave_or_fixture.rs"));
+}
+
+/// A console pixel wave holds whichever quads were ready, so a 64-lane OR in a
+/// pixel program runs over the host wave instead of being refused (run 589:
+/// the last null stand-in, PS 52e73faa).
+#[test]
+fn a_pixel_wave_or_runs_over_the_host_wave() {
+    let t = super::super::translate(&pixel(&wave_or::words(0x38))).expect("translated");
+    assert_eq!(t.profile, "ps_6_6");
+    assert_eq!(t.required_wave_size, None);
+    assert_eq!(t.hlsl.matches("WaveActiveBitOr(").count(), 1, "{}", t.hlsl);
+    assert!(!t.hlsl.contains("WaveReadLaneAt"), "{}", t.hlsl);
+}
+
+/// Repeating an XOR changes its value, so the steps after the first cannot
+/// keep the whole-wave result.
+#[test]
+fn a_pixel_wave_xor_keeps_its_refusal() {
+    let error = super::super::translate(&pixel(&wave_or::words(0x3a))).err().expect("refused");
+    assert_eq!(error, "wave operation requires complete 64-lane compute waves");
+}
+
+/// Any other read of a lane keeps the guest's width.
+#[test]
+fn host_wave_reductions_admit_only_the_reduction_and_first_lane_reads() {
+    let words = wave_or::words(0x38);
+    let mut code = lowered(&words);
+    assert!(host_wave_reductions(&code));
+    // The reduction's own lane-0 read, as a plain read after it.
+    let mut lane_read = code.iter().rfind(|i| i.op == super::super::wave_sum::READ_LANE).expect("lane read").clone();
+    lane_read.op = 0x360;
+    code.insert(code.len() - 1, lane_read);
+    assert!(!host_wave_reductions(&code));
+}

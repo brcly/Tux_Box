@@ -168,7 +168,7 @@ impl<'a> Emitter<'a> {
             return self.emit_dpp_reduce(&m, s, d, ins);
         }
         if ins.enc == Enc::Vop3 && ins.op == wave_sum::READ_LANE {
-            if self.pixel_wave {
+            if self.pixel_wave || self.pixel_host_wave {
                 if self.pixel_sum && s[1] == Opnd::ConstInt(32) {
                     return self.ws(&d, "0u");
                 }

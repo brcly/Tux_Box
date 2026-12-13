@@ -186,6 +186,47 @@ pub(super) fn wave_refusal(width: u32, guard: Option<&str>) -> String {
     }
 }
 
+/// Whether a pixel program crosses lanes only through whole-wave AND, OR, MIN
+/// or MAX reductions (`wave_sum::lower`) and first-lane reads, so the host's
+/// own wave can run each reduction (`Emitter::pixel_host_wave`).
+///
+/// The console packs whichever quads are ready into a pixel wave, and a wave
+/// may be partly empty, so a pixel program cannot depend on which pixels share
+/// its wave. The host wave is one such grouping. These operations repeat
+/// without changing the result, so the steps after the first, which are only
+/// partial results, can keep the whole-wave value.
+pub(super) fn host_wave_reductions(code: &[Insn]) -> bool {
+    let reduction = |ins: &Insn| {
+        ins.enc == Enc::Vop2
+            && ins.op == wave_sum::DPP_REDUCE
+            && matches!(
+                ins.mnemonic.as_str(),
+                "v_and_b32" | "v_or_b32" | "v_min_u32" | "v_max_u32" | "v_min_i32" | "v_max_i32"
+            )
+    };
+    code.iter().any(reduction)
+        && code.iter().enumerate().all(|(at, ins)| {
+            let m = ins.mnemonic.as_str();
+            if ins.op == wave_sum::DPP_REDUCE {
+                return reduction(ins);
+            }
+            if ins.enc == Enc::Vop3 && ins.op == wave_sum::READ_LANE {
+                return true;
+            }
+            // The cross-row step `wave_sum::lower` matched after the last row step.
+            if matches!(m, "v_permlane16_b32" | "v_permlanex16_b32") {
+                return at.checked_sub(1).is_some_and(|p| code[p].op == wave_sum::DPP_REDUCE && code[p].aux.imm == 3);
+            }
+            !is_quad_exchange(ins)
+                && !m.starts_with("tb_")
+                && !matches!(ins.src.first(), Some(Opnd::Raw(233 | 234 | 250)))
+                && ![wave_sum::DPP8_EXCHANGE, wave_sum::DPP_SCAN, super::OP_LOCAL_EXTREMA].contains(&ins.op)
+                && !["v_readlane", "v_writelane", "v_mbcnt", "ds_swizzle", "ds_permute", "ds_bpermute"]
+                    .iter()
+                    .any(|p| m.starts_with(p))
+        })
+}
+
 /// Operations whose emission reads another lane of the host wave.
 fn observes_other_lanes(ins: &Insn) -> bool {
     ins.op == wave_sum::DPP_REDUCE

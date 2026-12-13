@@ -698,6 +698,9 @@ struct Emitter<'a> {
     pulled_attrs: BTreeSet<usize>,
     /// Each pixel is a wave of its own.
     pixel_wave: bool,
+    /// The host wave runs each whole-wave reduction of a pixel program
+    /// (`pixel_quad::host_wave_reductions`).
+    pixel_host_wave: bool,
     /// Entry WQM proven to dominate converged nonheap pixel axis swaps.
     straight_pixel_quad: Option<usize>,
     /// A pixel program lowered per quad whose guards test a count over the

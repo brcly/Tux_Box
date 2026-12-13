@@ -755,6 +755,16 @@ pub(super) fn prepare_stage<'a>(
                 )
         });
     let required_wave_size = if em.pixel_wave { None } else { required_wave_size };
+    // Reductions alone keep their width through the control-flow check, then run in the host wave.
+    let host_wave = is_ps
+        && !em.pixel_wave
+        && scan_width.is_none()
+        && register_wave_size.is_none()
+        && !requires_ballot
+        && em.vote_uses.is_empty()
+        && em.mask_ballots.is_none()
+        && wave_alloc_width.is_none()
+        && pixel_quad::host_wave_reductions(&em.insns);
     let required_wave_size = required_wave_size
         .or(scan_width)
         .or(register_wave_size)
@@ -967,9 +977,13 @@ pub(super) fn prepare_stage<'a>(
                 .and_then(|n| n.checked_mul(z))
                 .is_some_and(|n| n % width == 0 || partial_election && n > 0 && n < width)
         {
-            // A pixel program refused only because its exchanges are guarded says
-            // which guard blocked the per-quad lowering.
-            return Err(pixel_quad::wave_refusal(width, per_quad_guard.as_deref()));
+            if !host_wave {
+                // A pixel program refused only because its exchanges are guarded says
+                // which guard blocked the per-quad lowering.
+                return Err(pixel_quad::wave_refusal(width, per_quad_guard.as_deref()));
+            }
+            em.pixel_host_wave = true;
+            em.required_wave_size = None;
         }
     }
     em.portable_wave64 = (straight_exchange

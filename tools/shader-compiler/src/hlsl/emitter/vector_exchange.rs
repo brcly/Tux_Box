@@ -133,7 +133,7 @@ impl<'a> Emitter<'a> {
             return Err("permlane16 modifiers unsupported".into());
         }
         let (value, lo, hi) = (r(&s[0])?, r(&s[1])?, r(&s[2])?);
-        if self.pixel_wave {
+        if self.pixel_wave || self.pixel_host_wave {
             return self.wv(&d, if self.pixel_sum { "0u" } else { &value });
         }
         if self.portable_wave64 {
@@ -258,6 +258,28 @@ impl<'a> Emitter<'a> {
             // The other lanes hold the identity, so each step keeps this one's value.
             self.pixel_sum = m.starts_with("v_add");
             return self.wv(&d, &acc);
+        }
+        if self.pixel_host_wave {
+            // The first step reduces the whole host wave; repeating the operation on
+            // that value changes nothing (see `pixel_quad::host_wave_reductions`).
+            if ins.aux.imm != 0 {
+                return self.wv(&d, &acc);
+            }
+            // Per-invocation dispatch cannot bring the wave's pixels to the reduction together.
+            if self.dispatched && !self.whole_wave_dispatch {
+                return Err("host-wave reduction in a block-dispatched program".into());
+            }
+            let whole = match m {
+                "v_and_b32" => format!("WaveActiveBitAnd({acc})"),
+                "v_or_b32" => format!("WaveActiveBitOr({acc})"),
+                "v_min_u32" => format!("WaveActiveMin({acc})"),
+                "v_max_u32" => format!("WaveActiveMax({acc})"),
+                "v_min_i32" => format!("asuint(WaveActiveMin(asint({acc})))"),
+                "v_max_i32" => format!("asuint(WaveActiveMax(asint({acc})))"),
+                _ => return Err("invalid host-wave reduction".into()),
+            };
+            self.line(&format!("uint t{t} = {whole};"));
+            return self.wv(&d, &format!("t{t}"));
         }
         let id = if self.portable_wave64 {
             wave_sum::portable_lane_id(compute_group(self.ex))
