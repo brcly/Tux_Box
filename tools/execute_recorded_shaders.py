@@ -30,6 +30,10 @@ BATCH = 48
 # and skip the other: a hang there is a result, not a loaded host.
 CASE_LIMIT = None
 RETRY_HANGS = True
+# vkd3d-proton builds a pipeline on the thread that creates it, and a large
+# program recurses deeply there: on the default 1 MB stack the runner died and
+# its case read as a hang. 256 MB is reserved, not committed.
+GUEST_LINK = ("/STACK:268435456",)
 
 
 def compute_requests(requests):
@@ -118,7 +122,8 @@ def run_guest(names, staged, work, host, timeout_per_case=20, repeats=0):
         if CASE_LIMIT:
             (trial / "limit.txt").write_text(f"{CASE_LIMIT}\n")
         _, status, text = run_gpu_guest(GUEST, "execute-shaders.exe", trial, trial, host["proton"], host["prefix"],
-                                        None, host["compiler_dir"], timeout=timeout_per_case * len(batch) + 60)
+                                        None, host["compiler_dir"], link_libraries=GUEST_LINK,
+                                        timeout=timeout_per_case * len(batch) + 60)
         # Each launch copies the prefix; only the outputs are kept.
         shutil.rmtree(trial / "prefix", ignore_errors=True)
         raw = (trial / "result.txt").read_text(errors="replace") if (trial / "result.txt").exists() else ""
@@ -153,7 +158,7 @@ def probe_waves(work, host):
     (trial / "cases.txt").write_text("")
     from frosty_gpu_guest import run_gpu_guest
     _, status, fields = run_gpu_guest(GUEST, "execute-shaders.exe", trial, trial, host["proton"], host["prefix"],
-                                      None, host["compiler_dir"], timeout=60)
+                                      None, host["compiler_dir"], link_libraries=GUEST_LINK, timeout=60)
     shutil.rmtree(trial / "prefix", ignore_errors=True)
     if "wave_lanes_max" not in fields:
         raise SystemExit(f"the shader runner did not start (exit {status}); see {trial / 'gpu.log'}")

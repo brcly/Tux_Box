@@ -174,5 +174,50 @@ class Compare(unittest.TestCase):
                                                      ("failed: compute pipeline failed: N", 1)])
 
 
+
+class Runner(unittest.TestCase):
+    """Building a large program can recurse deeply on the calling thread: with the
+    default 1 MB stack the runner died and its cases read as hangs."""
+
+    def launches(self, run):
+        import sys
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        root = Path(__file__).resolve().parents[1]
+        sys.path.insert(0, str(root / "tools"))
+        import execute_recorded_shaders as recorded
+        import frosty_gpu_guest
+        seen = []
+
+        def guest(source, name, trial, *args, link_libraries=(), **kwargs):
+            seen.append(tuple(link_libraries))
+            (trial / "result.txt").write_text("adapter=10de:2705\nwave_lanes_max=32\nbegin=c\nc_ok=1\n")
+            return None, 0, {"wave_lanes_max": "32"}
+
+        with tempfile.TemporaryDirectory() as work, mock.patch.object(frosty_gpu_guest, "run_gpu_guest", guest):
+            host = {"proton": Path(work), "prefix": Path(work), "compiler_dir": Path(work)}
+            run(recorded, Path(work), host)
+        return seen
+
+    def assert_large_stack(self, flags):
+        stacks = [int(flag.split(":")[1].split(",")[0]) for flag in flags if flag.upper().startswith("/STACK:")]
+        self.assertEqual(len(stacks), 1, flags)
+        self.assertGreaterEqual(stacks[0], 64 << 20)
+
+    def test_every_case_batch_links_the_runner_with_a_large_stack(self):
+        def run(recorded, work, host):
+            staged = work / "staged"
+            staged.mkdir()
+            recorded.run_guest(["c"], staged, work / "runs", host)
+        seen = self.launches(run)
+        self.assertEqual(len(seen), 1)
+        self.assert_large_stack(seen[0])
+
+    def test_the_wave_probe_links_the_runner_with_a_large_stack(self):
+        seen = self.launches(lambda recorded, work, host: recorded.probe_waves(work, host))
+        self.assertEqual(len(seen), 1)
+        self.assert_large_stack(seen[0])
+
 if __name__ == "__main__":
     unittest.main()
