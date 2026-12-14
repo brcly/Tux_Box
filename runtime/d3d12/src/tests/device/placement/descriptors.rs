@@ -334,6 +334,28 @@ fn one_clear_takes_many_spans_and_leaves_the_views_between_them() {
 }
 
 #[test]
+fn publishing_slots_replaces_in_order_and_retires_old_views() {
+    use crate::device::shader_buffers::BufferUse;
+    let map = Arc::new(DescriptorMap::noting(|value: &u32, uses| {
+        uses.push(BufferUse::new(u64::from(*value) << 12, 4, *value == 2));
+    }));
+    let range = map.as_heap(heap(4));
+    map.store(slot(0), Some(1));
+    map.store(slot(2), Some(2));
+    let captured = range.capture(slot(0));
+    map.store(slot(0), None);
+    let expired = range.publish_slots(vec![(slot(1), Some(2)), (slot(2), None), (slot(1), captured)]);
+    assert!(expired.is_empty());
+    assert_eq!(map.entries(heap(4)), [(slot(1), 1)]);
+    assert!(!map.reach(&[heap(4)]).write);
+    assert_eq!(map.1.lock().unwrap().iter().map(|(_, v)| *v).collect::<Vec<_>>(), [1, 2, 2]);
+    // An all-null table must also remove any previous tracking.
+    drop(range.publish_slots(vec![(slot(1), None)]));
+    assert!(map.entries(heap(4)).is_empty());
+    assert!(map.reach(&[heap(4)]).heaps[0].is_empty());
+}
+
+#[test]
 fn a_copy_between_untracked_slots_takes_only_the_views_lock() {
     let map = Arc::new(DescriptorMap::<PlacedView<u32>>::default());
     let a = Arc::new(1);

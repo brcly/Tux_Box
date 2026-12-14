@@ -304,6 +304,10 @@ impl Arena {
         };
         let inline_started = Instant::now();
         let mut records = Vec::new();
+        // These slots are private until fresh_inline_table publishes the table.
+        // Capture the tracking data under the same version guard as the native
+        // copy, then update each map once with no source or table locks held.
+        let (mut imported, mut placed, mut scenes) = (Vec::new(), Vec::new(), Vec::new());
         let mut materialized = 0;
         for index in active.iter().flat_map(|range| range.clone().take_while(|&i| i < length)) {
             let index = index as usize;
@@ -316,10 +320,18 @@ impl Arena {
                 hook(self);
             }
             let destination = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: native.visible_cpu_start + at * self.stride };
-            if self.copy_record(record, |source| self.copy_native_view(destination, source, retired)) {
+            if self.copy_record(record, |source| {
+                imported.push((destination.ptr, native.imported.capture(source.ptr)));
+                placed.push((destination.ptr, native.placed.capture(source.ptr)));
+                scenes.push((destination.ptr, native.scenes.capture(source.ptr)));
+                self.write_view(native, destination, source);
+            }) {
                 materialized += usize::from(record.source != cell || INLINE_BYTES != self.stride);
             } else if record == InlineDescriptor::default() {
-                self.null_view(destination, retired);
+                imported.push((destination.ptr, None));
+                placed.push((destination.ptr, None));
+                scenes.push((destination.ptr, None));
+                Self::write_null(native, destination);
             } else {
                 if crate::diagnostics::display::trace_views() {
                     crate::diagnostics::log_once(&std::sync::Once::new(), || {
@@ -333,6 +345,9 @@ impl Arena {
             }
             records.push((at, record));
         }
+        retired.imported.extend(native.imported.publish_slots(imported));
+        retired.placed.extend(native.placed.publish_slots(placed));
+        retired.scenes.extend(native.scenes.publish_slots(scenes));
         super::lock_stats::INLINE_NS.fetch_add(super::lock_stats::nanos(inline_started.elapsed()), Ordering::Relaxed);
         if materialized != 0 {
             static FIRST: std::sync::Once = std::sync::Once::new();

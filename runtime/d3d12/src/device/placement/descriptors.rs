@@ -184,6 +184,32 @@ impl<V: 'static> DescriptorRange<V> {
 }
 
 impl<V: Clone + 'static> DescriptorRange<V> {
+    /// Capture one native slot while the caller still holds its source version.
+    pub(crate) fn capture(&self, src: usize) -> Option<V> {
+        self.views.lookup(src)
+    }
+
+    /// Publish a new table's private native slots with one write lock. A slot
+    /// can occur more than once when active ranges overlap. Apply in copy order.
+    pub(crate) fn publish_slots(&self, slots: Vec<(usize, Option<V>)>) -> Vec<V> {
+        if slots.iter().all(|(_, value)| value.is_none()) {
+            let views = shared(&self.views.0);
+            if views.is_empty() || slots.iter().all(|(handle, _)| !views.contains_key(handle)) {
+                return Vec::new();
+            }
+        }
+        let mut replaced = Vec::new();
+        {
+            let mut views = exclusive(&self.views.0);
+            for (handle, value) in slots {
+                if let Some(old) = self.views.replace(&mut views, handle, value) {
+                    replaced.push(old);
+                }
+            }
+        }
+        if replaced.is_empty() { Vec::new() } else { self.views.retire_deferred(replaced) }
+    }
+
     pub(crate) fn copy_to_deferred(&self, stride: usize, dst: usize, src: usize, count: u32) -> Vec<V> {
         self.views.copy_deferred(stride, std::iter::once((dst, count)), std::iter::once((src, count)))
     }
@@ -502,22 +528,23 @@ impl<V: Clone + 'static> DescriptorMap<V> {
     }
 
     pub(crate) fn store(&self, handle: usize, value: Option<V>) {
-        let old = {
-            let mut views = exclusive(&self.0);
-            lock(&self.2).set(handle, value.as_ref().map(|value| self.uses(value)).unwrap_or_default());
-            let identity = value.as_ref().and_then(|value| Some((self.identity(value)?, value)));
-            if let Some((identity, value)) = identity {
-                lock(&self.4).add(handle, identity, value);
-            }
-            let old = if let Some(value) = value { views.insert(handle, value) } else { views.remove(&handle) };
-            if let Some(identity) = old.as_ref().and_then(|old| self.identity(old)) {
-                lock(&self.4).take(handle, identity);
-            }
-            old
-        };
+        let old = self.replace(&mut exclusive(&self.0), handle, value);
         if old.is_some() {
             self.retire(old);
         }
+    }
+
+    fn replace(&self, views: &mut BTreeMap<usize, V>, handle: usize, value: Option<V>) -> Option<V> {
+        lock(&self.2).set(handle, value.as_ref().map(|value| self.uses(value)).unwrap_or_default());
+        let identity = value.as_ref().and_then(|value| Some((self.identity(value)?, value)));
+        if let Some((identity, value)) = identity {
+            lock(&self.4).add(handle, identity, value);
+        }
+        let old = if let Some(value) = value { views.insert(handle, value) } else { views.remove(&handle) };
+        if let Some(identity) = old.as_ref().and_then(|old| self.identity(old)) {
+            lock(&self.4).take(handle, identity);
+        }
+        old
     }
 
     pub(crate) fn heap(

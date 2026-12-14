@@ -777,7 +777,11 @@ impl Arena {
         retired.imported.extend(native.imported.copy_to_deferred(stride, to.ptr, from.ptr, 1));
         retired.placed.extend(native.placed.copy_to_deferred(stride, to.ptr, from.ptr, 1));
         retired.scenes.extend(native.scenes.copy_to_deferred(stride, to.ptr, from.ptr, 1));
-        crate::diagnostics::display::copy_texture_views(to.ptr, from.ptr, 1, stride);
+        self.write_view(native, to, from);
+    }
+
+    fn write_view(&self, native: &NativeArena, to: D3D12_CPU_DESCRIPTOR_HANDLE, from: D3D12_CPU_DESCRIPTOR_HANDLE) {
+        crate::diagnostics::display::copy_texture_views(to.ptr, from.ptr, 1, self.stride);
         // SAFETY: `to` is a slot of this arena's live visible heap, and `from` a live descriptor its caller
         // found.
         unsafe { native.device.CopyDescriptorsSimple(1, to, from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
@@ -786,19 +790,23 @@ impl Arena {
     // An empty record has no resource. Use a valid null SRV rather than
     // copying an uninitialized host descriptor.
     fn null_view(&self, to: D3D12_CPU_DESCRIPTOR_HANDLE, retired: &mut RetiredViews) {
-        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
         let Some(native) = &self.native else {
             return;
         };
+        retired.imported.extend(native.imported.clear_deferred(self.stride, to.ptr, 1));
+        retired.placed.extend(native.placed.clear_deferred(self.stride, to.ptr, 1));
+        retired.scenes.extend(native.scenes.clear_deferred(self.stride, to.ptr, 1));
+        Self::write_null(native, to);
+    }
+
+    fn write_null(native: &NativeArena, to: D3D12_CPU_DESCRIPTOR_HANDLE) {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
         let null = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R8G8B8A8_UNORM,
             ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
             Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
             ..Default::default()
         };
-        retired.imported.extend(native.imported.clear_deferred(self.stride, to.ptr, 1));
-        retired.placed.extend(native.placed.clear_deferred(self.stride, to.ptr, 1));
-        retired.scenes.extend(native.scenes.clear_deferred(self.stride, to.ptr, 1));
         crate::diagnostics::display::texture_view(to.ptr, None, None);
         // SAFETY: `to` is a slot of this arena's live visible heap, and `null` a local view description.
         unsafe { native.device.CreateShaderResourceView(None, Some(&null), to) };

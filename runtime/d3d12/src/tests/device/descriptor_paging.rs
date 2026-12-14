@@ -1035,41 +1035,9 @@ fn a_kept_slot_zero_is_never_given_out() {
     assert!(given.iter().all(|&slot| slot != 0), "slot 0 was given out: {given:?}");
 }
 
-/// A guest device and an inline arena of 64 views on its hardware device, or
-/// `None` (and why) where the host cannot make one.
-fn inline_native_arena() -> Option<(windows::core::IUnknown, Arc<Arena>)> {
-    use windows::core::Interface;
-    let mut raw = core::ptr::null_mut();
-    // SAFETY: the profile and IID are valid and the factory initializes the output.
-    let status = unsafe {
-        crate::create_device(
-            core::ptr::null_mut(),
-            crate::PROFILE_20004_DEFAULT.as_ptr().cast(),
-            &ID3D12Device11::IID,
-            &mut raw,
-        )
-    };
-    if status.is_err() {
-        eprintln!("skipped: creating the hardware device failed: {status:?}");
-        return None;
-    }
-    // SAFETY: the factory returns a guest device proxy with one owned COM reference.
-    let owner = unsafe { windows::core::IUnknown::from_raw(raw) };
-    // SAFETY: the factory allocated this exact device proxy and the owner keeps it live.
-    let device = unsafe { &*owner.as_raw().cast::<crate::device::Device>() };
-    let desc = D3D12_DESCRIPTOR_HEAP_DESC {
-        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-        NumDescriptors: 64,
-        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-        NodeMask: 0,
-    };
-    let arena = Arena::create(device, &desc, 64).unwrap();
-    if !arena.inline {
-        eprintln!("skipped: the host's descriptors are too small for inline records");
-        return None;
-    }
-    Some((owner, arena))
-}
+#[path = "descriptor_paging/inline.rs"]
+mod inline;
+use inline::inline_native_arena;
 
 thread_local! {
     static TABLES_FREE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
