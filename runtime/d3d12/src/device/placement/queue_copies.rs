@@ -68,7 +68,10 @@ pub(super) struct QueuedCopies {
     /// `Recordings` when these copies are dropped, if they recorded fully.
     recordings: Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)>,
     spares: Option<Arc<Recordings>>,
-    textures: Vec<(Arc<Texture>, residency::Held)>,
+    /// Keep the batch and any publications outside it through the fence.
+    batch: Option<Arc<[Arc<Texture>]>>,
+    extra: Vec<Arc<Texture>>,
+    heaps: Vec<Arc<Vec<residency::Piece>>>,
     scratch: Option<ID3D12Resource>,
     staging: Option<ID3D12Resource>,
     gather_pages: Option<ID3D12Resource>,
@@ -804,7 +807,7 @@ impl QueuedCopies {
         device: &ID3D12Device,
         kind: D3D12_COMMAND_LIST_TYPE,
         scratch: &QueueScratch,
-        reads: &[Arc<Texture>],
+        reads: &Arc<[Arc<Texture>]>,
         writes: &[Arc<Texture>],
         gates: &Gates,
         may_skip: Option<&PendingBindings>,
@@ -820,12 +823,10 @@ impl QueuedCopies {
         let published: HashSet<_> = deferral.publish.iter().map(Arc::as_ptr).collect();
         // Published images the batch does not bind move too.
         let read_count = reads.len();
-        let reads: Vec<Arc<Texture>> = reads
-            .iter()
-            .chain(deferral.publish.iter().filter(|t| !reads.iter().any(|r| Arc::ptr_eq(r, t))))
-            .cloned()
-            .collect();
-        let reads = &reads[..];
+        holds.batch = Some(reads.clone());
+        let reads: Vec<_> =
+            reads.iter().chain(deferral.publish.iter().filter(|t| !reads.iter().any(|r| Arc::ptr_eq(r, t)))).collect();
+        holds.extra.extend(reads[read_count..].iter().copied().cloned());
         let may_skip = may_skip.filter(|_| !gather_always());
         let begin = tally.begin();
         if may_skip.is_some() && reads.iter().any(|texture| lock(&texture.gathered).as_ref().is_some_and(|g| !g.stale))
@@ -902,7 +903,8 @@ impl QueuedCopies {
             }
         }
         if bytes == 0 {
-            holds.textures = reads.iter().map(|texture| (texture.clone(), texture.hold())).collect();
+            holds.heaps.reserve(reads.len());
+            holds.heaps.extend(reads.iter().filter_map(|texture| texture.held_heaps()));
             tally.add(lists, crate::submit_profile::Step::RecordLists, reads.len() as u64, 0);
             return Ok(holds);
         }
@@ -938,7 +940,8 @@ impl QueuedCopies {
         } else {
             D3D12_RESOURCE_STATE_COPY_SOURCE
         };
-        for (index, (texture, moves)) in reads.iter().zip(&plan).enumerate() {
+        holds.heaps.reserve(reads.len());
+        for (index, (texture, moves)) in reads.iter().copied().zip(&plan).enumerate() {
             let sole = landers[index].as_ref().is_some_and(|pages| sole_lander(&counts, Footprint::of(texture, pages)));
             let raw = texture.queue_backing().ok_or(E_INVALIDARG)?;
             let subpage = texture.queue_offset() + texture.address % u64::from(D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES);
@@ -946,7 +949,7 @@ impl QueuedCopies {
             // publication is not: its batch's bitmaps are gone, and its image
             // is its pages' current copy.
             let gated = if moves.after && !moves.before { gates.of(texture.native.as_raw().addr()) } else { None };
-            holds.textures.push((texture.clone(), texture.hold()));
+            holds.heaps.extend(texture.held_heaps());
             if !moves.gather && !moves.after && !moves.before {
                 continue;
             }

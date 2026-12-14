@@ -371,7 +371,9 @@ pub(super) fn regather_images(batch: &Lease, copies: &Result<QueuedCopies>) -> L
 }
 
 pub(super) struct Batch {
-    pub(super) reads: Vec<Arc<Texture>>,
+    /// Label waits re-record this batch. Share the unchanged read list
+    /// across the queue worker and every recording.
+    pub(super) reads: Arc<[Arc<Texture>]>,
     pub(super) writes: Vec<Arc<Texture>>,
     /// What gates the scatters of writers the batch only may write.
     pub(super) gates: Arc<super::queue_copies::Gates>,
@@ -410,7 +412,7 @@ impl Batch {
         let reads = textures.iter().filter(|t| t.queue_backing().is_some()).cloned();
         let writes = writers.iter().filter(|t| t.queue_backing().is_some()).cloned();
         let (reads, writes) = copy_views(reads, writes, |texture| texture.native.as_raw().addr(), |t| known(t));
-        Self { reads, writes, gates: Arc::new(gates) }
+        Self { reads: reads.into(), writes, gates: Arc::new(gates) }
     }
 
     pub(super) fn execute(

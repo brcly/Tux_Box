@@ -991,7 +991,7 @@ pub(crate) unsafe fn submit(
     tally.add(begin, Step::Waits, 0, 0);
     let transfer = &mut submission.transfer;
     // Every image this batch reads, writes or copies gets its memory first.
-    may_write.iter().chain(&copies.reads).for_each(|texture| texture.residency.need_whole());
+    may_write.iter().chain(copies.reads.iter()).for_each(|texture| texture.residency.need_whole());
     transfer.back(&device.native, &placements.memory.images, textures)?;
     transfer.refresh(&device.native, &refresh, arrival, tally)?;
     let begin = tally.begin();

@@ -40,6 +40,89 @@ fn hardware_device() -> Option<ID3D12Device> {
     None
 }
 
+#[test]
+#[cfg_attr(miri, ignore = "creates a native D3D12 image")]
+fn queued_texture_keeps_its_backing_without_an_extra_native_reference() {
+    use super::super::{
+        Images, Texture, ahead, color_plane,
+        queue_copies::{Deferral, Gates, QueueScratch, QueuedCopies},
+    };
+    use std::sync::Arc;
+    use windows::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+
+    let Some(device) = hardware_device() else { return };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 256,
+        Height: 256,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT(0x105),
+        ..Default::default()
+    };
+    let plane = color_plane(&desc).unwrap();
+    let mem = unsafe {
+        VirtualAlloc(None, (plane.size + plane.alignment) as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+    };
+    assert!(!mem.is_null());
+    let images = Arc::new(Images::default());
+    let address = (mem as u64).next_multiple_of(plane.alignment);
+    let texture = Texture::new(&device, &images, address, &desc, None).unwrap();
+    let weak = Arc::downgrade(&texture);
+    // Stand in for the mapped pieces. No copy is needed for an already current read.
+    let mut old = std::sync::Weak::new();
+    if let super::Residency::Reserved { backing, .. } = &texture.residency {
+        let pieces = Arc::new(Vec::new());
+        old = Arc::downgrade(&pieces);
+        *super::lock(backing) = Some(super::Backing { heaps: pieces, first: 0, tiles: 0, system: false, pages: None });
+    }
+    // SAFETY: the borrowed image is live and the two calls balance each other.
+    let references = |image: &ID3D12Resource| unsafe {
+        let unknown = &image.vtable().base__.base__.base__.base__;
+        (unknown.AddRef)(image.as_raw());
+        (unknown.Release)(image.as_raw())
+    };
+    let before = references(&texture.native);
+    let mut current = ahead::Keys::default();
+    current.insert(ahead::key(&texture));
+    let reads: Arc<[Arc<Texture>]> = Arc::from([texture.clone()]);
+    let record = || {
+        QueuedCopies::record(
+            &device,
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            &QueueScratch::default(),
+            &reads,
+            &[],
+            &Gates::default(),
+            None,
+            &Deferral { publish: &[], current: &current, defer: true, arrival: None },
+            &mut crate::submit_profile::Tally::default(),
+        )
+        .unwrap()
+    };
+    let copies = record();
+    let regather = record();
+    assert_eq!(Arc::strong_count(&reads), 3, "each recording should retain the same batch");
+    assert_eq!(Arc::strong_count(&texture), 2, "the recordings duplicated the batch's texture references");
+    drop(reads);
+    drop(regather);
+    assert_eq!(references(&texture.native), before, "the queued texture already owns the native image");
+    if let super::Residency::Reserved { backing, .. } = &texture.residency {
+        super::lock(backing).take();
+        assert!(old.upgrade().is_some(), "queued work still needs the original tiles");
+    }
+    drop(texture);
+    assert!(weak.upgrade().is_some());
+    drop(copies);
+    assert!(weak.upgrade().is_none());
+    assert!(old.upgrade().is_none());
+    unsafe { VirtualFree(mem, 0, MEM_RELEASE) }.unwrap();
+}
+
 fn buffer(device: &ID3D12Device, kind: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
     let heap = D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
     let desc = D3D12_RESOURCE_DESC {

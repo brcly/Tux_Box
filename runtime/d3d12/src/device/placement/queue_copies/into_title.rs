@@ -224,8 +224,10 @@ pub(in super::super) fn record(
     let mut states = States(Vec::new());
     let read_state = D3D12_RESOURCE_STATE_COPY_SOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     let mut copies = copied.iter();
+    holds.batch = Some(textures.into());
+    holds.heaps.reserve(textures.len());
     for (texture, found) in textures.iter().zip(&targets) {
-        holds.textures.push((texture.clone(), texture.hold()));
+        holds.heaps.extend(texture.held_heaps());
         let subpage = texture.address - found.base;
         let mips = mip_moves(device, texture, subpage, true, false, &mut holds.tables)?;
         scatter_into(

@@ -671,11 +671,16 @@ impl Residency {
 impl Texture {
     /// What queued work must keep until the GPU has finished with this image.
     pub(super) fn hold(&self) -> Held {
-        let heaps = match &self.residency {
+        Held { _image: self.native.clone(), _heaps: self.held_heaps() }
+    }
+
+    /// The batch keeps the image alive. Each recording still needs its
+    /// own snapshot of the heaps mapped under it at the time.
+    pub(super) fn held_heaps(&self) -> Option<Arc<Vec<Piece>>> {
+        match &self.residency {
             Residency::Committed => None,
             Residency::Reserved { backing, .. } => lock(backing).as_ref().map(|backing| backing.heaps.clone()),
-        };
-        Held { _image: self.native.clone(), _heaps: heaps }
+        }
     }
 }
 
