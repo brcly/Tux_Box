@@ -58,7 +58,13 @@ struct Binding {
     UINT element_bytes() const {
         switch (format) {
         case DXGI_FORMAT_R32G32B32A32_FLOAT: case DXGI_FORMAT_R32G32B32A32_UINT: case DXGI_FORMAT_R32G32B32A32_SINT: return 16;
-        case DXGI_FORMAT_R32G32_FLOAT: case DXGI_FORMAT_R32G32_UINT: case DXGI_FORMAT_R32G32_SINT: return 8;
+        case DXGI_FORMAT_R32G32_FLOAT: case DXGI_FORMAT_R32G32_UINT: case DXGI_FORMAT_R32G32_SINT:
+        case DXGI_FORMAT_R16G16B16A16_FLOAT: case DXGI_FORMAT_R16G16B16A16_UNORM: case DXGI_FORMAT_R16G16B16A16_UINT:
+        case DXGI_FORMAT_R16G16B16A16_SNORM: case DXGI_FORMAT_R16G16B16A16_SINT: return 8;
+        case DXGI_FORMAT_R8G8_UNORM: case DXGI_FORMAT_R8G8_UINT: case DXGI_FORMAT_R8G8_SNORM: case DXGI_FORMAT_R8G8_SINT:
+        case DXGI_FORMAT_R16_FLOAT: case DXGI_FORMAT_R16_UNORM: case DXGI_FORMAT_R16_UINT: case DXGI_FORMAT_R16_SNORM:
+        case DXGI_FORMAT_R16_SINT: return 2;
+        case DXGI_FORMAT_R8_UNORM: case DXGI_FORMAT_R8_UINT: case DXGI_FORMAT_R8_SNORM: case DXGI_FORMAT_R8_SINT: return 1;
         default: return 4;
         }
     }
@@ -341,44 +347,72 @@ void run_case(ID3D12Device *device, ID3D12CommandQueue *queue, const std::string
             if (!output) throw std::runtime_error("write output");
         }
     }
-    // With repeats.txt, the GPU time of one dispatch: the outputs above are
-    // already kept, so the repeats may write over them.
+    // With repeats.txt, the GPU time of one dispatch. Each repeat first gets
+    // every writable resource back from its upload copy: a program that counts
+    // or appends into its outputs would otherwise start each repeat from a
+    // state its real dispatch never sees. Only the dispatch is timed.
     UINT repeats = 0;
     if (!(std::ifstream("repeats.txt") >> repeats) || repeats == 0) return;
-    D3D12_QUERY_HEAP_DESC qh{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, 2, 0};
+    D3D12_QUERY_HEAP_DESC qh{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, 2 * repeats, 0};
     ComPtr<ID3D12QueryHeap> stamps;
     check(device->CreateQueryHeap(&qh, IID_PPV_ARGS(&stamps)), "timestamp heap");
-    auto times = buffer(device, 16, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
-    check(allocator->Reset(), "reset allocator");
-    check(list->Reset(allocator.Get(), pipeline.Get()), "reset list");
-    list->SetDescriptorHeaps(2, heaps);
-    list->SetComputeRootSignature(root.Get());
-    parameter = 0;
-    if (views) list->SetComputeRootDescriptorTable(parameter++, view_heap->GetGPUDescriptorHandleForHeapStart());
-    if (samplers) list->SetComputeRootDescriptorTable(parameter++, sampler_heap->GetGPUDescriptorHandleForHeapStart());
-    for (size_t r = 0; r < bindings.size(); ++r) {
-        if (!bindings[r].writable()) continue;
-        for (auto &el : elements[r])
-            transition(list.Get(), el.resource.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    }
-    D3D12_RESOURCE_BARRIER serial{};
-    serial.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-    list->EndQuery(stamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
-    for (UINT i = 0; i < repeats; ++i) {
+    auto times = buffer(device, 16 * repeats, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+    auto begin = [&] {
+        check(allocator->Reset(), "reset allocator");
+        check(list->Reset(allocator.Get(), pipeline.Get()), "reset list");
+        list->SetDescriptorHeaps(2, heaps);
+        list->SetComputeRootSignature(root.Get());
+        UINT slot = 0;
+        if (views) list->SetComputeRootDescriptorTable(slot++, view_heap->GetGPUDescriptorHandleForHeapStart());
+        if (samplers) list->SetComputeRootDescriptorTable(slot++, sampler_heap->GetGPUDescriptorHandleForHeapStart());
+    };
+    auto restore = [&](D3D12_RESOURCE_STATES before) {
+        for (size_t r = 0; r < bindings.size(); ++r) {
+            if (!bindings[r].writable()) continue;
+            for (auto &el : elements[r]) {
+                transition(list.Get(), el.resource.Get(), before, D3D12_RESOURCE_STATE_COPY_DEST);
+                if (bindings[r].texture()) copy_texture(list.Get(), el, true);
+                else list->CopyBufferRegion(el.resource.Get(), 0, el.staging.Get(), 0, el.total);
+                transition(list.Get(), el.resource.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            }
+        }
+    };
+    // An idle GPU runs at a low clock for a while after work starts: dispatch
+    // untimed for a second first, so the timed repeats run at working clocks.
+    auto state = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    const auto warm = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    for (UINT round = 0; round < 1000 && std::chrono::steady_clock::now() < warm; ++round) {
+        begin();
+        restore(state);
+        state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         list->Dispatch(groups[0], groups[1], groups[2]);
-        list->ResourceBarrier(1, &serial);
+        submit_and_wait(device, queue, list.Get());
     }
-    list->EndQuery(stamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
-    list->ResolveQueryData(stamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, times.Get(), 0);
+    begin();
+    for (UINT i = 0; i < repeats; ++i) {
+        restore(i == 0 ? state : D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        list->EndQuery(stamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * i);
+        list->Dispatch(groups[0], groups[1], groups[2]);
+        list->EndQuery(stamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * i + 1);
+    }
+    list->ResolveQueryData(stamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 2 * repeats, times.Get(), 0);
     submit_and_wait(device, queue, list.Get());
     UINT64 frequency = 0;
     check(queue->GetTimestampFrequency(&frequency), "timestamp frequency");
     UINT64 *stamp{};
-    D3D12_RANGE all{0, 16}, none{};
+    D3D12_RANGE all{0, SIZE_T(16) * repeats}, none{};
     check(times->Map(0, &all, reinterpret_cast<void **>(&stamp)), "map timestamps");
-    const double ns = frequency ? double(stamp[1] - stamp[0]) * 1e9 / double(frequency) / repeats : 0.0;
+    std::vector<double> each(repeats);
+    for (UINT i = 0; i < repeats; ++i)
+        each[i] = frequency ? double(stamp[2 * i + 1] - stamp[2 * i]) * 1e9 / double(frequency) : 0.0;
     times->Unmap(0, &none);
-    std::ofstream(name + ".gpu_ns") << static_cast<unsigned long long>(ns) << "\n";
+    double ns = 0.0;
+    for (double t : each) ns += t / repeats;
+    // The mean, then each repeat's time on the next line.
+    std::ofstream timed(name + ".gpu_ns");
+    timed << static_cast<unsigned long long>(ns) << "\n";
+    for (double t : each) timed << static_cast<unsigned long long>(t) << " ";
+    timed << "\n";
 }
 } // namespace
 

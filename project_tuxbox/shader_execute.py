@@ -75,7 +75,10 @@ class Binding:
         return self.kind.startswith("sampler")
 
     def element_bytes(self):
-        return {2: 16, 3: 16, 4: 16, 16: 8, 17: 8, 18: 8}.get(self.format, 4)
+        # DXGI formats: R32G32B32A32, R32G32 and R16G16B16A16, R8G8 and R16, R8.
+        sizes = {2: 16, 3: 16, 4: 16, 16: 8, 17: 8, 18: 8, 10: 8, 11: 8, 12: 8, 13: 8, 14: 8,
+                 49: 2, 50: 2, 51: 2, 52: 2, 54: 2, 56: 2, 57: 2, 58: 2, 59: 2, 61: 1, 62: 1, 63: 1, 64: 1}
+        return sizes.get(self.format, 4)
 
     def bytes(self):
         if self.kind in ("srv_tex", "uav_tex"):
