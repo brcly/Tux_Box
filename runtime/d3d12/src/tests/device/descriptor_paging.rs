@@ -637,17 +637,17 @@ fn index_map_follows_records_the_title_copies_with_ordinary_stores() {
         }
         {
             let mut tables = arena.tables.write().unwrap();
-            let mut retired = RetiredViews::default();
-            index_map::activate_for_test(&arena, &mut tables, &mut retired).unwrap();
+            index_map::activate_for_test(&arena, &mut tables, &mut RetiredViews::default()).unwrap();
         }
+        // Ordinary host memory has no XMem watch. Read every chunk on refresh.
+        index_map::watch_chunks_for_test(&arena, |_, _| None);
         assert_eq!(arena.refresh_index_map(), Refresh::default());
         // The title copies index 5's record over index 1 with ordinary stores.
         unsafe { core::ptr::copy_nonoverlapping(at(5) as *const u8, at(1) as *mut u8, INLINE_BYTES) };
         assert_eq!(arena.refresh_index_map(), Refresh { copies: 1, ..Refresh::default() });
         // A copy is followed once, and keeps its view when the source is written again.
         assert_eq!(arena.refresh_index_map(), Refresh::default());
-        // A copy whose source is written again before the map sees it names a
-        // descriptor that is gone.
+        // A source overwritten before refresh makes the copied record stale.
         unsafe { core::ptr::copy_nonoverlapping(at(5) as *const u8, at(3) as *mut u8, INLINE_BYTES) };
         arena.author(at(5), 1);
         arena.publish(at(5), 1);

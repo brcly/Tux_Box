@@ -3,7 +3,7 @@
 //! Wine runs a provider's Windows code with Linux system calls trapped, so
 //! what only Linux can do goes through a unix library: XMem loads this one by
 //! path (`NtQueryVirtualMemory` class `MemoryWineLoadUnixLibByName`) and calls
-//! the entries of [`__wine_unix_call_funcs`] through ntdll's
+//! the entries of `__wine_unix_call_funcs` through ntdll's
 //! `__wine_unix_call_dispatcher`, each with one argument block.
 //!
 //! Step 3e of `docs/PERFORMANCE_PLAN.md` uses it to give a title page one

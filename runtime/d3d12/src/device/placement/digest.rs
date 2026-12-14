@@ -38,8 +38,7 @@ impl Digest {
         hasher.finish()
     }
 
-    /// The digest of `bytes` bytes whose chunks, in order, have `chunks` as
-    /// their lanes ([`chunk_lanes`]).
+    /// Combine the four lanes of each chunk in order to digest `bytes` bytes.
     pub(in crate::device) fn from_chunks(chunks: &[[u64; 4]], bytes: usize) -> Self {
         let mut lanes = SEEDS;
         for chunk in chunks {
