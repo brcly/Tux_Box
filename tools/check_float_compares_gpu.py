@@ -49,7 +49,15 @@ FORMS = {
     "literal": ("e32", "0x3fc00000", "v1"),
     "scalar": ("e32", "s23", "v1"),
     "denorm": ("e32", "v0", "v1"),
+    # Constants whose compares need no denormal handling, or whose answer
+    # the denormal mode alone decides.
+    "zero-denorm": ("e32", "0", "v1"),
+    "neg-zero": ("e32", "0x80000000", "v1"),
+    "infinity": ("e32", "0x7f800000", "v1"),
+    "const-second": ("e64", "v0", "-2.0"),
 }
+# Forms that run with fp32 denormals kept.
+DENORM_FORMS = {"denorm", "zero-denorm"}
 # The second source of a class test is the mask of classes.
 CLASS_FORMS = {
     "e32": ("e32", "v0", "v1"),
@@ -60,7 +68,7 @@ CLASS_FORMS = {
     "scalar": ("e32", "s23", "v1"),
     "denorm": ("e32", "v0", "v1"),
 }
-CONSTANTS = {"0": 0, "0.5": 0x3f000000}
+CONSTANTS = {"0": 0, "0.5": 0x3f000000, "2.0": 0x40000000}
 ITEMS = 8
 # Words of the view: v0 inputs, v1 inputs, the entry EXEC, then one 64-word
 # slot per output register from v10.
@@ -174,8 +182,8 @@ def item_lines(index, name, form, width):
     out = f"v{10 + index}"
     before = ["v_readfirstlane_b32 s23, v0"] if form == "scalar" else []
     # fp16 and fp64 denormals stay kept, as in the default MODE of 0xc0.
-    before += ["s_denorm_mode 0xf"] if form == "denorm" else []
-    after = ["s_denorm_mode 0xc"] if form == "denorm" else []
+    before += ["s_denorm_mode 0xf"] if form in DENORM_FORMS else []
+    after = ["s_denorm_mode 0xc"] if form in DENORM_FORMS else []
     if name.startswith("v_cmpx_"):
         skip = f"skip{index}"
         return [*before, "s_mov_b32 s22, 0", f"{name}_{encoding} {first}, {second}", *after,
@@ -274,7 +282,7 @@ def model(chunk, width, active, a, b, faults=frozenset()):
             if "_class_" in name:
                 hit = bool(y >> float_class(x) & 1)
             else:
-                keep = form == "denorm"
+                keep = form in DENORM_FORMS
                 hit = relation(name.split("_")[2], value(x, keep), value(y, keep))
             result.append(active[lane] and hit)
         if name.startswith("v_cmpx_"):

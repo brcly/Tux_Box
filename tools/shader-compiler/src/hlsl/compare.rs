@@ -29,6 +29,103 @@ bool tb_class_f64(uint2 bits, uint mask) {
 }
 "#;
 
+/// The bits an inline constant or literal operand holds, as `r` renders them.
+fn constant_word(operand: &Opnd) -> Option<u32> {
+    match *operand {
+        Opnd::ConstInt(value) => Some(crate::rdna2::low_word(value)),
+        Opnd::ConstF32(value) => Some(value.to_bits()),
+        Opnd::Literal(bits) => Some(bits),
+        Opnd::Sgpr(_)
+        | Opnd::Vgpr(_)
+        | Opnd::VccLo
+        | Opnd::VccHi
+        | Opnd::ExecLo
+        | Opnd::ExecHi
+        | Opnd::M0
+        | Opnd::Scc
+        | Opnd::Null
+        | Opnd::Raw(_)
+        | Opnd::Temp(_) => None,
+    }
+}
+
+/// An f32 compare of a register with a constant, without `tb_float_relation`.
+/// A normal or infinite constant orders a denormal as it orders a zero of
+/// either sign, so flushing cannot change the answer. Against a zero
+/// constant the denormal mode decides, and each relation is
+/// one range of the register's bits. NaN is tested on the bits, so the answer
+/// does not rest on how the host compiler treats NaN. `None` keeps the general
+/// form: two registers, two constants, or a NaN or denormal constant.
+fn compare_f32_with_constant(ins: &Insn, mask: u8, pred: u32, mode: &str) -> Result<Option<String>, String> {
+    let (at, word) = match (constant_word(&ins.src[0]), constant_word(&ins.src[1])) {
+        (Some(word), None) => (0, word),
+        (None, Some(word)) => (1, word),
+        _ => return Ok(None),
+    };
+    let modified = |bits: u32, i: usize| {
+        let bits = if mask & (1 << i) != 0 { bits & 0x7fff_ffff } else { bits };
+        if mask & (8 << i) != 0 { bits ^ 0x8000_0000 } else { bits }
+    };
+    let constant = modified(word, at);
+    let other = 1 - at;
+    let x = sign_modifiers(r(&ins.src[other])?, 0x8000_0000, mask & (1 << other) != 0, mask & (8 << other) != 0);
+    // Read the predicate as "constant ? register": swap less and greater when
+    // the constant is the second source.
+    let pred = if at == 0 { pred } else { (pred & 0b1010) | ((pred & 1) << 2) | ((pred >> 2) & 1) };
+    let exponent = (constant >> 23) & 0xff;
+    let nan = format!("((({x}) & 0x7fffffffu) > 0x7f800000u)");
+    let pick = |bit: u32, text: String| (pred & bit != 0).then_some(text);
+    let ordered: Vec<String> = if exponent == 0xff && constant & 0x7f_ffff != 0 {
+        return Ok(None);
+    } else if exponent != 0 {
+        // Numbers order as their bits do: positives upward from 0 to
+        // 0x7f800000, negatives upward from 0x80000000 as they fall. The
+        // ranges hold no NaN, and a host compare marked fast could assume none.
+        let k = constant;
+        let (above, below) = if k & 0x8000_0000 == 0 {
+            (
+                format!("((({x}) - {:#x}u) < {:#x}u)", k.wrapping_add(1), 0x7f80_0000 - k),
+                format!("((({x}) < {k:#x}u) || ((({x}) - 0x80000000u) <= 0x7f800000u))"),
+            )
+        } else {
+            (
+                format!("(((({x}) - 0x80000000u) < {:#x}u) || (({x}) <= 0x7f800000u))", k - 0x8000_0000),
+                format!("((({x}) - {:#x}u) < {:#x}u)", k.wrapping_add(1), 0xff80_0000 - k),
+            )
+        };
+        let terms: Vec<String> =
+            [pick(1, above), pick(2, format!("(({x}) == {k:#x}u)")), pick(4, below)].into_iter().flatten().collect();
+        if terms.is_empty() { Vec::new() } else { vec![format!("({})", terms.join(" || "))] }
+    } else if constant & 0x7fff_ffff == 0 {
+        // The register's bits above a zero, equal to it, and below it. The
+        // ranges hold no NaN.
+        let ranges = |above: String, equal: String, below: String| -> Option<String> {
+            let terms: Vec<String> = [pick(1, above), pick(2, equal), pick(4, below)].into_iter().flatten().collect();
+            (!terms.is_empty()).then(|| format!("({})", terms.join(" || ")))
+        };
+        let kept = ranges(
+            format!("((({x}) - 1u) < 0x7f800000u)"),
+            format!("((({x}) & 0x7fffffffu) == 0u)"),
+            format!("((({x}) - 0x80000001u) < 0x7f800000u)"),
+        );
+        let flushed = ranges(
+            format!("((({x}) - 0x800000u) <= 0x7f000000u)"),
+            format!("((({x}) & 0x7f800000u) == 0u)"),
+            format!("((({x}) - 0x80800000u) <= 0x7f000000u)"),
+        );
+        match (kept, flushed) {
+            (Some(kept), Some(flushed)) => {
+                vec![if mode == "0xc0u" { flushed } else { format!("((({mode} & 0x10u) != 0u) ? {kept} : {flushed})") }]
+            }
+            _ => Vec::new(),
+        }
+    } else {
+        return Ok(None);
+    };
+    let terms: Vec<String> = ordered.into_iter().chain((pred & 8 != 0).then_some(nan)).collect();
+    Ok(Some(format!("({})", terms.join(" || "))))
+}
+
 pub(super) fn sign_modifiers(mut bits: String, sign: u32, absolute: bool, negate: bool) -> String {
     if absolute {
         bits = format!("({bits} & {:#x}u)", sign - 1);
@@ -115,6 +212,11 @@ impl Emitter<'_> {
         }
         let b = source(1)?;
         let mode = if self.regs.contains("tb_fp_mode") { "tb_fp_mode" } else { "0xc0u" };
+        if ins.mnemonic.ends_with("_f32")
+            && let Some(native) = compare_f32_with_constant(ins, mask, pred, mode)?
+        {
+            return Ok(native);
+        }
         // See above: `pred` already computed before `source(0)`.
         Ok(format!(
             "((tb_float_relation({a}, {b}, {sign:#x}u, {infinity:#x}u, {min_normal:#x}u, ({mode} & {input_mode:#x}u) != 0u) & {pred}u) != 0u)"
