@@ -63,3 +63,69 @@ fn a_pipeline_on_two_queue_types_reports_each_queue_apart() {
         "gpu pso CS skin queue=compute calls=1 total_us=100 mean_us=100 groups_mean=8 groups_max=8 sized=1"
     );
 }
+
+#[test]
+fn a_marker_is_named_by_the_pipeline_label_or_its_address() {
+    let label: std::sync::Arc<str> = std::sync::Arc::from("CS 8ae931bd request=feb4");
+    assert_eq!(super::marker_text(Some(&label), 0x1234), b"CS 8ae931bd request=feb4");
+    assert_eq!(super::marker_text(None, 0x1234), b"pipeline 0x1234");
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "runs a native D3D12 queue")]
+fn timestamp_storage_is_reused_only_after_reset_and_fence_collection() {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use windows::core::Interface;
+    let mut device: Option<ID3D12Device> = None;
+    unsafe {
+        D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).unwrap();
+        let device = device.unwrap();
+        let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+        let ty = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(ty).unwrap();
+        let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, ty, &alloc, None).unwrap();
+        let pool = TimerPool::default();
+        let mut timer = pool.acquire(&list, "direct").unwrap();
+        let heap = timer.lease.storage.heap.clone();
+        let readback = timer.lease.storage.readback.clone();
+        let index = timer.begin(&list, None, 1, 0).unwrap();
+        timer.end(&list, index);
+        timer.resolve(&list);
+        list.Close().unwrap();
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        let frequency = queue.GetTimestampFrequency().unwrap();
+        let batch = timer.batch(frequency).unwrap();
+        queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+        queue.Signal(&fence, 1).unwrap();
+        let other: ID3D12CommandAllocator = device.CreateCommandAllocator(ty).unwrap();
+        list.Reset(&other, None).unwrap();
+        drop(timer);
+        let overlapping = pool.acquire(&list, "direct").unwrap();
+        fence.SetEventOnCompletion(1, Default::default()).unwrap();
+        assert_ne!(overlapping.lease.storage.heap, heap);
+        assert_ne!(overlapping.lease.storage.readback, readback);
+        let mut data = core::ptr::null_mut();
+        readback.Map(0, None, Some(&mut data)).unwrap();
+        let times = data.cast::<[u64; 2]>().read();
+        readback.Unmap(0, Some(&D3D12_RANGE::default()));
+        assert!(times[0] > 0 && times[1] >= times[0]);
+        batch.collect();
+        let mut next = pool.acquire(&list, "direct").unwrap();
+        assert_eq!(next.lease.storage.heap, heap);
+        assert_eq!(next.lease.storage.readback, readback);
+        let index = next.begin(&list, None, 2, 0).unwrap();
+        next.end(&list, index);
+        next.resolve(&list);
+        list.Close().unwrap();
+        queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+        queue.Signal(&fence, 2).unwrap();
+        fence.SetEventOnCompletion(2, Default::default()).unwrap();
+        next.batch(frequency).unwrap().collect();
+        readback.Map(0, None, Some(&mut data)).unwrap();
+        let later = data.cast::<[u64; 2]>().read();
+        readback.Unmap(0, Some(&D3D12_RANGE::default()));
+        assert!(later[0] > times[1] && later[1] >= later[0]);
+        // A closed recording may be resubmitted even after collection.
+        assert_ne!(pool.acquire(&list, "direct").unwrap().lease.storage.heap, heap);
+    }
+}

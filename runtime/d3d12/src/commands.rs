@@ -131,6 +131,7 @@ struct Recording {
     /// The bitmap draws through a heap record their image stores in.
     heap_writes: Option<heap_writes::HeapWrites>,
     gpu_timer: Option<crate::gpu_timing::ListTimer>,
+    timer_pool: crate::gpu_timing::TimerPool,
     phase: ListState,
     error: HRESULT,
     /// `RecordingGuard` has logged the current error.
@@ -915,6 +916,7 @@ pub(crate) unsafe fn wrap_command_list(
     compact: bool,
     extended: bool,
     device11: bool,
+    timer_pool: &crate::gpu_timing::TimerPool,
     out: *mut *mut c_void,
 ) -> HRESULT {
     let has_list4 = !compact && native.cast::<ID3D12GraphicsCommandList4>().is_ok();
@@ -972,6 +974,7 @@ pub(crate) unsafe fn wrap_command_list(
             fed_heaps: Vec::new(),
             heap_writes: None,
             gpu_timer: None,
+            timer_pool: timer_pool.clone(),
             media: compact.then(|| media::Recording::new(allocator)),
             phase: ListState::Fresh(allocator.native.clone(), initial.map(|(pipeline, _)| pipeline.clone())),
             error: S_OK,

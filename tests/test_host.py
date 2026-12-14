@@ -1,5 +1,6 @@
 from pathlib import Path
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -355,6 +356,52 @@ class OfflineLaunch(unittest.TestCase):
     def test_refuses_to_launch_online_when_isolation_fails(self):
         with self.assertRaisesRegex(ValueError, "Operation not permitted"):
             self.host(1, "unshare: unshare failed: Operation not permitted\n")
+
+    def test_a_profiled_launch_brings_up_only_the_namespace_loopback(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        probe = subprocess.CompletedProcess([], 0, stderr="")
+        with patch("project_tuxbox.host.shutil.which", side_effect=lambda tool, path=None: f"/usr/bin/{tool}"), \
+             patch("project_tuxbox.host.subprocess.check_output", return_value="wine-10.0\n"), \
+             patch("project_tuxbox.host.subprocess.run", return_value=probe) as run, \
+             patch("project_tuxbox.host.os.getuid", return_value=1000), \
+             patch("project_tuxbox.host.os.getgid", return_value=1001):
+            host = Host("wine", None, Path(tmp.name), offline=True, loopback=True)
+            traced = host.traced(Path("/games/stage/game.exe"), ["-x", "a b"], ["--limit-to-frames", "3"])
+        inner = '/usr/bin/ip link set lo up && exec "$0" --user --map-user=1000 --map-group=1001 -- "$@"'
+        # Root in the outer user namespace only brings up its loopback; the
+        # nested namespace maps the user back, and nothing else gets a device.
+        wrapper = ["/usr/bin/unshare", "--user", "--map-root-user", "--net", "--",
+                   "sh", "-c", inner, "/usr/bin/unshare"]
+        self.assertEqual(run.call_args.args[0], [*wrapper, "true"])
+        self.assertEqual(host.command, [*wrapper, "/usr/bin/wine"])
+        self.assertTrue(host.offline)
+        self.assertEqual(traced, [*wrapper, "/usr/bin/ngfx", "--activity", "GPU Trace Profiler", "--no-timeout",
+                                  "--limit-to-frames", "3", "--exe", "/usr/bin/wine", "--dir", "/games/stage",
+                                  "--args", "/games/stage/game.exe -x 'a b'"])
+
+    def test_the_loopback_namespace_really_has_no_way_out(self):
+        if sys.platform != "linux" or not shutil.which("unshare") or not shutil.which("ip"):
+            self.skipTest("needs Linux namespaces")
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        which = shutil.which
+        with patch("project_tuxbox.host.subprocess.check_output", return_value="wine-10.0\n"), \
+             patch("project_tuxbox.host.shutil.which",
+                   side_effect=lambda tool, path=None: "/bin/true" if tool == "wine" else which(tool)):
+            try:
+                host = Host("wine", None, Path(tmp.name), offline=True, loopback=True)
+            except ValueError as exc:
+                self.skipTest(f"no user namespaces here: {exc}")
+        check = ("import os, socket\n"
+                 "server = socket.create_server(('127.0.0.1', 0)); "
+                 "socket.create_connection(server.getsockname()).close()\n"
+                 "try:\n    socket.create_connection(('192.0.2.1', 9), timeout=2)\nexcept OSError:\n    pass\n"
+                 "else:\n    raise SystemExit('reached the outside')\n"
+                 "print(os.getuid(), sorted(name for _, name in socket.if_nameindex()))\n")
+        result = subprocess.run([*host.network, sys.executable, "-c", check], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.split(" ", 1), [str(os.getuid()), "['lo']\n"])
 
     def test_project_scarlett_is_recognised_in_any_case(self):
         self.assertTrue(requires_offline(Path("stage/Game_Scarlett_Master.exe")))

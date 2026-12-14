@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import shlex
 import shutil
 import struct
 import subprocess
@@ -637,12 +638,13 @@ def _kill_tree(process):
 
 
 class Host:
-    def __init__(self, backend, proton, prefix, offline=False):
+    def __init__(self, backend, proton, prefix, offline=False, loopback=False):
         if platform.machine().lower() not in {"amd64", "x86_64"}:
             raise ValueError("This native CPU baseline requires an x86-64 host")
         self.backend = backend or ("native" if os.name == "nt" else "proton")
         self.env = os.environ.copy()
         self.command = []
+        self.network = []
         self.version = platform.platform()
         self.offline = False
         if self.backend == "native":
@@ -687,19 +689,31 @@ class Host:
         configure_mesa_shader_cache(self.env)
         self.command = [executable]
         if offline:
-            self.isolate_network()
+            self.isolate_network(loopback=loopback)
 
-    def isolate_network(self):
+    def isolate_network(self, loopback=False):
         # A new network namespace has only a loopback device that is down, so the
         # game and its crash handler cannot upload minidumps or reach any server.
         unshare = shutil.which("unshare")
         if not unshare:
             raise ValueError("Install util-linux unshare to launch without network access")
         wrapper = [unshare, "--user", "--map-current-user", "--net", "--"]
+        if loopback:
+            # A profiler on the host cannot reach the game in its namespace, so
+            # it runs inside too and talks to it over the namespace's own
+            # loopback. Bringing that up takes root in the new user namespace;
+            # a nested one then maps the user back, as the plain wrapper does.
+            ip = shutil.which("ip")
+            if not ip:
+                raise ValueError("Install iproute2 to profile a launch without network access")
+            inner = f'{shlex.quote(ip)} link set lo up && exec "$0" --user --map-user={os.getuid()} ' \
+                    f'--map-group={os.getgid()} -- "$@"'
+            wrapper = [unshare, "--user", "--map-root-user", "--net", "--", "sh", "-c", inner, unshare]
         probe = subprocess.run([*wrapper, "true"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
         if probe.returncode:
             reason = probe.stderr.strip() or f"exit code {probe.returncode}"
             raise ValueError(f"Cannot create an offline network namespace: {reason}")
+        self.network = wrapper
         self.command = [*wrapper, *self.command]
         # umu-run otherwise tries to update the Steam Runtime before starting.
         self.env["UMU_RUNTIME_UPDATE"] = "0"
@@ -738,7 +752,19 @@ class Host:
             _kill_tree(process)
             raise subprocess.TimeoutExpired(command, timeout)
 
-    def run_game(self, executable, arguments, log, *, package=None, mangohud=False, profile_pipelines=False):
+    def traced(self, executable, arguments, options):
+        """The launch of `executable` under Nsight Graphics' GPU Trace with the
+        activity `options`, inside the launch's network namespace if it has one."""
+        ngfx = shutil.which("ngfx", path=self.env.get("PATH"))
+        if not ngfx:
+            raise ValueError("Install Nsight Graphics (ngfx) to trace the GPU")
+        tool = self.command[len(self.network)]
+        return [*self.network, ngfx, "--activity", "GPU Trace Profiler", "--no-timeout", *options,
+                "--exe", tool, "--dir", str(executable.parent),
+                "--args", shlex.join([str(executable), *arguments])]
+
+    def run_game(self, executable, arguments, log, *, package=None, mangohud=False, profile_pipelines=False,
+                 gpu_trace=None):
         env = self.env.copy()
         env.setdefault("TUXBOX_LOG", "stderr" if self.backend == "native" else "1")
         if "-nullrhi" not in (arg.lower() for arg in arguments):
@@ -785,6 +811,8 @@ class Host:
                     log.status(f"The package is not mapped to G: because {drive} is not a drive link")
         try:
             command = [*self.command, str(executable), *arguments]
+            if gpu_trace is not None:
+                command = self.traced(executable, arguments, gpu_trace)
             if self.backend in ("proton", "wine"):
                 limit_malloc_growth(env)
                 configure_nvidia_shader_cache(env, log.status)

@@ -198,5 +198,17 @@ pub(super) unsafe extern "system" fn create_list_x(
     }
     // SAFETY: `out` was checked above, the allocator is this device's, and the identity is this device's, as
     // `wrap_command_list` requires.
-    unsafe { wrap_command_list(list, allocator, initial, &parent, compact, extended, this.state.device11_queue, out) }
+    unsafe {
+        wrap_command_list(
+            list,
+            allocator,
+            initial,
+            &parent,
+            compact,
+            extended,
+            this.state.device11_queue,
+            &this.state.timer_pool,
+            out,
+        )
+    }
 }

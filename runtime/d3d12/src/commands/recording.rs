@@ -604,6 +604,9 @@ impl Recording {
     /// `TUXBOX_GPU_TIMING`: open a timed call of `groups` thread groups
     /// (zero when not known) on the active native list.
     pub(super) fn timer_begin(&mut self, groups: u64) -> Option<u32> {
+        if crate::gpu_timing::markers() {
+            crate::gpu_timing::marker_begin(&self.active.native, self.bindings.trace_name.as_ref(), self.pipeline_id());
+        }
         if !crate::gpu_timing::enabled() || self.error.is_err() {
             return None;
         }
@@ -612,18 +615,26 @@ impl Recording {
                 return None;
             }
             let queue = if self.list_type == D3D12_COMMAND_LIST_TYPE_COMPUTE { "compute" } else { "direct" };
-            self.gpu_timer = crate::gpu_timing::ListTimer::new(&self.active.native, queue).ok();
+            self.gpu_timer = self.timer_pool.acquire(&self.active.native, queue).ok();
         }
-        let pipeline = match &self.bindings.pipeline {
-            Some(compute_bindings::Pipeline::Regular(pso, ..)) => pso.as_raw().addr(),
-            Some(compute_bindings::Pipeline::Ray(object)) => object.as_raw().addr(),
-            None => 0,
-        };
+        let pipeline = self.pipeline_id();
         let label = self.bindings.trace_name.as_ref();
         self.gpu_timer.as_mut()?.begin(&self.active.native, label, pipeline, groups)
     }
 
+    /// The bound pipeline's address, which names it where it has no label.
+    fn pipeline_id(&self) -> usize {
+        match &self.bindings.pipeline {
+            Some(compute_bindings::Pipeline::Regular(pso, ..)) => pso.as_raw().addr(),
+            Some(compute_bindings::Pipeline::Ray(object)) => object.as_raw().addr(),
+            None => 0,
+        }
+    }
+
     pub(super) fn timer_end(&self, index: Option<u32>) {
+        if crate::gpu_timing::markers() {
+            crate::gpu_timing::marker_end(&self.active.native);
+        }
         if let (Some(index), Some(timer)) = (index, &self.gpu_timer) {
             timer.end(&self.active.native, index);
         }

@@ -48,6 +48,7 @@ pub(crate) struct DxgiDevice {
     pub(super) disposal: std::sync::Mutex<Option<(super::DisposeCallback, usize)>>,
     pub(super) frames: super::frame_events::FrameEvents,
     pub(super) deferred: super::deferred::Deferred,
+    pub(super) timer_pool: crate::gpu_timing::TimerPool,
 }
 
 const _: () = assert!(offset_of!(Device, state) + offset_of!(DxgiDevice, use_descriptor_api) == 0x18);
@@ -90,6 +91,7 @@ impl DxgiDevice {
             depth_views: Default::default(),
             frames: Default::default(),
             deferred: Default::default(),
+            timer_pool: Default::default(),
             disposal: Default::default(),
             blas: Default::default(),
             media: Default::default(),

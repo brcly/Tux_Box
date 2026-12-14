@@ -5,6 +5,7 @@ from contextlib import redirect_stderr
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 from time import monotonic
@@ -56,7 +57,8 @@ def launch_game(args):
     if forced and (args.backend or ("native" if os.name == "nt" else "proton")) == "native":
         raise ValueError(f"{exe.name} is only launched without network access, which TuxBox can "
                          "arrange only with the Wine or Proton backend on Linux so far")
-    host = Host(args.backend, args.proton, args.prefix, offline=args.offline or forced)
+    host = Host(args.backend, args.proton, args.prefix, offline=args.offline or forced,
+                loopback=getattr(args, "gpu_trace", None) is not None)
     if not (args.graphics_menu or args.graphics_profile):
         return run_game(args, exe, host, package_dir)
     if args.prepare_only:
@@ -115,7 +117,9 @@ def run_game(args, exe, host, package_dir, profile=None):
             log.status("Starting game")
             start = monotonic()
             code = host.run_game(exe, args.arguments, log, package=package_dir,
-                                 mangohud=args.mangohud, profile_pipelines=args.profile_pipelines).returncode
+                                 mangohud=args.mangohud, profile_pipelines=args.profile_pipelines,
+                                 gpu_trace=shlex.split(args.gpu_trace) if args.gpu_trace is not None else None
+                                 ).returncode
         except KeyboardInterrupt:
             log.status("Launch interrupted")
             return 130
@@ -148,6 +152,10 @@ def main():
                      help="refuse launch unless staged D3D12 DLL matches build/d3d12-smoke/d3d12_xs.dll")
     run.add_argument("--keep-staged-provider", action="store_true",
                      help="launch with the providers staged beside the game even where the build differs")
+    run.add_argument("--gpu-trace", metavar="OPTIONS",
+                     help="run the game under Nsight Graphics' GPU Trace with these activity options, "
+                          "e.g. \"--start-after-ms 240000 --limit-to-frames 3 --auto-export --output-dir DIR\"; "
+                          "an offline launch then brings up its namespace's own loopback for the profiler")
     run.add_argument("--profile-pipelines", action="store_true",
                      help="record vkd3d-proton pipeline creation times and keys beside the log file")
     graphics = run.add_mutually_exclusive_group()
