@@ -29,7 +29,7 @@ pub(crate) struct GpuTile {
     _page: Option<Arc<PageHold>>,
     /// What every tile of this host page shares: its copy in video memory,
     /// while it has one (`vram_tiles`).
-    slot: Option<Arc<vram_tiles::PageSlot>>,
+    slot: Option<Arc<vram_tiles::Attachment>>,
 }
 
 struct PageHold {
@@ -61,7 +61,7 @@ impl GpuTile {
     /// an `UpdateTileMappings` range start: its copy in video memory while it
     /// has one (`vram_tiles`).
     pub(crate) fn bound(&self) -> (ID3D12Heap, u32) {
-        match self.slot.as_ref().and_then(|slot| slot.copy()) {
+        match self.page_slot().and_then(|slot| slot.copy()) {
             Some(copy) => copy.bound(),
             None => (self.piece.native.clone(), self.offset),
         }
@@ -80,7 +80,7 @@ impl GpuTile {
 
     /// The slot this page's tiles share, while copies are on.
     pub(crate) fn page_slot(&self) -> Option<&Arc<vram_tiles::PageSlot>> {
-        self.slot.as_ref()
+        self.slot.as_ref().map(|attached| &attached.slot)
     }
 }
 

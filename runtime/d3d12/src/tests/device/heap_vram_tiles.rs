@@ -30,6 +30,46 @@ static TOUCHED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 /// so another test's demotions could otherwise take its page.
 static SERIAL: Mutex<()> = Mutex::new(());
 
+thread_local! {
+    pub(super) static BUDGET: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "calls CreateDXGIFactory1, which Miri cannot emulate")]
+fn a_full_tile_budget_only_needs_another_idle_search_after_a_release() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(device) = hardware_device() else { return };
+    TEST_EXPORTS.set(Some(Exports::new(guard, pending, touched, demote, finish)));
+    let page = HostPage::new(0x55);
+    let address = page.0 as u64;
+    let host: ID3D12Heap = unsafe {
+        device.cast::<ID3D12Device13>().unwrap().OpenExistingHeapFromAddress1(page.0.cast(), TILE_BYTES as usize)
+    }
+    .unwrap();
+    let first = attach(&device, GpuTile::for_test(host.clone(), 0, address));
+    let again = attach(&device, GpuTile::for_test(host, 0, address));
+    let last = again.clone();
+    assert!(first.page_slot().unwrap().copy().is_some());
+    BUDGET.set(Some(USED.load(Ordering::Acquire)));
+    drop(first);
+    assert!(wanted());
+    assert!(take_demotions().unwrap().is_none(), "another tile still binds the copy");
+    assert!(!wanted(), "a full budget requested the same idle scan again");
+    TOUCHED.lock().unwrap().push(address);
+    assert!(wanted(), "CPU touches must still be drained before the next batch");
+    assert_eq!(TOUCHED.lock().unwrap().pop(), Some(address));
+    drop(again);
+    assert!(take_demotions().unwrap().is_none(), "the cloned tile keeps the copy live");
+    drop(last);
+    assert!(wanted(), "the last clone freed the copy for reclamation");
+    let retired = take_demotions().unwrap().expect("the idle page makes room");
+    assert!(retired.slots.iter().any(|s| s.host == address));
+    drop(retired);
+    BUDGET.set(None);
+    forget_address(address);
+    TEST_EXPORTS.set(None);
+}
+
 unsafe extern "system" fn guard(host: u64, copy: u64) -> i32 {
     // XMem fills the copy from the page as it guards it.
     unsafe { core::ptr::copy_nonoverlapping(host as *const u8, copy as *mut u8, TILE_BYTES as usize) };

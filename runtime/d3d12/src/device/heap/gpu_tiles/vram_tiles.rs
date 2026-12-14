@@ -31,7 +31,7 @@
 //! stays mapped until its `Demotion` finishes, after the GPU is done with it.
 use super::*;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, Weak};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 
@@ -190,6 +190,10 @@ fn homes() -> Option<Home> {
 }
 
 fn budget() -> u64 {
+    #[cfg(test)]
+    if let Some(bytes) = tests::BUDGET.get() {
+        return bytes;
+    }
     static MIB: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
         std::env::var("TUXBOX_VRAM_TILES_MIB").ok().and_then(|text| text.parse().ok()).unwrap_or(2048)
     });
@@ -329,6 +333,26 @@ impl PageSlot {
     }
 }
 
+// A full pool can stay fully bound for thousands of batches. Once all
+// candidates have been exhausted, only dropping a slot reference can make
+// another copy idle. CPU touches and host claims are independent of this.
+static CHECK_IDLE: AtomicBool = AtomicBool::new(true);
+
+/// All clones of an attached tile share one hold. Fields drop in order, so
+/// the slot count has fallen before a concurrent scan sees the notification.
+pub(super) struct Attachment {
+    pub(super) slot: Arc<PageSlot>,
+    _released: Released,
+}
+
+struct Released;
+
+impl Drop for Released {
+    fn drop(&mut self) {
+        CHECK_IDLE.store(true, Ordering::Release);
+    }
+}
+
 #[derive(Default)]
 struct Registry {
     slots: HashMap<u64, Weak<PageSlot>>,
@@ -358,7 +382,7 @@ pub(crate) fn attach(device: &ID3D12Device, mut tile: GpuTile) -> GpuTile {
     let host = tile.address;
     let mut registry = registry();
     if let Some(slot) = registry.slots.get(&host).and_then(Weak::upgrade) {
-        tile.slot = Some(slot);
+        tile.slot = Some(Arc::new(Attachment { slot, _released: Released }));
         return tile;
     }
     let slot = Arc::new(PageSlot { host, tile: GpuTile { slot: None, ..tile.clone() }, copy: Mutex::new(None) });
@@ -388,7 +412,7 @@ pub(crate) fn attach(device: &ID3D12Device, mut tile: GpuTile) -> GpuTile {
     } else if !registry.never.contains_key(&host) {
         COUNTS[6].fetch_add(1, Ordering::Relaxed);
     }
-    tile.slot = Some(slot);
+    tile.slot = Some(Arc::new(Attachment { slot, _released: Released }));
     tile
 }
 
@@ -486,6 +510,8 @@ impl Drop for Demotion {
         }
         // SAFETY: the event is this demotion's own handle.
         let _ = unsafe { CloseHandle(self.event) };
+        self.slots.clear();
+        CHECK_IDLE.store(true, Ordering::Release);
     }
 }
 
@@ -497,7 +523,7 @@ pub(crate) fn wanted() -> bool {
     }
     // SAFETY: XMem's export takes nothing.
     exports().is_some_and(|exports| unsafe { (exports.pending)() } != 0)
-        || USED.load(Ordering::Acquire) + 64 * TILE_BYTES > budget()
+        || (CHECK_IDLE.load(Ordering::Acquire) && USED.load(Ordering::Acquire) + 64 * TILE_BYTES > budget())
 }
 
 /// Ends the copies of pages the CPU touched, that a host import reached, or,
@@ -555,7 +581,9 @@ pub(crate) fn take_demotions() -> windows::core::Result<Option<Demotion>> {
     }
     // Near the budget, the oldest copies no tile holds make room.
     let mut spare = 0;
-    if USED.load(Ordering::Acquire) + 64 * TILE_BYTES > budget() {
+    // Consume the notification under the registry lock, before counting
+    // references. A release during the search requests another pass.
+    if USED.load(Ordering::Acquire) + 64 * TILE_BYTES > budget() && CHECK_IDLE.swap(false, Ordering::AcqRel) {
         let mut idle: Vec<_> = registry
             .active
             .iter()
@@ -563,6 +591,9 @@ pub(crate) fn take_demotions() -> windows::core::Result<Option<Demotion>> {
             .map(|(&host, &(order, _))| (order, host))
             .collect();
         idle.sort_unstable();
+        if idle.len() > 256 {
+            CHECK_IDLE.store(true, Ordering::Release);
+        }
         for (_, host) in idle.into_iter().take(256) {
             hosts.push(host);
             spare += 1;
@@ -617,6 +648,8 @@ impl Drop for Promotion {
     fn drop(&mut self) {
         // SAFETY: the event is this promotion's own handle.
         let _ = unsafe { CloseHandle(self.event) };
+        self.slots.clear();
+        CHECK_IDLE.store(true, Ordering::Release);
     }
 }
 
@@ -852,7 +885,7 @@ pub(crate) enum Wrote {
 /// A tile's bytes, read from its page's copy while it holds them: until the
 /// CPU writes the page, after which the page itself does.
 pub(crate) fn read(tile: &GpuTile, offset: u64, out: &mut [u8]) -> bool {
-    let Some(copy) = tile.slot.as_ref().and_then(|slot| slot.copy()) else { return false };
+    let Some(copy) = tile.page_slot().and_then(|slot| slot.copy()) else { return false };
     let Some(exports) = exports() else { return false };
     if let Some((_, access, _)) = exports.home {
         // SAFETY: XMem's export reads `out.len()` bytes of the copy into `out` under its lock,
@@ -876,7 +909,7 @@ pub(crate) fn read(tile: &GpuTile, offset: u64, out: &mut [u8]) -> bool {
 
 /// Writes into a tile's page's copy too, while it has one.
 pub(crate) fn write(tile: &GpuTile, offset: u64, bytes: &[u8]) -> Wrote {
-    let Some(copy) = tile.slot.as_ref().and_then(|slot| slot.copy()) else { return Wrote::Nowhere };
+    let Some(copy) = tile.page_slot().and_then(|slot| slot.copy()) else { return Wrote::Nowhere };
     if let Some((_, access, _)) = exports().and_then(|exports| exports.home) {
         // SAFETY: XMem's export copies `bytes.len()` bytes out of `bytes` into the copy under its lock,
         // wherever the copy is; the caller checked the range is within the tile.
