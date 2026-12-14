@@ -565,24 +565,23 @@ impl Residency {
 }
 
 impl Residency {
-    /// The shared tiles under the image, and whether it has tiles of its own
-    /// too. `None` when it maps no shared tile.
     /// The pieces under a backed reserved image, looked at under its lock.
     pub(super) fn with_pieces<R>(&self, look: impl FnOnce(&[Piece]) -> R) -> Option<R> {
         let Self::Reserved { backing, .. } = self else { return None };
         lock(backing).as_ref().map(|backing| look(&backing.heaps))
     }
 
-    pub(super) fn shared_tiles(&self) -> Option<(Vec<Arc<super::shared_tiles::Shared>>, bool)> {
+    fn has_shared_tiles(&self) -> bool {
+        self.with_pieces(|pieces| pieces.iter().any(|piece| matches!(piece, Piece::Shared(_)))).unwrap_or(false)
+    }
+
+    /// Keep one snapshot for a walk outside the backing lock. The image
+    /// can be remapped while its shared tiles are being armed.
+    pub(super) fn shared_backing(&self) -> Option<Arc<Vec<Piece>>> {
         let Self::Reserved { backing, .. } = self else { return None };
         let backing = lock(backing);
         let heaps = &backing.as_ref()?.heaps;
-        let shared: Vec<_> = heaps
-            .iter()
-            .filter_map(|piece| if let Piece::Shared(tile) = piece { Some(tile.clone()) } else { None })
-            .collect();
-        let private = heaps.iter().any(|piece| !matches!(piece, Piece::Shared(_)));
-        (!shared.is_empty()).then_some((shared, private))
+        heaps.iter().any(|piece| matches!(piece, Piece::Shared(_))).then(|| heaps.clone())
     }
 
     /// Whether the image maps shared tiles over pages other than `pages`: the
@@ -698,10 +697,11 @@ impl super::upload::Transfer {
         }
         // An image whose pages the title remapped takes the tiles of the new
         // pages (`shared_tiles`).
+        let mut page_list = Vec::new();
         for texture in textures {
-            if texture.residency.shared_tiles().is_some()
-                && super::shared_tiles::pages_of(texture)
-                    .is_some_and(|pages| texture.residency.shared_over_other_pages(&pages))
+            if texture.residency.has_shared_tiles()
+                && super::shared_tiles::pages_of(texture, &mut page_list)
+                    .is_some_and(|pages| texture.residency.shared_over_other_pages(pages))
             {
                 texture.residency.release_shared();
             }
@@ -737,9 +737,9 @@ impl super::upload::Transfer {
         // A failure still has to cover the mappings queued before it.
         let result = wanted.into_iter().try_for_each(|(texture, first)| {
             let flags = texture.desc.Flags;
-            let shared = match super::shared_tiles::pages_of(texture) {
+            let shared = match super::shared_tiles::pages_of(texture, &mut page_list) {
                 Some(pages) => {
-                    texture.residency.map_shared(device, &texture.native, &texture.desc, &pages, &mut room)?.is_some()
+                    texture.residency.map_shared(device, &texture.native, &texture.desc, pages, &mut room)?.is_some()
                 }
                 None => false,
             };

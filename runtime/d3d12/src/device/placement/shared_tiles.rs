@@ -38,14 +38,20 @@ pub(super) fn enabled() -> bool {
 /// tiles: shared tiles are on, its bytes follow the title's GPU pages, and it
 /// starts on a page, so that tile *t* covers page *t*. Writers must defer
 /// their scatter (`TUXBOX_DEFER_SCATTER=1`).
-pub(super) fn pages_of(texture: &Texture) -> Option<Vec<Option<u64>>> {
+pub(super) fn pages_of<'a>(texture: &Texture, pages: &'a mut Vec<Option<u64>>) -> Option<&'a [Option<u64>]> {
     // Writers leave their pages behind (`ahead`); without that every write
     // would scatter, and every read gather, through the shared tiles.
     if !enabled() || !super::ahead::enabled() {
         return None;
     }
     let offset = texture.queue_offset() + texture.range().start % 65536;
-    offset.is_multiple_of(65536).then(|| super::queue_copies::gpu_hosts(texture)).flatten()
+    if !offset.is_multiple_of(65536) {
+        return None;
+    }
+    // Reuse the allocation only. A remap can change every page.
+    pages.clear();
+    super::queue_copies::gpu_hosts_into(texture, pages)?;
+    Some(pages)
 }
 
 /// What one tile of an image maps.
@@ -196,6 +202,13 @@ pub(super) fn store(device: &ID3D12Device) -> &'static Store {
     store
 }
 
+fn shared(pieces: &[Piece]) -> impl Iterator<Item = &Shared> {
+    pieces.iter().filter_map(|piece| match piece {
+        Piece::Shared(tile) => Some(tile.as_ref()),
+        Piece::Own(_) | Piece::Pooled(_) => None,
+    })
+}
+
 /// Whether `texture` is its pages' current copy through its shared tiles:
 /// every page under it has one, each holds the page's newest bytes, and no
 /// buffer store the provider recorded reached the texture since. Bytes an
@@ -204,17 +217,15 @@ pub(super) fn store(device: &ID3D12Device) -> &'static Store {
 pub(super) fn current(texture: &Texture) -> bool {
     // Every read of every batch asks, so the tiles are looked at in place.
     let look = |pieces: &[Piece]| {
-        let tiles =
-            || pieces.iter().filter_map(|piece| if let Piece::Shared(tile) = piece { Some(tile) } else { None });
-        let count = tiles().count();
+        let count = shared(pieces).count();
         if count == 0
             || count < usize::try_from(texture.size.div_ceil(65536)).expect("64-bit usize")
-            || !tiles().all(|tile| tile.holds_newest())
+            || !shared(pieces).all(Shared::holds_newest)
         {
             return None;
         }
-        let private = pieces.iter().any(|piece| !matches!(piece, Piece::Shared(_)));
-        Some((private, tiles().map(|tile| tile.since.load(Ordering::Acquire)).min().unwrap_or(0)))
+        let private = count != pieces.len();
+        Some((private, shared(pieces).map(|tile| tile.since.load(Ordering::Acquire)).min().unwrap_or(0)))
     };
     let Some(Some((private, mut seen))) = texture.residency.with_pieces(look) else { return false };
     if private && lock(&texture.gathered).is_none() && !texture.residency.was_written() {
@@ -224,13 +235,11 @@ pub(super) fn current(texture: &Texture) -> bool {
     !gpu_writes::written_any_since_moving(core::slice::from_ref(&texture.range()), &mut seen, now)
 }
 
-/// After GPU work or a copy recorded at `seen` filled `texture`'s shared
+/// After GPU work or a copy recorded at `seen` filled the image's shared
 /// tiles: they hold their pages' newest bytes.
-pub(super) fn filled(texture: &Texture, seen: u64) {
-    if let Some((tiles, _)) = texture.residency.shared_tiles() {
-        for tile in &tiles {
-            tile.make_current(seen);
-        }
+pub(super) fn filled(pieces: &[Piece], seen: u64) {
+    for tile in shared(pieces) {
+        tile.make_current(seen);
     }
 }
 
@@ -239,8 +248,8 @@ pub(super) fn filled(texture: &Texture, seen: u64) {
 /// this texture's, which the alias reads as other bytes: counted, since a
 /// read that finds every tile current gathers nothing (`current`).
 pub(super) fn gathered(texture: &Texture, seen: u64) {
-    let Some((tiles, _)) = texture.residency.shared_tiles() else { return };
-    if tiles.iter().any(|tile| tile.holds_newest()) {
+    let Some(pieces) = texture.residency.shared_backing() else { return };
+    if shared(&pieces).any(Shared::holds_newest) {
         static OVERWRITTEN: AtomicU64 = AtomicU64::new(0);
         let count = OVERWRITTEN.fetch_add(1, Ordering::Relaxed) + 1;
         if count <= 8 || count.is_power_of_two() {
@@ -250,9 +259,7 @@ pub(super) fn gathered(texture: &Texture, seen: u64) {
             ));
         }
     }
-    for tile in &tiles {
-        tile.make_current(seen);
-    }
+    filled(&pieces, seen);
 }
 
 /// A texture without shared tiles wrote `pages`: the shared tiles of those

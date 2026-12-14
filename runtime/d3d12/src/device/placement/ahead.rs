@@ -254,8 +254,8 @@ impl Ahead {
             let Some(()) = hosts(texture, &mut pages) else { continue };
             // Shared tiles a texture writes hold their pages' newest bytes;
             // those of pages another texture writes no longer do.
-            if texture.residency.shared_tiles().is_some() {
-                super::shared_tiles::filled(texture, *seen.get_or_insert_with(super::gpu_writes::begin));
+            if let Some(pieces) = texture.residency.shared_backing() {
+                super::shared_tiles::filled(&pieces, *seen.get_or_insert_with(super::gpu_writes::begin));
             } else {
                 super::shared_tiles::written_elsewhere(&pages);
             }

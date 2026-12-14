@@ -282,12 +282,31 @@ fn gpu_an_image_over_remapped_pages_lets_go_of_its_tiles_and_maps_the_new_ones()
     assert!(residency.shared_over_other_pages(&after));
     let store = super::store(&device);
     let live = store.live();
+    let first = super::lock(&store.0)[&0x6000_0000].clone();
+    let references = first.strong_count();
+    let snapshot = residency.shared_backing().unwrap();
+    assert_eq!(first.strong_count(), references, "walking a mapping cloned each tile");
     residency.release_shared();
     assert!(!residency.backed(), "it is unbacked until its next use");
+    assert_eq!(store.live(), live, "the snapshot keeps the old mapping alive");
+    drop(snapshot);
     assert_eq!(store.live(), live - 16, "the old pages' tiles went with it");
     residency.map_shared(&device, &native, &desc(), &after, &mut Room(None)).unwrap().unwrap();
     assert!(!residency.shared_over_other_pages(&after));
-    assert_eq!(residency.shared_tiles().map(|(tiles, _)| tiles.len()), Some(16));
+    assert_eq!(super::shared(&residency.shared_backing().unwrap()).count(), 16);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "calls CreateDXGIFactory1, which Miri cannot emulate")]
+fn gpu_a_snapshot_visits_only_shared_tiles_of_a_mixed_mapping() {
+    let Some(device) = hardware_device() else { return };
+    let Some((native, residency)) = reserve(&device, &desc(), None, &Default::default()) else { return };
+    let pages = [Some(0x6100_0000), None, Some(0x6102_0000)];
+    residency.map_shared(&device, &native, &desc(), &pages, &mut Room(None)).unwrap().unwrap();
+    let pieces = residency.shared_backing().unwrap();
+    assert_eq!(super::shared(&pieces).count(), 2);
+    super::filled(&pieces, 23);
+    assert!(super::shared(&pieces).all(|tile| tile.since.load(std::sync::atomic::Ordering::Acquire) == 23));
 }
 
 #[test]
@@ -297,7 +316,7 @@ fn gpu_an_image_mapped_as_before_has_no_shared_tiles_to_release() {
     let Some((native, residency)) = reserve(&device, &desc(), None, &Default::default()) else { return };
     let mut room = Room(None);
     assert!(residency.map(&device, &native, desc().Flags, 0, &mut room).unwrap());
-    assert!(residency.shared_tiles().is_none());
+    assert!(residency.shared_backing().is_none());
     residency.release_shared();
     assert!(residency.backed(), "a private mapping stays");
 }

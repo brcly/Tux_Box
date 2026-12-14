@@ -401,7 +401,9 @@ fn watch_bytes(texture: &Texture, pages: &[Option<u64>]) -> Option<Vec<tracking:
 /// over them, armed past the scatter's own notes.
 fn take_back(texture: &Arc<Texture>, pages: &[Option<u64>], seen: u64) {
     // Its scatter leaves its pages as its shared tiles hold them.
-    super::shared_tiles::filled(texture, seen);
+    if let Some(pieces) = texture.residency.shared_backing() {
+        super::shared_tiles::filled(&pieces, seen);
+    }
     let mut gathered = lock(&texture.gathered);
     match (takeback(gathered.as_ref().map(|last| last.pages.as_slice()), pages), gathered.as_mut()) {
         (Takeback::Same, Some(last)) => {
