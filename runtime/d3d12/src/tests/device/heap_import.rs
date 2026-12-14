@@ -166,7 +166,7 @@ fn released_buffer_retires_its_accesses_while_the_shared_heap_lives() {
                 &uses,
                 |_, _| {
                     count += 1;
-                    Ok(())
+                    Ok(std::ops::ControlFlow::Continue(()))
                 },
                 |_, _, _| unreachable!(),
             )

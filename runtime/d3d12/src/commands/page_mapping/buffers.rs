@@ -698,19 +698,18 @@ impl BufferMapping {
         self.reservation
     }
 
-    /// The host page under each 64 KiB page `offsets` touch, through the last
+    /// Append the host page under each 64 KiB page `offsets` touch, through the last
     /// published tiles: what the GPU reads there. `None` is a null tile.
-    pub(crate) fn page_hosts(&self, offsets: Range<u64>) -> Result<Vec<Option<u64>>> {
+    pub(crate) fn page_hosts(&self, offsets: Range<u64>, hosts: &mut Vec<Option<u64>>) -> Result<()> {
         let tiles = self.tiles.lock().unwrap_or_else(|e| e.into_inner());
         if offsets.end > self.range.end - self.range.start || offsets.start > offsets.end {
             return Err(E_INVALIDARG.into());
         }
         let pages = offsets.start / PAGE..offsets.end.div_ceil(PAGE);
-        Ok(tiles[usize::try_from(pages.start).expect("buffer tile index")
-            ..usize::try_from(pages.end).expect("buffer tile index")]
-            .iter()
-            .map(|tile| tile.as_ref().map(|tile| tile.host_address()))
-            .collect())
+        let tiles = &tiles[usize::try_from(pages.start).expect("buffer tile index")
+            ..usize::try_from(pages.end).expect("buffer tile index")];
+        hosts.extend(tiles.iter().map(|tile| tile.as_ref().map(|tile| tile.host_address())));
+        Ok(())
     }
 
     /// Resolve offsets in this reserved buffer through its last published tiles.

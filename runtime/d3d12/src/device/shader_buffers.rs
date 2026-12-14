@@ -2,7 +2,7 @@
 use super::{heap::ImportedBuffer, placement::DescriptorMap, views::DescriptorBacking};
 use crate::commands::page_mapping::BufferMapping;
 use std::collections::BTreeSet;
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 use std::sync::{Arc, Mutex, Weak};
 use windows::Win32::Foundation::E_NOTIMPL;
 use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DIMENSION_BUFFER, ID3D12Resource};
@@ -10,14 +10,15 @@ use windows::core::Result;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(crate) struct BufferUse {
+    // Derived Ord groups each import's reads and writes into separate ranges.
+    write: bool,
     address: u64,
     bytes: u64,
-    write: bool,
 }
 
 impl BufferUse {
     pub(crate) fn new(address: u64, bytes: u64, write: bool) -> Self {
-        Self { address, bytes, write }
+        Self { write, address, bytes }
     }
 
     pub(crate) fn writes(&self) -> bool {
@@ -90,7 +91,9 @@ impl ShaderBuffers {
     }
 
     pub(in crate::device) fn can_write(&self) -> bool {
-        self.indirect || self.uses.iter().any(|u| u.write) || self.heaps.as_ref().is_some_and(|heaps| heaps.write)
+        self.indirect
+            || self.uses.last().is_some_and(|u| u.write)
+            || self.heaps.as_ref().is_some_and(|heaps| heaps.write)
     }
 
     pub(crate) fn extend(&mut self, other: &Self) {
@@ -159,11 +162,13 @@ impl Imports {
 
     /// Emit only the bytes reachable through this batch's shader bindings.
     /// For a root descriptor, the containing resource bounds its unsized view.
+    /// Break ends just the reads or just the writes of this import. Each
+    /// reachable import still has its backing checked, even after a break.
     pub(in crate::device) fn visit(
         &self,
         accesses: &ShaderBuffers,
-        mut original: impl FnMut(Range<u64>, bool) -> Result<()>,
-        mut sparse: impl FnMut(&BufferMapping, Range<u64>, bool) -> Result<()>,
+        mut original: impl FnMut(Range<u64>, bool) -> Result<ControlFlow<()>>,
+        mut sparse: impl FnMut(&BufferMapping, Range<u64>, bool) -> Result<ControlFlow<()>>,
     ) -> Result<()> {
         let entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
         for entry in entries.iter() {
@@ -178,20 +183,24 @@ impl Imports {
                     None => held.insert(Held::of(&entry.backing)?),
                 };
                 match held {
-                    Held::Gone => Ok(()),
+                    Held::Gone => Ok(ControlFlow::Break(())),
                     Held::Original(_) => original(entry.guest + offsets.start..entry.guest + offsets.end, write),
                     Held::Sparse(mapping) => sparse(mapping, offsets, write),
                 }
             };
             if accesses.indirect {
-                inspect(0..entry.native.end - entry.native.start, entry.unordered)?;
+                let _ = inspect(0..entry.native.end - entry.native.start, entry.unordered)?;
             } else {
-                let first = BufferUse::new(entry.native.start, 0, false);
-                let end = BufferUse::new(entry.native.end, 0, false);
-                let heaps = accesses.heaps.iter().flat_map(|heaps| heaps.range(first, end));
-                for access in accesses.uses.range(first..end).chain(heaps) {
-                    if let Some(offsets) = access.offsets(&entry.native) {
-                        inspect(offsets, access.write)?;
+                for write in [false, true] {
+                    let first = BufferUse::new(entry.native.start, 0, write);
+                    let end = BufferUse::new(entry.native.end, 0, write);
+                    let heaps = accesses.heaps.iter().flat_map(|heaps| heaps.range(first, end));
+                    for access in accesses.uses.range(first..end).chain(heaps) {
+                        if let Some(offsets) = access.offsets(&entry.native)
+                            && inspect(offsets, write)?.is_break()
+                        {
+                            break;
+                        }
                     }
                 }
             }

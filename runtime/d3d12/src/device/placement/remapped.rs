@@ -5,7 +5,7 @@ use crate::commands::page_mapping::TexturePages;
 use crate::commands::page_mapping::texture::Source;
 use crate::submit_profile::{Step, Tally};
 use std::collections::BTreeMap;
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::{E_FAIL, ERROR_INVALID_ADDRESS};
@@ -267,10 +267,12 @@ pub(super) struct InPage {
 }
 
 impl InPage {
-    pub(super) fn add(&mut self, range: Range<u64>, write: bool) {
+    /// Once the union covers every offset, later accesses of this kind
+    /// cannot change the overlap result while bindings move.
+    pub(super) fn add(&mut self, range: Range<u64>, write: bool) -> ControlFlow<()> {
         let at = usize::from(write);
         if self.whole[at] {
-            return;
+            return ControlFlow::Break(());
         }
         let (ranges, whole) = (&mut self.ranges[at], &mut self.whole[at]);
         possible_pages(range, |r| {
@@ -280,12 +282,19 @@ impl InPage {
                 ranges.push(r);
             }
         });
+        if ranges.len() >= 256 {
+            let kept = joined(ranges.drain(..).map(|r| (r, write)).collect());
+            if kept.len() == 1 && kept[0].0 == (0..PAGE) {
+                *whole = true;
+            } else {
+                ranges.extend(kept.into_iter().map(|(r, _)| r));
+            }
+        }
         if *whole {
             ranges.clear();
-        } else if ranges.len() >= 256 {
-            let kept = joined(ranges.drain(..).map(|r| (r, write)).collect());
-            ranges.extend(kept.into_iter().map(|(r, _)| r));
+            return ControlFlow::Break(());
         }
+        ControlFlow::Continue(())
     }
 
     /// The joined spans, reads first.
@@ -393,20 +402,20 @@ fn conflicts_with(
         |range, write| {
             if stable {
                 originals.push((range, write));
+                Ok(ControlFlow::Continue(()))
             } else {
-                moving.add(range, write);
+                Ok(moving.add(range, write))
             }
-            Ok(())
         },
         |mapping, offsets, write| {
             if stable {
                 mapping.physical_ranges(offsets, |r| {
                     sparse_spans.push(Span { from: r.start, to: r.end, mapped: false, write });
                 })?;
+                Ok(ControlFlow::Continue(()))
             } else {
-                moving_sparse.add(offsets, write);
+                Ok(moving_sparse.add(offsets, write))
             }
-            Ok(())
         },
     )?;
     moving.spans(|r, write| spans.push(Span { from: r.start, to: r.end, mapped: false, write }));

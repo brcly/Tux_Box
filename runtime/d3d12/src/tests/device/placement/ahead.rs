@@ -43,8 +43,11 @@ fn made(size: u64, apart: u64, run: impl FnOnce(Vec<Arc<Texture>>)) {
 }
 
 /// Host pages per texture, by address.
-fn hosts(table: &HashMap<u64, Vec<Option<u64>>>) -> impl Fn(&Texture) -> Option<Vec<Option<u64>>> + '_ {
-    |texture| table.get(&texture.address).cloned()
+fn hosts(table: &HashMap<u64, Vec<Option<u64>>>) -> impl Fn(&Texture, &mut Vec<Option<u64>>) -> Option<()> + '_ {
+    |texture, pages| {
+        pages.extend_from_slice(table.get(&texture.address)?);
+        Some(())
+    }
 }
 
 /// No import noted since the count a plan passes.
@@ -54,6 +57,30 @@ fn no_imports(seen: u64) -> (Vec<core::ops::Range<u64>>, u64) {
 
 fn keys(list: &[Arc<Texture>]) -> Vec<usize> {
     list.iter().map(key).collect()
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "calls CreateDXGIFactory1, which Miri cannot emulate")]
+fn planning_reuses_page_storage_but_resolves_each_texture_again() {
+    textures(|t| {
+        let ahead = Ahead::default();
+        let table = HashMap::from([(t[0].address, vec![Some(0x10000)])]);
+        ahead.mark(&t[..1], |_| false, hosts(&table));
+        let calls = std::cell::Cell::new(0);
+        let plan = ahead.plan(&t[1..], &[], no_imports, |texture, pages| {
+            assert!(pages.is_empty(), "no pages retained from the previous texture");
+            calls.set(calls.get() + 1);
+            if texture.address == t[1].address {
+                pages.extend([Some(0x20000), None]);
+            } else {
+                assert!(pages.capacity() >= 2, "reuse the first texture's allocation");
+                pages.push(Some(0x10000));
+            }
+            Some(())
+        });
+        assert_eq!(calls.get(), 2);
+        assert_eq!(keys(&plan.publish), [key(&t[0])], "only the second read aliases the owner");
+    });
 }
 
 #[test]

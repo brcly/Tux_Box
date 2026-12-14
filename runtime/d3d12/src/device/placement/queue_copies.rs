@@ -355,8 +355,15 @@ fn gather_always() -> bool {
 /// own address can keep a CPU view of other pages: a queue page mapping
 /// changes only what the GPU sees there (#656).
 pub(super) fn gpu_hosts(texture: &Texture) -> Option<Vec<Option<u64>>> {
+    let mut pages = Vec::new();
+    gpu_hosts_into(texture, &mut pages)?;
+    Some(pages)
+}
+
+pub(super) fn gpu_hosts_into(texture: &Texture, pages: &mut Vec<Option<u64>>) -> Option<()> {
+    debug_assert!(pages.is_empty());
     let offset = texture.queue_offset() + texture.range().start % 65536;
-    texture.queue_mapping()?.page_hosts(offset..offset + texture.size).ok()
+    texture.queue_mapping()?.page_hosts(offset..offset + texture.size, pages).ok()
 }
 
 /// The runs of adjacent host bytes an image covers over `pages`; null tiles
@@ -441,7 +448,7 @@ fn take_back(texture: &Arc<Texture>, pages: &[Option<u64>], seen: u64) {
 /// the tiles are asked every time.
 /// `counter` is this batch's `gpu_writes::begin()`: once no GPU write is found
 /// up to it, the next check looks no further back.
-fn unchanged(texture: &Texture, pending: &PendingBindings, counter: u64) -> bool {
+fn unchanged(texture: &Texture, pending: &PendingBindings, counter: u64, scratch: &mut Vec<Option<u64>>) -> bool {
     let mut gathered = lock(&texture.gathered);
     let Some(last) = gathered.as_mut().filter(|last| !last.stale) else { return false };
     if !last.watches.iter().all(|watch| matches!(watch.state(), tracking::State::Clean | tracking::State::Held))
@@ -456,8 +463,9 @@ fn unchanged(texture: &Texture, pending: &PendingBindings, counter: u64) -> bool
     }
     // Read before the checks: a change during them moves a generation on.
     let (paged, written) = (crate::commands::page_mapping::generations(), gpu_writes::generation());
+    scratch.clear();
     let same_pages = last.paged == Some(paged)
-        || !pending.touches(&texture.range()) && gpu_hosts(texture).is_some_and(|pages| pages == last.pages);
+        || !pending.touches(&texture.range()) && gpu_hosts_into(texture, scratch).is_some() && *scratch == last.pages;
     if !same_pages {
         return false;
     }
@@ -829,9 +837,11 @@ impl QueuedCopies {
         // keeps overlapping textures eligible for a new gather.
         let seen = gpu_writes::begin();
         // A queued remap changes only the images over its pages.
-        // A queued remap changes only the images over its pages.
-        let fresh: Vec<bool> =
-            reads.iter().map(|texture| may_skip.is_some_and(|pending| unchanged(texture, pending, seen))).collect();
+        let mut page_list = Vec::new();
+        let fresh: Vec<bool> = reads
+            .iter()
+            .map(|texture| may_skip.is_some_and(|pending| unchanged(texture, pending, seen, &mut page_list)))
+            .collect();
         tally.add(begin, crate::submit_profile::Step::RecordFresh, reads.len() as u64, 0);
         let begin = tally.begin();
         // A publication lands on pages other images may have gathered.
@@ -843,6 +853,7 @@ impl QueuedCopies {
             .zip(&fresh)
             .enumerate()
             .map(|(index, (texture, &fresh))| {
+                page_list.clear();
                 let seen = Seen {
                     read: index < read_count,
                     writes: writers.contains(&Arc::as_ptr(texture)),
@@ -851,7 +862,7 @@ impl QueuedCopies {
                     touched: !landing.is_empty()
                         && landed_on(
                             &landing,
-                            gpu_hosts(texture).as_deref().map(|pages| Footprint::of(texture, pages)),
+                            gpu_hosts_into(texture, &mut page_list).map(|()| Footprint::of(texture, &page_list)),
                             published.contains(&Arc::as_ptr(texture)),
                         ),
                     published: published.contains(&Arc::as_ptr(texture)),

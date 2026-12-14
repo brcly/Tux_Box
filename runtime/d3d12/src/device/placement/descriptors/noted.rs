@@ -26,26 +26,45 @@ struct Heap {
     end: usize,
     counts: Arc<Counts>,
     writes: u64,
+    pending: Vec<Edit>,
+}
+
+enum Edit {
+    Add(BufferUse),
+    Take(BufferUse),
 }
 
 impl Heap {
-    fn add(&mut self, uses: &[BufferUse]) {
-        let counts = Arc::make_mut(&mut self.counts);
-        for used in uses {
-            *counts.entry(*used).or_insert(0) += 1;
-            self.writes += u64::from(used.writes());
+    /// A recording thread often rewrites a few views while submission still
+    /// reads the counts. Keep those edits in order until the reader lets go
+    /// or another batch asks for the heap. Bound the backlog for a long reader.
+    fn update(&mut self, uses: &[BufferUse], edit: fn(BufferUse) -> Edit) {
+        const MAX_PENDING: usize = 4096;
+        let changes = uses.iter().copied().map(edit);
+        if Arc::strong_count(&self.counts) > 1 && self.pending.len() + uses.len() <= MAX_PENDING {
+            self.pending.extend(changes);
+        } else {
+            self.apply(changes);
         }
     }
 
-    fn take(&mut self, uses: &[BufferUse]) {
+    fn apply(&mut self, changes: impl Iterator<Item = Edit>) {
         let counts = Arc::make_mut(&mut self.counts);
-        for used in uses {
-            if let Some(count) = counts.get_mut(used) {
-                *count -= 1;
-                if *count == 0 {
-                    counts.remove(used);
+        for change in self.pending.drain(..).chain(changes) {
+            match change {
+                Edit::Add(used) => {
+                    *counts.entry(used).or_insert(0) += 1;
+                    self.writes += u64::from(used.writes());
                 }
-                self.writes -= u64::from(used.writes());
+                Edit::Take(used) => {
+                    if let Some(count) = counts.get_mut(&used) {
+                        *count -= 1;
+                        if *count == 0 {
+                            counts.remove(&used);
+                        }
+                        self.writes -= u64::from(used.writes());
+                    }
+                }
             }
         }
     }
@@ -82,7 +101,7 @@ impl Noted {
             return;
         }
         if let Some(heap) = self.heap_of(handle) {
-            heap.add(&uses);
+            heap.update(&uses, Edit::Add);
         }
         self.handles.insert(handle, uses);
     }
@@ -91,7 +110,7 @@ impl Noted {
         if let Some(uses) = self.handles.remove(&handle)
             && let Some(heap) = self.heap_of(handle)
         {
-            heap.take(&uses);
+            heap.update(&uses, Edit::Take);
         }
     }
 
@@ -99,15 +118,15 @@ impl Noted {
         let gone: Vec<_> = self.handles.extract_if(range, |_, _| true).collect();
         for (handle, uses) in gone {
             if let Some(heap) = self.heap_of(handle) {
-                heap.take(&uses);
+                heap.update(&uses, Edit::Take);
             }
         }
     }
 
     pub(super) fn add_heap(&mut self, range: Range<usize>) {
-        let mut heap = Heap { end: range.end, counts: Arc::default(), writes: 0 };
+        let mut heap = Heap { end: range.end, counts: Arc::default(), writes: 0, pending: Vec::new() };
         for uses in self.handles.range(range.clone()).map(|(_, uses)| uses) {
-            heap.add(uses);
+            heap.update(uses, Edit::Add);
         }
         self.heaps.insert(range.start, heap);
     }
@@ -123,7 +142,7 @@ impl Noted {
     }
 
     /// What the views in `ranges`, which must not overlap, reach.
-    pub(super) fn reach(&self, ranges: &[Range<usize>]) -> Reach {
+    pub(super) fn reach(&mut self, ranges: &[Range<usize>]) -> Reach {
         let mut reach = Reach::default();
         let loose = |from: usize, to: usize, reach: &mut Reach| {
             if from < to {
@@ -136,9 +155,12 @@ impl Noted {
         for range in ranges {
             let mut at = range.start;
             let first = self.heaps.range(..=range.start).next_back().map_or(range.start, |(&start, _)| start);
-            for (&start, heap) in self.heaps.range(first..range.end).filter(|(_, heap)| heap.end > range.start) {
+            for (&start, heap) in self.heaps.range_mut(first..range.end).filter(|(_, heap)| heap.end > range.start) {
                 if start >= range.start && heap.end <= range.end {
                     loose(at, start, &mut reach);
+                    if !heap.pending.is_empty() {
+                        heap.apply(std::iter::empty());
+                    }
                     reach.write |= heap.writes != 0;
                     reach.heaps.push(heap.counts.clone());
                     at = heap.end;

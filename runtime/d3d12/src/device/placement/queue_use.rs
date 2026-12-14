@@ -1,7 +1,7 @@
 //! Order access to one native image when several guest queues gather its pages.
 //! Only batches that have reached the fronts of their queues compete for images.
 //! A future title fence can therefore release an earlier submitted batch.
-use super::queue_copies::{Deferral, QueuedCopies, gpu_hosts};
+use super::queue_copies::{Deferral, QueuedCopies, gpu_hosts_into};
 use super::{QueueAccess, Texture, ahead, gpu_writes, lock, remapped, tracking};
 use crate::submit_profile::{Step, Tally};
 use std::collections::{HashMap, HashSet};
@@ -430,7 +430,7 @@ impl Batch {
         let begin = tally.begin();
         let (plan, arrival) = plan_after_scan(deferring, || {
             if deferring {
-                memory.ahead.plan(&self.reads, force, gpu_writes::imports_since, gpu_hosts)
+                memory.ahead.plan(&self.reads, force, gpu_writes::imports_since, gpu_hosts_into)
             } else {
                 ahead::Plan::default()
             }
@@ -488,7 +488,7 @@ impl Batch {
                 memory.ahead.published(&part.writes);
             }
         } else if deferring {
-            memory.ahead.mark(&self.writes, gpu_writes::any_import_overlaps, gpu_hosts);
+            memory.ahead.mark(&self.writes, gpu_writes::any_import_overlaps, gpu_hosts_into);
         }
         let handoffs = if ordered { super::handoffs::lists(&copies) } else { Vec::new() };
         let worker = Worker::for_queue(access, &memory.queue_images, &memory.failed, device, kind)?;
@@ -616,7 +616,7 @@ impl Batch {
                         // Past the scan, so that the plan sees the title's CPU writes.
                         let (plan, arrival) = plan_after_scan(deferring, || {
                             if deferring {
-                                ahead.plan(&reads, &[], gpu_writes::imports_since, gpu_hosts)
+                                ahead.plan(&reads, &[], gpu_writes::imports_since, gpu_hosts_into)
                             } else {
                                 ahead::Plan::default()
                             }

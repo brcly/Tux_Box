@@ -245,12 +245,13 @@ impl Ahead {
         &self,
         written: &[Arc<Texture>],
         imported: impl Fn(&Range<u64>) -> bool,
-        hosts: impl Fn(&Texture) -> Option<Vec<Option<u64>>>,
+        hosts: impl Fn(&Texture, &mut Vec<Option<u64>>) -> Option<()>,
     ) {
         let mut state = self.state();
         let mut seen = None;
         for texture in written {
-            let Some(pages) = hosts(texture) else { continue };
+            let mut pages = Vec::new();
+            let Some(()) = hosts(texture, &mut pages) else { continue };
             // Shared tiles a texture writes hold their pages' newest bytes;
             // those of pages another texture writes no longer do.
             if texture.residency.shared_tiles().is_some() {
@@ -286,7 +287,7 @@ impl Ahead {
         reads: &[Arc<Texture>],
         force: &[Arc<Texture>],
         new_imports: impl FnOnce(u64) -> (Vec<Range<u64>>, u64),
-        hosts: impl Fn(&Texture) -> Option<Vec<Option<u64>>>,
+        hosts: impl Fn(&Texture, &mut Vec<Option<u64>>) -> Option<()>,
     ) -> Plan {
         let mut state = self.state();
         let mut plan = Plan::default();
@@ -309,13 +310,17 @@ impl Ahead {
             return plan;
         }
         let mut keys = Keys::with_capacity_and_hasher(state.owners.len().min(reads.len()), ByAddress::default());
+        // Resolve every read against the current mapping, reusing only the
+        // allocation. Unlike mark, the plan doesn't retain these page lists.
+        let mut scratch = Vec::new();
         for read in reads {
             let me = key(read);
             if plan.current.contains(&me) {
                 continue;
             }
-            let pages = hosts(read).unwrap_or_default();
-            if state.current(me, &pages) {
+            scratch.clear();
+            let pages = hosts(read, &mut scratch).map_or(&[][..], |()| scratch.as_slice());
+            if state.current(me, pages) {
                 plan.current.insert(me);
                 continue;
             }
@@ -325,7 +330,7 @@ impl Ahead {
                 }
                 keys.insert(me);
             }
-            state.owners_over(Footprint::of(read, &pages), &mut keys);
+            state.owners_over(Footprint::of(read, pages), &mut keys);
         }
         // A read that is current stays ahead, whoever else claimed its pages
         // before it.

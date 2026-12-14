@@ -80,7 +80,7 @@ fn buffer_ranges_while_bindings_move_fold_into_their_union_per_access() {
     let mut folded = InPage::default();
     let mut each = Vec::new();
     for (range, write) in &accesses {
-        folded.add(range.clone(), *write);
+        assert!(folded.add(range.clone(), *write).is_continue());
         possible_pages(range.clone(), |r| each.push((r, *write)));
     }
     let mut spans = Vec::new();
@@ -89,10 +89,23 @@ fn buffer_ranges_while_bindings_move_fold_into_their_union_per_access() {
     // A whole page ends the list for its access.
     let mut whole = InPage::default();
     for start in 0..10_000u64 {
-        whole.add(start * PAGE..(start + 2) * PAGE, true);
+        assert!(whole.add(start * PAGE..(start + 2) * PAGE, true).is_break());
     }
-    whole.add(5..9, false);
+    assert!(whole.add(5..9, false).is_continue());
     let mut spans = Vec::new();
     whole.spans(|range, write| spans.push((range, write)));
     assert_eq!(spans, [(5..9, false), (0..PAGE, true)]);
+}
+
+#[test]
+fn joining_small_buffer_views_can_finish_one_access_kind() {
+    let mut folded = InPage::default();
+    for start in (0..65536).step_by(256) {
+        let done = folded.add(start..start + 256, false);
+        assert_eq!(done.is_break(), start + 256 == 65536);
+    }
+    assert!(folded.add(0..1, true).is_continue());
+    let mut spans = Vec::new();
+    folded.spans(|range, write| spans.push((range, write)));
+    assert_eq!(spans, [(0..65536, false), (0..1, true)]);
 }
