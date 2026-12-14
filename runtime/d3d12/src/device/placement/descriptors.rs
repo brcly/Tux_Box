@@ -1,7 +1,6 @@
 //! Track only descriptors with additional guest state, such as placed SRVs and stencil DSVs.
 use super::lock;
 use crate::device::descriptor_paging::descriptor_lock;
-use crate::device::shader_buffers::BufferUse;
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     ops::Range,
@@ -11,6 +10,7 @@ use std::{
 
 mod distinct;
 mod noted;
+use noted::BufferUses;
 pub(crate) use noted::Reach;
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -38,7 +38,7 @@ pub(crate) struct DescriptorMap<V>(
     RwLock<BTreeMap<usize, V>>,
     Mutex<VecDeque<(Instant, V)>>,
     Mutex<noted::Noted>,
-    fn(&V, &mut Vec<BufferUse>),
+    fn(&V, &mut BufferUses),
     Mutex<distinct::Distinct<V>>,
     Option<fn(&V) -> distinct::Identity>,
 );
@@ -61,7 +61,7 @@ impl<V: 'static> Default for DescriptorMap<V> {
 
 impl<V: 'static> DescriptorMap<V> {
     /// A map that keeps the buffer uses `uses` finds in its values.
-    pub(crate) fn noting(uses: fn(&V, &mut Vec<BufferUse>)) -> Self {
+    pub(crate) fn noting(uses: fn(&V, &mut BufferUses)) -> Self {
         Self(Default::default(), Default::default(), Default::default(), uses, Default::default(), None)
     }
 
@@ -69,8 +69,8 @@ impl<V: 'static> DescriptorMap<V> {
         self.5.map(|identity| identity(value))
     }
 
-    fn uses(&self, value: &V) -> Vec<BufferUse> {
-        let mut uses = Vec::new();
+    fn uses(&self, value: &V) -> BufferUses {
+        let mut uses = BufferUses::default();
         (self.3)(value, &mut uses);
         uses
     }
@@ -94,11 +94,13 @@ impl<V: 'static> DescriptorMap<V> {
     }
 
     fn retire_deferred(&self, replaced: impl IntoIterator<Item = V>) -> Vec<V> {
-        let now = Instant::now();
         let mut queue = lock(&self.1);
+        // Timestamp under the lock so concurrent writers append in time order.
+        let now = Instant::now();
         queue.extend(replaced.into_iter().map(|v| (now, v)));
-        let keep = queue.partition_point(|(at, _)| now.duration_since(*at) >= RETIRE_GRACE);
-        queue.drain(..keep).map(|(_, v)| v).collect()
+        // Check the front once per write and visit each expired view only once.
+        let expired = queue.iter().take_while(|(at, _)| now.duration_since(*at) >= RETIRE_GRACE).count();
+        queue.drain(..expired).map(|(_, v)| v).collect()
     }
 
     /// Remove host view tracking for an evicted visible descriptor span,
@@ -146,19 +148,22 @@ impl<V: 'static> DescriptorMap<V> {
         let ranges: Vec<Range<usize>> =
             spans.iter().map(|&(dst, count)| dst..dst.saturating_add(count as usize * stride)).collect();
         let ranges = coalesce(&ranges);
+        let slots: usize = ranges.iter().map(|range| range.len().div_ceil(stride)).sum();
         let removed: Vec<V> = {
             let mut views = exclusive(&self.0);
             if views.is_empty() {
                 return Vec::new();
             }
             let mut noted = lock(&self.2);
-            let mut distinct = lock(&self.4);
-            let mut removed = Vec::new();
+            let mut distinct = self.5.map(|identity| (identity, lock(&self.4)));
+            // Avoid repeatedly moving the retired views as the vector grows.
+            // A sparse map can hold far fewer views than the evicted spans.
+            let mut removed = Vec::with_capacity(slots.min(views.len()));
             for range in ranges {
                 noted.remove_range(range.clone());
                 removed.extend(views.extract_if(range, |_, _| true).map(|(handle, v)| {
-                    if let Some(identity) = self.identity(&v) {
-                        distinct.take(handle, identity);
+                    if let Some((identity, index)) = &mut distinct {
+                        index.take(handle, identity(&v));
                     }
                     v
                 }));
@@ -563,12 +568,19 @@ impl<V: Clone + 'static> DescriptorMap<V> {
     }
 
     fn replace(&self, views: &mut BTreeMap<usize, V>, handle: usize, value: Option<V>) -> Option<V> {
-        lock(&self.2).set(handle, value.as_ref().map(|value| self.uses(value)).unwrap_or_default());
+        let uses = value.as_ref().map(|value| self.uses(value)).unwrap_or_default();
         let identity = value.as_ref().and_then(|value| Some((self.identity(value)?, value)));
         if let Some((identity, value)) = identity {
             lock(&self.4).add(handle, identity, value);
         }
         let old = if let Some(value) = value { views.insert(handle, value) } else { views.remove(&handle) };
+        // A fresh slot has no previous buffer uses. The views write lock
+        // keeps the index in step with this replacement.
+        if old.is_some() {
+            lock(&self.2).set(handle, uses);
+        } else if !uses.as_slice().is_empty() {
+            lock(&self.2).insert(handle, uses);
+        }
         if let Some(identity) = old.as_ref().and_then(|old| self.identity(old)) {
             lock(&self.4).take(handle, identity);
         }

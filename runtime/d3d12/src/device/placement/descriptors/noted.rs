@@ -14,10 +14,46 @@ use std::sync::Arc;
 /// How many views in a heap have each use.
 pub(crate) type Counts = BTreeMap<BufferUse, u32>;
 
+/// An eviction can remove tens of thousands of single-use entries under
+/// the views write lock. Only allocate when a view also has a counter.
+#[derive(Default)]
+pub(crate) enum BufferUses {
+    #[default]
+    Empty,
+    One(BufferUse),
+    Many(Vec<BufferUse>),
+}
+
+impl BufferUses {
+    pub(super) fn push(&mut self, used: BufferUse) {
+        match self {
+            Self::Empty => *self = Self::One(used),
+            Self::One(first) => *self = Self::Many(vec![*first, used]),
+            Self::Many(uses) => uses.push(used),
+        }
+    }
+
+    pub(super) fn as_slice(&self) -> &[BufferUse] {
+        match self {
+            Self::Empty => &[],
+            Self::One(used) => std::slice::from_ref(used),
+            Self::Many(uses) => uses,
+        }
+    }
+}
+
+impl Extend<BufferUse> for BufferUses {
+    fn extend<T: IntoIterator<Item = BufferUse>>(&mut self, iter: T) {
+        for used in iter {
+            self.push(used);
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Noted {
     /// The uses of each view that has any.
-    handles: BTreeMap<usize, Vec<BufferUse>>,
+    handles: BTreeMap<usize, BufferUses>,
     /// Registered heaps by their first handle.
     heaps: BTreeMap<usize, Heap>,
 }
@@ -56,16 +92,18 @@ impl Heap {
                     *counts.entry(used).or_insert(0) += 1;
                     self.writes += u64::from(used.writes());
                 }
-                Edit::Take(used) => {
-                    if let Some(count) = counts.get_mut(&used) {
-                        *count -= 1;
-                        if *count == 0 {
-                            counts.remove(&used);
-                        }
-                        self.writes -= u64::from(used.writes());
-                    }
-                }
+                Edit::Take(used) => Self::take(counts, &mut self.writes, used),
             }
+        }
+    }
+
+    fn take(counts: &mut Counts, writes: &mut u64, used: BufferUse) {
+        if let Some(count) = counts.get_mut(&used) {
+            *count -= 1;
+            if *count == 0 {
+                counts.remove(&used);
+            }
+            *writes -= u64::from(used.writes());
         }
     }
 }
@@ -90,35 +128,57 @@ impl Reach {
 }
 
 impl Noted {
-    fn heap_of(&mut self, handle: usize) -> Option<&mut Heap> {
-        self.heaps.range_mut(..=handle).next_back().map(|(_, heap)| heap).filter(|heap| handle < heap.end)
+    fn heap_of(heaps: &mut BTreeMap<usize, Heap>, handle: usize) -> Option<&mut Heap> {
+        heaps.range_mut(..=handle).next_back().map(|(_, heap)| heap).filter(|heap| handle < heap.end)
     }
 
     /// The view at `handle` now has `uses`; none removes it.
-    pub(super) fn set(&mut self, handle: usize, uses: Vec<BufferUse>) {
+    pub(super) fn set(&mut self, handle: usize, uses: BufferUses) {
         self.remove(handle);
-        if uses.is_empty() {
-            return;
+        if !uses.as_slice().is_empty() {
+            self.insert(handle, uses);
         }
-        if let Some(heap) = self.heap_of(handle) {
-            heap.update(&uses, Edit::Add);
+    }
+
+    /// Add the nonempty uses of a previously untracked handle.
+    pub(super) fn insert(&mut self, handle: usize, uses: BufferUses) {
+        if let Some(heap) = Self::heap_of(&mut self.heaps, handle) {
+            heap.update(uses.as_slice(), Edit::Add);
         }
         self.handles.insert(handle, uses);
     }
 
     pub(super) fn remove(&mut self, handle: usize) {
         if let Some(uses) = self.handles.remove(&handle)
-            && let Some(heap) = self.heap_of(handle)
+            && let Some(heap) = Self::heap_of(&mut self.heaps, handle)
         {
-            heap.update(&uses, Edit::Take);
+            heap.update(uses.as_slice(), Edit::Take);
         }
     }
 
     pub(super) fn remove_range(&mut self, range: Range<usize>) {
-        let gone: Vec<_> = self.handles.extract_if(range, |_, _| true).collect();
+        if self.handles.is_empty() {
+            return;
+        }
+        let gone = self.handles.extract_if(range.clone(), |_, _| true);
+        // Evictions usually clear a run inside one heap. Borrow its counts
+        // once unless a reader or earlier edits require the ordered update path.
+        if let Some((&start, heap)) = self.heaps.range_mut(..range.end).next_back()
+            && start <= range.start
+            && range.end <= heap.end
+            && heap.pending.is_empty()
+            && let Some(counts) = Arc::get_mut(&mut heap.counts)
+        {
+            for (_, uses) in gone {
+                for &used in uses.as_slice() {
+                    Heap::take(counts, &mut heap.writes, used);
+                }
+            }
+            return;
+        }
         for (handle, uses) in gone {
-            if let Some(heap) = self.heap_of(handle) {
-                heap.update(&uses, Edit::Take);
+            if let Some(heap) = Self::heap_of(&mut self.heaps, handle) {
+                heap.update(uses.as_slice(), Edit::Take);
             }
         }
     }
@@ -126,7 +186,7 @@ impl Noted {
     pub(super) fn add_heap(&mut self, range: Range<usize>) {
         let mut heap = Heap { end: range.end, counts: Arc::default(), writes: 0, pending: Vec::new() };
         for uses in self.handles.range(range.clone()).map(|(_, uses)| uses) {
-            heap.update(uses, Edit::Add);
+            heap.update(uses.as_slice(), Edit::Add);
         }
         self.heaps.insert(range.start, heap);
     }
@@ -146,7 +206,7 @@ impl Noted {
         let mut reach = Reach::default();
         let loose = |from: usize, to: usize, reach: &mut Reach| {
             if from < to {
-                for uses in self.handles.range(from..to).map(|(_, uses)| uses) {
+                for uses in self.handles.range(from..to).map(|(_, uses)| uses.as_slice()) {
                     reach.write |= uses.iter().any(|used| used.writes());
                     reach.loose.extend(uses.iter().copied());
                 }

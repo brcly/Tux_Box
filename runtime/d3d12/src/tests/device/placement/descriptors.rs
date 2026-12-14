@@ -422,6 +422,138 @@ fn one_clear_takes_many_spans_and_leaves_the_views_between_them() {
 }
 
 #[test]
+fn bulk_buffer_eviction_skips_the_texture_index_and_respects_heap_boundaries() {
+    use crate::device::shader_buffers::BufferUse;
+    let map = Arc::new(DescriptorMap::noting(|value: &u32, uses| {
+        uses.push(BufferUse::new(64, 4, false));
+        if *value == 2 {
+            uses.push(BufferUse::new(128, 8, true));
+        }
+    }));
+    let _first = map.as_heap(heap(5));
+    let _second = map.as_heap(slot(6)..slot(9));
+    for index in 0..10 {
+        map.store(slot(index), Some(if index == 2 || index == 6 { 2 } else { 1 }));
+    }
+    let distinct = map.4.lock().unwrap();
+    let (done, finished) = std::sync::mpsc::channel();
+    let writer = map.clone();
+    let thread = std::thread::spawn(move || {
+        // One span stays in the first heap. The other includes a loose slot
+        // between the heaps and the first slot of the second heap.
+        drop(writer.clear_spans_deferred(STRIDE, &mut vec![(slot(4), 3), (slot(1), 2)]));
+        done.send(()).unwrap();
+    });
+    let waited = finished.recv_timeout(std::time::Duration::from_secs(2));
+    drop(distinct);
+    thread.join().unwrap();
+    assert!(waited.is_ok(), "buffer eviction waited for the texture index");
+    let read = BufferUse::new(64, 4, false);
+    let reach = map.reach(&[heap(9)]);
+    assert_eq!(reach.heaps[0][&read], 2);
+    assert_eq!(reach.heaps[1][&read], 2);
+    assert!(!reach.write);
+    assert!(reach.loose.is_empty());
+    assert_eq!(map.lookup(slot(9)), Some(1));
+    assert_eq!(map.1.lock().unwrap().len(), 5);
+}
+
+#[test]
+fn bulk_eviction_applies_pending_replacements_before_removing_them() {
+    use crate::device::shader_buffers::BufferUse;
+    let map = Arc::new(DescriptorMap::noting(|value: &u32, uses| {
+        uses.push(BufferUse::new(u64::from(*value), 4, *value == 2));
+    }));
+    let range = map.as_heap(heap(4));
+    map.store(slot(0), Some(1));
+    let snapshot = map.reach(&[heap(4)]);
+    map.store(slot(0), Some(2));
+    map.store(slot(1), Some(3));
+    drop(snapshot);
+    drop(range.clear_spans_deferred(STRIDE, &mut vec![(slot(0), 1)]));
+    let after = map.reach(&[heap(4)]);
+    assert_eq!(after.heaps[0].len(), 1);
+    assert_eq!(after.heaps[0][&BufferUse::new(3, 4, false)], 1);
+    assert!(!after.write);
+}
+
+#[test]
+fn a_single_buffer_use_is_inline_and_bulk_eviction_preserves_other_counts() {
+    use crate::device::shader_buffers::BufferUse;
+    let map = Arc::new(DescriptorMap::noting(|value: &u32, uses| {
+        uses.push(BufferUse::new(64, 4, false));
+        if *value == 2 {
+            uses.push(BufferUse::new(128, 8, true));
+        }
+    }));
+    let single = map.uses(&1);
+    let start = std::ptr::from_ref(&single).addr();
+    let storage = start..start + std::mem::size_of_val(&single);
+    assert!(storage.contains(&single.as_slice().as_ptr().addr()), "a single buffer use was allocated separately");
+
+    let range = map.as_heap(heap(8));
+    for index in 0..8 {
+        map.store(slot(index), Some(if index % 2 == 0 { 2 } else { 1 }));
+    }
+    let before = map.reach(&[heap(8)]);
+    drop(range.clear_spans_deferred(STRIDE, &mut vec![(slot(4), 3), (slot(0), 2), (slot(1), 2)]));
+    let after = map.reach(&[heap(8)]);
+    let read = BufferUse::new(64, 4, false);
+    let write = BufferUse::new(128, 8, true);
+    assert_eq!(before.heaps[0][&read], 8);
+    assert_eq!(before.heaps[0][&write], 4);
+    assert_eq!(after.heaps[0][&read], 2);
+    assert!(!after.write);
+    assert!(!after.heaps[0].contains_key(&write));
+    assert_eq!(map.entries(heap(8)), [(slot(3), 1), (slot(7), 1)]);
+}
+
+#[test]
+fn retirement_stops_at_the_first_view_still_in_its_grace_period() {
+    let map = DescriptorMap::<u32>::default();
+    let recent = Instant::now();
+    let expired = recent - super::RETIRE_GRACE;
+    // A writer that took its timestamp before acquiring the queue lock
+    // could append a batch behind a newer view.
+    map.1.lock().unwrap().extend([(expired, 1), (recent, 2), (expired, 3), (expired, 4)]);
+    assert_eq!(map.retire_deferred([5]), [1]);
+    {
+        let mut queue = map.1.lock().unwrap();
+        assert_eq!(queue.iter().map(|(_, v)| *v).collect::<Vec<_>>(), [2, 3, 4, 5]);
+        queue.front_mut().unwrap().0 = expired;
+    }
+    assert_eq!(map.retire_deferred([6]), [2, 3, 4]);
+}
+
+#[test]
+fn fresh_slots_without_buffer_uses_do_not_wait_for_the_buffer_index() {
+    use crate::device::shader_buffers::BufferUse;
+    let map = Arc::new(DescriptorMap::noting(|value: &u32, uses| {
+        if *value == 7 {
+            uses.push(BufferUse::new(7, 4, true));
+        }
+    }));
+    let range = Arc::new(map.as_heap(heap(4)));
+    map.store(slot(0), Some(7));
+    let noted = map.2.lock().unwrap();
+    let (done, finished) = std::sync::mpsc::channel();
+    let writer = range.clone();
+    let thread = std::thread::spawn(move || {
+        drop(writer.publish_slots(vec![(slot(1), Some(1)), (slot(2), None)]));
+        done.send(()).unwrap();
+    });
+    let waited = finished.recv_timeout(std::time::Duration::from_secs(2));
+    drop(noted);
+    thread.join().unwrap();
+    assert!(waited.is_ok(), "fresh slots waited for the buffer index");
+    assert_eq!(map.lookup(slot(1)), Some(1));
+    assert!(map.reach(&[heap(4)]).write);
+    // Replacing a buffer with a non-buffer still removes the old use.
+    drop(range.publish_slots(vec![(slot(0), Some(1))]));
+    assert!(map.reach(&[heap(4)]).heaps[0].is_empty());
+}
+
+#[test]
 fn publishing_slots_replaces_in_order_and_retires_old_views() {
     use crate::device::shader_buffers::BufferUse;
     let map = Arc::new(DescriptorMap::noting(|value: &u32, uses| {

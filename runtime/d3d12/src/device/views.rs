@@ -336,7 +336,7 @@ impl DescriptorBacking {
 
     /// The buffer bytes a shader can reach through this view. A descriptor
     /// map keeps them per heap (`placement::DescriptorMap::noting`).
-    pub(in crate::device) fn buffer_uses(&self, uses: &mut Vec<super::shader_buffers::BufferUse>) {
+    pub(in crate::device) fn buffer_uses(&self, uses: &mut impl Extend<super::shader_buffers::BufferUse>) {
         match self {
             Self::StructuredSrv { owner, .. } => {
                 if let Some(owner) = owner {
@@ -344,7 +344,7 @@ impl DescriptorBacking {
                 }
             }
             Self::ShaderBuffer { access, counter, .. } => {
-                uses.push(*access);
+                uses.extend([*access]);
                 uses.extend(counter.iter().copied());
             }
             Self::ConstantBuffer { access, .. } => uses.extend(access.iter().copied()),
