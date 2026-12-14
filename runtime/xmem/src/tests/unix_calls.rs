@@ -21,6 +21,11 @@ fn a_linux_path_goes_through_wines_unix_prefix() {
 
 #[test]
 fn a_missing_library_loads_nothing() {
+    // Miri can check both rejection paths but cannot call NtQueryVirtualMemory.
+    assert_eq!(loaded_table(-1, [1, 2]), None);
+    assert_eq!(loaded_table(0, [1, 0]), None);
+    assert_eq!(loaded_table(0, [1, 2]), Some(2));
+    #[cfg(not(miri))]
     assert!(load(&unix_nt_path("/nonexistent/tuxbox_unix.so")).is_none());
 }
 

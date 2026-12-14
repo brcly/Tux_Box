@@ -141,6 +141,11 @@ pub(crate) fn calls() -> Option<&'static UnixCalls> {
     CALLS.get_or_init(|| library_path().and_then(|path| load(&path))).as_ref()
 }
 
+/// A successful Wine query returns the library handle followed by its call table.
+fn loaded_table(status: i32, [_, table]: [u64; 2]) -> Option<u64> {
+    (status == 0 && table != 0).then_some(table)
+}
+
 /// Loads the library at an NT path and checks its version.
 pub(crate) fn load(nt_path: &[u16]) -> Option<UnixCalls> {
     let bytes = u16::try_from(nt_path.len() * 2).ok()?;
@@ -158,9 +163,7 @@ pub(crate) fn load(nt_path: &[u16]) -> Option<UnixCalls> {
             core::ptr::null_mut(),
         )
     };
-    if status != 0 || loaded[1] == 0 {
-        return None;
-    }
+    let table = loaded_table(status, loaded)?;
     // SAFETY: ntdll is loaded in every process; under Wine the export is a variable holding the
     // dispatcher, which a non-null lookup proves.
     let dispatch = unsafe {
@@ -168,7 +171,7 @@ pub(crate) fn load(nt_path: &[u16]) -> Option<UnixCalls> {
         let slot = GetProcAddress(ntdll, c"__wine_unix_call_dispatcher".as_ptr().cast())?;
         (slot as *const Dispatcher).read()
     };
-    let calls = UnixCalls { table: loaded[1], dispatch };
+    let calls = UnixCalls { table, dispatch };
     let mut version = 0u32;
     calls.call(CALL_VERSION, (&raw mut version).cast()).ok()?;
     (version == VERSION).then_some(calls)

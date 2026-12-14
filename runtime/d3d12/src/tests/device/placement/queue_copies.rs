@@ -704,13 +704,25 @@ fn an_images_digest_reads_only_its_own_bytes() {
     let base = (memory.as_ptr() as u64).next_multiple_of(65536);
     let pages = [Some(base), Some(base + 65536)];
     let image = Footprint { pages: &pages, first: 0x8000, size: 0x10000 };
-    let before = same_bytes::digest_footprint(Footprint { ..image }).expect("readable bytes");
     let start = memory.as_ptr() as u64;
     let offset = |address: u64| usize::try_from(address - start).unwrap();
+    let digest = |memory: &[u8]| {
+        // Hash the selected runs from the test allocation. Miri can check the
+        // ranges but cannot install the Windows handler for guarded reads.
+        let mut hasher = Hasher::new();
+        for run in host_byte_runs(Footprint { ..image }) {
+            hasher.update(&memory[offset(run.start)..offset(run.end)]);
+        }
+        let value = hasher.finish();
+        #[cfg(not(miri))]
+        assert_eq!(same_bytes::digest_footprint(Footprint { ..image }), Some(value));
+        value
+    };
+    let before = digest(&memory);
     // A neighbour's byte in the first page changes nothing.
     memory[offset(base + 0x7fff)] = 9;
-    assert_eq!(same_bytes::digest_footprint(Footprint { ..image }), Some(before));
+    assert_eq!(digest(&memory), before);
     // One of its own does.
     memory[offset(base + 65536 + 0x10)] = 9;
-    assert_ne!(same_bytes::digest_footprint(Footprint { ..image }), Some(before));
+    assert_ne!(digest(&memory), before);
 }
