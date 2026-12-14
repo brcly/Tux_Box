@@ -168,4 +168,27 @@ fn a_stream_that_blends_into_an_integer_target_builds() {
     // SAFETY: the stream and everything it points at are live locals, and its root a live guest root.
     let built = unsafe { super::super::stream::create(guest, &desc, &mut data) };
     assert!(built.is_ok(), "the host refused the stream pipeline: {:?}", built.err());
+
+    // The same stream can be built on first bind. With frame logging enabled
+    // that work belongs to the binding frame, and a repeat bind adds nothing.
+    use crate::device::deferred::{Lazy, Recipe};
+    use crate::diagnostics::frame_breakdown::{self, Part};
+    let native = built.unwrap();
+    // SAFETY: the original stream and guest root are still live.
+    let recipe = unsafe { Recipe::capture(&desc, |bytes| bytes.into()) }.unwrap();
+    let lazy = Lazy::new(recipe, guest);
+    if frame_breakdown::enabled() {
+        frame_breakdown::take();
+    }
+    let first = lazy.resolve((&native, &data));
+    assert!(!first.1.skip_draws);
+    let second = lazy.resolve((&native, &data));
+    assert!(core::ptr::eq(first.1, second.1));
+    if frame_breakdown::enabled() {
+        let frame = frame_breakdown::take();
+        assert_eq!(frame.totals[Part::Pipelines as usize], 1);
+        assert!(frame.pipeline.what.starts_with("first-bind "));
+        assert!(frame.pipeline.ns > 0);
+        assert_eq!(frame.totals[Part::Pipeline as usize], frame.pipeline.ns);
+    }
 }

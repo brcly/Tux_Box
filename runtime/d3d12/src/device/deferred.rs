@@ -268,9 +268,16 @@ impl Lazy {
             // SAFETY: see the Send and Sync implementations.
             let device = unsafe { &*self.device };
             crate::failures::begin();
+            let started = std::time::Instant::now();
             let mut data = Box::<PipelineData>::default();
             // SAFETY: the recipe owns everything its stream points at.
-            match unsafe { stream::create(device, &self.recipe.desc(), &mut data) } {
+            let result = unsafe { stream::create(device, &self.recipe.desc(), &mut data) };
+            // The title's creation call only captured the recipe. Count the
+            // build once, on the thread that actually performed it.
+            let status = result.as_ref().map_or_else(|error| error.code(), |_| windows::Win32::Foundation::S_OK);
+            // SAFETY: the recipe still owns all shader bytes noted by create.
+            unsafe { super::record_pipeline("first-bind", status, started) };
+            match result {
                 Ok(native) => {
                     static REBUILT: AtomicUsize = AtomicUsize::new(0);
                     let count = REBUILT.fetch_add(1, Ordering::Relaxed) + 1;
