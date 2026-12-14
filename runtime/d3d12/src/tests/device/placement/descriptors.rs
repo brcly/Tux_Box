@@ -15,7 +15,7 @@ fn heap(count: usize) -> std::ops::Range<usize> {
 
 /// Narrowing that may keep any texture, then keeps what `keep` says.
 fn keeping(keep: &dyn Fn(&u32) -> bool) -> Narrow<'_, u32> {
-    Narrow { maybe: &|_| true, keep }
+    Narrow { maybe: &|_| true, keep, index: None }
 }
 
 fn gather(
@@ -160,6 +160,80 @@ fn reach_only_noting_programs_have_is_narrowed_to_what_they_read() {
 }
 
 #[test]
+fn narrowing_reuses_unread_exclusions_but_tracks_rewrites_and_new_reads() {
+    use std::cell::Cell;
+    const N: usize = 1024;
+    let map = Arc::new(DescriptorMap::<PlacedView<u32>>::placed());
+    let _heap = map.as_heap(heap(N));
+    let textures: Vec<_> = (0..N as u32).map(Arc::new).collect();
+    for (i, t) in textures.iter().enumerate() {
+        map.set(slot(i), Some(t), i == 3);
+    }
+    let probes = Cell::new(0);
+    let run = |active: usize, keep: bool| {
+        probes.set(0);
+        let maybe = |ptr| {
+            probes.set(probes.get() + 1);
+            ptr == Arc::as_ptr(&textures[active])
+        };
+        let keep = |_: &u32| keep;
+        let unread = Cell::new(0);
+        let narrow = Narrow { maybe: &maybe, keep: &keep, index: Some((active as u64, &unread)) };
+        let (mut reads, mut writes) = (Vec::new(), Vec::new());
+        map.gather(&[], &[], &[heap(N)], Some(narrow), &mut reads, &mut writes);
+        assert!(writes.is_empty());
+        let mut values: Vec<_> = reads.iter().map(|t| **t).collect();
+        values.sort_unstable();
+        values
+    };
+    assert_eq!(run(1, true), [1, 3]);
+    assert_eq!(run(1, true), [1, 3]);
+    assert!(probes.get() < 10, "walked {} views again", probes.get());
+    assert_eq!(run(1, false), [3], "the exact read stamp must still be checked");
+    map.set(slot(1), Some(&textures[8]), false);
+    map.set(slot(3), Some(&textures[9]), true);
+    assert_eq!(run(1, true), [9]);
+    map.set(slot(4), Some(&textures[1]), false);
+    assert_eq!(run(1, true), [1, 9]);
+    assert_eq!(run(8, true), [8, 9]);
+    map.set(slot(1), None, false);
+    assert_eq!(run(8, true), [8, 9]);
+    assert_eq!(gather(&map, &[], &[heap(N)]).0.len(), N - 2);
+}
+
+#[test]
+fn indexed_heap_matches_a_full_walk_across_partial_ranges_and_edits() {
+    let map = Arc::new(DescriptorMap::<PlacedView<u32>>::placed());
+    let _heap = map.as_heap(heap(96));
+    let textures: Vec<_> = (0..32u32).map(Arc::new).collect();
+    for i in 0..96 {
+        map.set(slot(i), Some(&textures[i % 32]), i % 13 == 0);
+    }
+    for pass in 0..40 {
+        let generation = pass / 8;
+        let maybe = |ptr: *const u32| textures[generation..generation + 7].iter().any(|t| ptr == Arc::as_ptr(t));
+        let keep = |value: &u32| *value as usize != pass % 32;
+        let gather = |index| {
+            let narrow = Narrow { maybe: &maybe, keep: &keep, index };
+            let (mut reads, mut writes) = (Vec::new(), Vec::new());
+            map.gather(
+                &[slot(pass)..slot(pass + 3)],
+                &[slot(8)..slot(16)],
+                &[slot(2)..slot(93)],
+                Some(narrow),
+                &mut reads,
+                &mut writes,
+            );
+            (reads, writes)
+        };
+        let unread = std::cell::Cell::new(0);
+        assert_eq!(gather(Some((generation as u64, &unread))), gather(None));
+        map.set(slot(30 + pass), Some(&textures[pass % 7]), pass % 3 == 0);
+        map.set(slot(80 - pass), None, false);
+    }
+}
+
+#[test]
 fn a_view_of_a_texture_that_cannot_have_been_read_is_left_out_untouched() {
     // Upgrading each view's texture to check it cost the submit thread a tenth
     // of its time: a whole heap's textures, most left out. One whose address
@@ -177,7 +251,14 @@ fn a_view_of_a_texture_that_cannot_have_been_read_is_left_out_untouched() {
         *texture == 7
     };
     let (mut reads, mut writes) = (Vec::new(), Vec::new());
-    map.gather(&[], &[], &[heap(10)], Some(Narrow { maybe: &maybe, keep: &keep }), &mut reads, &mut writes);
+    map.gather(
+        &[],
+        &[],
+        &[heap(10)],
+        Some(Narrow { maybe: &maybe, keep: &keep, index: None }),
+        &mut reads,
+        &mut writes,
+    );
     let mut values: Vec<u32> = reads.iter().map(|t| **t).collect();
     values.sort_unstable();
     // The writable view stays without either check; 2 may have been read and was not.
@@ -187,7 +268,14 @@ fn a_view_of_a_texture_that_cannot_have_been_read_is_left_out_untouched() {
     assert_eq!(checked, [2, 7], "only textures that may have been read are checked");
     // Read and sampled reach is never narrowed.
     let (mut reads, mut writes) = (Vec::new(), Vec::new());
-    map.gather(&[], &[heap(10)], &[], Some(Narrow { maybe: &|_| false, keep: &|_| false }), &mut reads, &mut writes);
+    map.gather(
+        &[],
+        &[heap(10)],
+        &[],
+        Some(Narrow { maybe: &|_| false, keep: &|_| false, index: None }),
+        &mut reads,
+        &mut writes,
+    );
     assert_eq!((reads.len(), writes.len()), (10, 0));
 }
 
@@ -353,6 +441,54 @@ fn publishing_slots_replaces_in_order_and_retires_old_views() {
     drop(range.publish_slots(vec![(slot(1), None)]));
     assert!(map.entries(heap(4)).is_empty());
     assert!(map.reach(&[heap(4)]).heaps[0].is_empty());
+}
+
+#[test]
+fn single_descriptors_update_only_the_indexes_they_use() {
+    use crate::device::shader_buffers::BufferUse;
+    let map = Arc::new(DescriptorMap::<u32>::noting(|value, uses| {
+        uses.push(BufferUse::new(u64::from(*value), 4, *value == 7));
+    }));
+    let range = map.as_heap(heap(4));
+    map.store(slot(0), Some(7));
+    map.store(slot(1), Some(8));
+    // A buffer use has no placed-image identity.
+    let distinct = map.4.lock().unwrap();
+    let (done, finished) = std::sync::mpsc::channel();
+    let copier = map.clone();
+    let thread = std::thread::spawn(move || {
+        copier.copy(STRIDE, std::iter::once((slot(1), 1)), std::iter::once((slot(0), 1)));
+        done.send(()).unwrap();
+    });
+    let waited = finished.recv_timeout(std::time::Duration::from_secs(2));
+    drop(distinct);
+    thread.join().unwrap();
+    assert!(waited.is_ok(), "a single buffer copy waited for the placed-image index");
+    assert_eq!(map.lookup(slot(1)), Some(7));
+    assert_eq!(map.reach(&[heap(4)]).heaps[0][&BufferUse::new(7, 4, true)], 2);
+    assert_eq!(map.1.lock().unwrap().front().unwrap().1, 8);
+    drop(range.copy_to_deferred(STRIDE, slot(1), slot(2), 1));
+    assert_eq!(map.lookup(slot(1)), None);
+    assert_eq!(map.reach(&[heap(4)]).heaps[0][&BufferUse::new(7, 4, true)], 1);
+}
+
+#[test]
+fn single_descriptor_clear_does_not_block_readers_on_a_miss() {
+    let map = Arc::new(DescriptorMap::<u32>::default());
+    map.store(slot(3), Some(3));
+    let reading = map.reading();
+    let (done, finished) = std::sync::mpsc::channel();
+    let clearer = map.clone();
+    let thread = std::thread::spawn(move || {
+        drop(clearer.clear_deferred(STRIDE, slot(4), 1));
+        done.send(()).unwrap();
+    });
+    let waited = finished.recv_timeout(std::time::Duration::from_secs(2));
+    drop(reading);
+    thread.join().unwrap();
+    assert!(waited.is_ok(), "a clear of an untracked descriptor waited for readers");
+    drop(map.clear_deferred(STRIDE, slot(3), 1));
+    assert!(map.lookup(slot(3)).is_none());
 }
 
 #[test]

@@ -7,6 +7,7 @@
 //! Walking them took ~5 ms a batch, and every later step went through one
 //! texture per view. Each registered heap here counts its views by identity
 //! (`DescriptorMap::distinct`) and keeps one of each.
+use std::cell::{Ref, RefCell};
 use std::collections::BTreeMap;
 use std::ops::Range;
 
@@ -25,15 +26,52 @@ impl<V> Default for Distinct<V> {
     }
 }
 
+type Views<V> = BTreeMap<Identity, (V, u32)>;
+
+struct Candidates<V> {
+    generation: u64,
+    views: Views<V>,
+}
+
 pub(super) struct Heap<V> {
     pub(super) end: usize,
     /// One view of each identity, and how many views in the heap have it.
-    pub(super) views: BTreeMap<Identity, (V, u32)>,
+    pub(super) views: Views<V>,
+    // Protected by the descriptor map's distinct-heap lock. A gather
+    // borrows several heaps at once, but updates one shortlist at a time.
+    candidates: RefCell<Option<Candidates<V>>>,
 }
 
 impl<V: Clone> Heap<V> {
     fn add(&mut self, identity: Identity, view: &V) {
-        self.views.entry(identity).or_insert_with(|| (view.clone(), 0)).1 += 1;
+        let entry = self.views.entry(identity).or_insert_with(|| (view.clone(), 0));
+        entry.1 += 1;
+        if let Some(candidates) = self.candidates.get_mut() {
+            // A descriptor rewrite can introduce an already recent texture.
+            // Let the ordinary read check decide for every new identity.
+            if entry.1 == 1 {
+                candidates.views.insert(identity, entry.clone());
+            } else if let Some((_, count)) = candidates.views.get_mut(&identity) {
+                *count = entry.1;
+            }
+        }
+    }
+
+    /// Exclude only read-only identities known absent from the recent set.
+    /// A new address there invalidates the exclusions for every heap.
+    pub(super) fn candidates(&self, generation: u64, maybe: impl Fn(&V) -> bool) -> Ref<'_, Views<V>> {
+        let mut cached = self.candidates.borrow_mut();
+        if cached.as_ref().is_none_or(|c| c.generation != generation) {
+            let views = self
+                .views
+                .iter()
+                .filter(|(id, (view, _))| id.1 || maybe(view))
+                .map(|(&id, entry)| (id, entry.clone()))
+                .collect();
+            *cached = Some(Candidates { generation, views });
+        }
+        drop(cached);
+        Ref::map(self.candidates.borrow(), |c| &c.as_ref().expect("initialized for this generation").views)
     }
 }
 
@@ -41,6 +79,13 @@ impl<V> Heap<V> {
     fn take(&mut self, identity: Identity) {
         if let Some((_, count)) = self.views.get_mut(&identity) {
             *count -= 1;
+            if let Some(candidates) = self.candidates.get_mut() {
+                if *count == 0 {
+                    candidates.views.remove(&identity);
+                } else if let Some((_, kept)) = candidates.views.get_mut(&identity) {
+                    *kept = *count;
+                }
+            }
             if *count == 0 {
                 self.views.remove(&identity);
             }
@@ -89,7 +134,7 @@ impl<V: Clone> Distinct<V> {
     where
         V: 'a,
     {
-        let mut heap = Heap { end: range.end, views: BTreeMap::new() };
+        let mut heap = Heap { end: range.end, views: BTreeMap::new(), candidates: RefCell::default() };
         for (identity, view) in views {
             heap.add(identity, view);
         }

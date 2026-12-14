@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "descriptor_paging/lock_stats.rs"]
+mod stats;
+
 fn test_arena(count: u32, limit: u32) -> Arc<Arena> {
     Arc::new(Arena {
         base_address: 0x1000_0000,

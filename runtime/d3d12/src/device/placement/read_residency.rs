@@ -196,11 +196,15 @@ const PRUNE_MS: u64 = 250;
 pub(super) struct Recent {
     until: HashMap<usize, u64, BuildHasherDefault<AddressHasher>>,
     pruned: u64,
+    generation: u64,
 }
 
 impl Recent {
     pub(super) fn note(&mut self, address: usize, until: u64) {
-        let held = self.until.entry(address).or_default();
+        let held = self.until.entry(address).or_insert_with(|| {
+            self.generation += 1;
+            0
+        });
         *held = (*held).max(until);
     }
 
@@ -208,7 +212,11 @@ impl Recent {
     pub(super) fn prune(&mut self, now: u64) {
         if now.saturating_sub(self.pruned) >= PRUNE_MS {
             self.pruned = now;
+            let before = self.until.len();
             self.until.retain(|_, until| *until >= now);
+            if self.until.len() != before {
+                self.generation += 1;
+            }
         }
     }
 
@@ -287,17 +295,10 @@ impl Gather {
             return gather(None);
         }
         let recent = recent();
-        let maybe = |texture: *const Texture| recent.as_ref().is_none_or(|recent| self.may_keep(recent, texture));
+        let maybe = |texture: *const Texture| recent.as_ref().is_none_or(|recent| recent.may_have(texture.addr()));
         let keep = |texture: &Texture| self.keep(texture);
-        gather(Some(Narrow { maybe: &maybe, keep: &keep }))
-    }
-
-    fn may_keep(&self, recent: &Recent, texture: *const Texture) -> bool {
-        let may = recent.may_have(texture.addr());
-        if !may {
-            self.unread.set(self.unread.get() + 1);
-        }
-        may
+        let index = recent.as_ref().map(|recent| (recent.generation, &self.unread));
+        gather(Some(Narrow { maybe: &maybe, keep: &keep, index }))
     }
 
     pub(super) fn keep(&self, texture: &Texture) -> bool {

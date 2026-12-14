@@ -110,21 +110,20 @@ impl Arena {
             let tick = tables.next_tick();
             let (entry_id, resident, fresh) = if let Some(entry) = tables.ranges.get(&key) {
                 let found = (Some(entry.id), entry.slot, false);
-                super::lock_stats::SLOW_FOUND.fetch_add(1, Ordering::Relaxed);
+                lock_stats::count(&lock_stats::SLOW_FOUND, 1);
                 tables.touch(key, tick);
                 found
             } else if !self.inline
                 && let Some(index) = tables.direct.contiguous(first, length)
             {
-                super::lock_stats::SLOW_DIRECT.fetch_add(1, Ordering::Relaxed);
+                lock_stats::count(&lock_stats::SLOW_DIRECT, 1);
                 (None, index, false)
             } else {
-                super::lock_stats::SLOW_FRESH.fetch_add(1, Ordering::Relaxed);
-                super::lock_stats::LENGTH.fetch_add(u64::from(length), Ordering::Relaxed);
-                let alloc_started = Instant::now();
+                lock_stats::count(&lock_stats::SLOW_FRESH, 1);
+                lock_stats::count(&lock_stats::LENGTH, u64::from(length));
+                let alloc_started = lock_stats::stamp();
                 let slot = tables.allocate_contiguous(self, length, &mut retired)?;
-                super::lock_stats::ALLOC_NS
-                    .fetch_add(super::lock_stats::nanos(alloc_started.elapsed()), Ordering::Relaxed);
+                lock_stats::elapsed(&lock_stats::ALLOC_NS, alloc_started);
                 if !self.inline {
                     self.copy(first, slot, length, &mut retired);
                 }
@@ -149,15 +148,13 @@ impl Arena {
                         return Ok(());
                     };
                     let start = native.visible_cpu_start;
-                    let inline_started = Instant::now();
-                    struct Done(Instant);
+                    struct Done(Option<Instant>);
                     impl Drop for Done {
                         fn drop(&mut self) {
-                            super::lock_stats::INLINE_NS
-                                .fetch_add(super::lock_stats::nanos(self.0.elapsed()), Ordering::Relaxed);
+                            lock_stats::elapsed(&lock_stats::INLINE_NS, self.0);
                         }
                     }
-                    let _done = Done(inline_started);
+                    let _done = Done(lock_stats::stamp());
                     let mut materialized = 0;
                     for index in active.iter().flat_map(|range| range.clone().take_while(|&i| i < length)) {
                         let index = index as usize;
@@ -165,10 +162,10 @@ impl Arena {
                         let record = self.inline_record(cell);
                         let slot = resident as usize + index;
                         if tables.resident_records.get(&slot) == Some(&record) {
-                            super::lock_stats::SKIPPED.fetch_add(1, Ordering::Relaxed);
+                            lock_stats::count(&lock_stats::SKIPPED, 1);
                             continue;
                         }
-                        super::lock_stats::COPIED.fetch_add(1, Ordering::Relaxed);
+                        lock_stats::count(&lock_stats::COPIED, 1);
                         #[cfg(test)]
                         if let Some(hook) = ON_COPY.get() {
                             hook(self);
@@ -248,11 +245,11 @@ impl Arena {
         if self.tables().ranges.contains_key(&key) {
             return None;
         }
-        super::lock_stats::SLOW_FRESH.fetch_add(1, Ordering::Relaxed);
-        super::lock_stats::LENGTH.fetch_add(u64::from(length), Ordering::Relaxed);
-        let alloc_started = Instant::now();
+        lock_stats::count(&lock_stats::SLOW_FRESH, 1);
+        lock_stats::count(&lock_stats::LENGTH, u64::from(length));
+        let alloc_started = lock_stats::stamp();
         let slot = self.fresh_slots(length, &mut retired);
-        super::lock_stats::ALLOC_NS.fetch_add(super::lock_stats::nanos(alloc_started.elapsed()), Ordering::Relaxed);
+        lock_stats::elapsed(&lock_stats::ALLOC_NS, alloc_started);
         let slot = match slot {
             Ok(slot) => slot,
             Err(error) => return Some(Err(error)),
@@ -302,7 +299,7 @@ impl Arena {
         let Some(native) = &self.native else {
             return Ok(Vec::new());
         };
-        let inline_started = Instant::now();
+        let inline_started = lock_stats::stamp();
         let mut records = Vec::new();
         // These slots are private until fresh_inline_table publishes the table.
         // Capture the tracking data under the same version guard as the native
@@ -314,7 +311,7 @@ impl Arena {
             let cell = usize::try_from(address).expect("64-bit usize") + index * INLINE_BYTES;
             let record = self.inline_record(cell);
             let at = slot as usize + index;
-            super::lock_stats::COPIED.fetch_add(1, Ordering::Relaxed);
+            lock_stats::count(&lock_stats::COPIED, 1);
             #[cfg(test)]
             if let Some(hook) = ON_COPY.get() {
                 hook(self);
@@ -348,7 +345,7 @@ impl Arena {
         retired.imported.extend(native.imported.publish_slots(imported));
         retired.placed.extend(native.placed.publish_slots(placed));
         retired.scenes.extend(native.scenes.publish_slots(scenes));
-        super::lock_stats::INLINE_NS.fetch_add(super::lock_stats::nanos(inline_started.elapsed()), Ordering::Relaxed);
+        lock_stats::elapsed(&lock_stats::INLINE_NS, inline_started);
         if materialized != 0 {
             static FIRST: std::sync::Once = std::sync::Once::new();
             crate::diagnostics::log_once(&FIRST, || {

@@ -512,21 +512,43 @@ impl Drop for Arena {
     }
 }
 
+/// Concurrent recording threads often need the same table or view map
+/// for only one lookup. Give its owner a short chance to finish before
+/// parking. A heap walk can take much longer, so bound the retries.
+pub(super) fn descriptor_lock<G>(
+    mut attempt: impl FnMut() -> std::sync::TryLockResult<G>,
+    wait: impl FnOnce() -> std::sync::LockResult<G>,
+) -> G {
+    for shift in 0..6 {
+        match attempt() {
+            Ok(guard) => return guard,
+            Err(std::sync::TryLockError::Poisoned(error)) => return error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+        for _ in 0..1 << shift {
+            std::hint::spin_loop();
+        }
+    }
+    wait().unwrap_or_else(|error| error.into_inner())
+}
+
 impl Arena {
     /// The tables for a lookup that changes none of them.
     #[track_caller]
     fn tables(&self) -> lock_stats::Timed<RwLockReadGuard<'_, Tables>> {
         let at = std::panic::Location::caller();
-        let asked = Instant::now();
-        lock_stats::Timed::new(self.tables.read().unwrap_or_else(|e| e.into_inner()), asked, at, false)
+        let asked = lock_stats::stamp();
+        let guard = descriptor_lock(|| self.tables.try_read(), || self.tables.read());
+        lock_stats::Timed::new(guard, asked, at, false)
     }
 
     /// The tables for an allocation, eviction or write.
     #[track_caller]
     fn tables_mut(&self) -> lock_stats::Timed<RwLockWriteGuard<'_, Tables>> {
         let at = std::panic::Location::caller();
-        let asked = Instant::now();
-        lock_stats::Timed::new(self.tables.write().unwrap_or_else(|e| e.into_inner()), asked, at, true)
+        let asked = lock_stats::stamp();
+        let guard = descriptor_lock(|| self.tables.try_write(), || self.tables.write());
+        lock_stats::Timed::new(guard, asked, at, true)
     }
 
     pub(super) fn create(owner: &super::Device, desc: &D3D12_DESCRIPTOR_HEAP_DESC, limit: u32) -> Result<Arc<Self>> {

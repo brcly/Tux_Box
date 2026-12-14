@@ -1,5 +1,6 @@
 //! Track only descriptors with additional guest state, such as placed SRVs and stencil DSVs.
 use super::lock;
+use crate::device::descriptor_paging::descriptor_lock;
 use crate::device::shader_buffers::BufferUse;
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
@@ -43,11 +44,11 @@ pub(crate) struct DescriptorMap<V>(
 );
 
 fn shared<T>(value: &RwLock<T>) -> RwLockReadGuard<'_, T> {
-    value.read().unwrap_or_else(|error| error.into_inner())
+    descriptor_lock(|| value.try_read(), || value.read())
 }
 
 fn exclusive<T>(value: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
-    value.write().unwrap_or_else(|error| error.into_inner())
+    descriptor_lock(|| value.try_write(), || value.write())
 }
 
 const RETIRE_GRACE: Duration = Duration::from_secs(3);
@@ -109,6 +110,11 @@ impl<V: 'static> DescriptorMap<V> {
         let Some(end) = (count as usize).checked_mul(stride).and_then(|span| dst.checked_add(span)) else {
             return Vec::new();
         };
+        // Null views clear all three tracking maps. An untracked slot
+        // need not wait for a reader walking the heap.
+        if count == 1 && !shared(&self.0).contains_key(&dst) {
+            return Vec::new();
+        }
         let removed: Vec<V> = {
             let mut views = exclusive(&self.0);
             if views.is_empty() {
@@ -274,6 +280,9 @@ pub(crate) struct Narrow<'a, T> {
     pub(crate) maybe: &'a dyn Fn(*const T) -> bool,
     /// Whether a texture that may have been read lately was.
     pub(crate) keep: &'a dyn Fn(&T) -> bool,
+    /// A generation of the recent address set and the count of unread views.
+    /// Without a stable address set each walk checks every identity.
+    pub(super) index: Option<(u64, &'a std::cell::Cell<u64>)>,
 }
 
 impl<T> Clone for Narrow<'_, T> {
@@ -393,7 +402,12 @@ impl<T: 'static> DescriptorMap<PlacedView<T>> {
             // Upgrading a view's texture writes its count: a walk of a whole
             // heap touches every texture there, though narrowing keeps few.
             let narrowed = narrow.filter(|_| list == 2 && !view.writable);
-            if narrowed.is_some_and(|narrow| !(narrow.maybe)(view.texture.as_ptr())) {
+            if let Some(narrow) = narrowed
+                && !(narrow.maybe)(view.texture.as_ptr())
+            {
+                if let Some((_, unread)) = narrow.index {
+                    unread.set(unread.get() + 1);
+                }
                 return false;
             }
             let Some(texture) = view.texture.upgrade() else { return false };
@@ -454,7 +468,21 @@ impl<T: 'static> DescriptorMap<PlacedView<T>> {
             }
             // A read takes a texture once, whether its views are writable or not.
             let mut last = None;
-            for (identity, (view, count)) in &counted.views {
+            let candidates = narrow.filter(|_| *chosen == 2).and_then(|narrow| {
+                let (generation, unread) = narrow.index?;
+                let kept = counted.candidates(generation, |view| (narrow.maybe)(view.texture.as_ptr()));
+                // Identities entirely outside this list have already been
+                // accounted for in the walk of the other ranges.
+                let outside = walked
+                    .iter()
+                    .filter(|(id, n)| {
+                        !kept.contains_key(id) && counted.views.get(id).is_some_and(|(_, count)| count == *n)
+                    })
+                    .count();
+                unread.set(unread.get() + (counted.views.len() - kept.len() - outside) as u64);
+                Some(kept)
+            });
+            for (identity, (view, count)) in candidates.as_deref().unwrap_or(&counted.views) {
                 if *count <= walked.get(identity).copied().unwrap_or(0) || (*chosen != 0 && last == Some(identity.0)) {
                     continue;
                 }
@@ -590,7 +618,13 @@ impl<V: Clone + 'static> DescriptorMap<V> {
         sources: impl Iterator<Item = (usize, u32)>,
     ) -> bool {
         let views = shared(&self.0);
-        let touched = |(at, count): (usize, u32)| views.range(at..at + count as usize * stride).next().is_some();
+        let touched = |(at, count): (usize, u32)| {
+            if count == 1 && stride != 0 {
+                views.contains_key(&at)
+            } else {
+                views.range(at..at + count as usize * stride).next().is_some()
+            }
+        };
         views.is_empty() || !(destinations.into_iter().any(touched) || sources.into_iter().any(touched))
     }
 
@@ -620,6 +654,20 @@ impl<V: Clone + 'static> DescriptorMap<V> {
         let mut copied = Vec::new();
         while let (Some((to, left)), Some((from, available))) = (d, s) {
             let count = left.min(available);
+            // A single descriptor has one handle. Replacing it directly
+            // avoids extracting and reinserting a range under the write
+            // lock. Capture the source first, including for a self-copy.
+            if left == 1 && available == 1 && stride != 0 {
+                let value = views.get(&from).cloned();
+                if (value.is_some() || views.contains_key(&to))
+                    && let Some(old) = self.replace(&mut views, to, value)
+                {
+                    replaced.push(old);
+                }
+                d = dst.next();
+                s = src.next();
+                continue;
+            }
             let span = count as usize * stride;
             copied.extend(views.range(from..from + span).map(|(&key, value)| (to + (key - from), value.clone())));
             // Most copies move a view this map does not track over one it does
