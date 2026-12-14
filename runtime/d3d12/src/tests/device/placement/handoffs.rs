@@ -89,9 +89,10 @@ fn phases_run_only_for_a_conflict_they_can_order() {
 #[test]
 fn phases_that_cannot_be_ordered_keep_the_whole_submission_order_instead_of_failing_the_queue() {
     use windows::Win32::Foundation::{E_NOTIMPL, E_OUTOFMEMORY};
-    let refused: windows::core::Result<Vec<u32>> = Err(E_NOTIMPL.into());
+    use windows::core::Error;
+    let refused: windows::core::Result<Vec<u32>> = Err(Error::from_hresult(E_NOTIMPL));
     assert!(super::or_whole_order(refused).unwrap().is_none());
-    let failed: windows::core::Result<Vec<u32>> = Err(E_OUTOFMEMORY.into());
+    let failed: windows::core::Result<Vec<u32>> = Err(Error::from_hresult(E_OUTOFMEMORY));
     assert_eq!(super::or_whole_order(failed).unwrap_err().code(), E_OUTOFMEMORY);
     assert_eq!(super::or_whole_order(Ok(vec![1, 2])).unwrap(), Some(vec![1, 2]));
 }
